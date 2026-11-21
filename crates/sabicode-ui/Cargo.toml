@@ -1,0 +1,19 @@
+[package]
+name = "sabicode-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+sabicode-core.workspace = true
+sabicode-theme.workspace = true
+sabicode-buffer.workspace = true
+sabicode-fs.workspace = true
+sabicode-syntax.workspace = true
+sabicode-editor.workspace = true
+sabicode-search.workspace = true
+sabicode-terminal.workspace = true
+sabicode-git.workspace = true
+sabicode-lsp.workspace = true
+serde_json.workspace = true

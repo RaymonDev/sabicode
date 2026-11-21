@@ -1,0 +1,44 @@
+# --- Rust build output ---
+/target/
+**/*.rs.bk
+# Coverage / profiling
+*.profraw
+*.profdata
+/coverage/
+perf.data*
+flamegraph*.svg
+/mutants.out*/
+
+# --- SabiCode runtime files ---
+# Temp files from atomic saves (sabicode-fs) left behind by a crash
+*.sabicode-tmp
+# Language-server traces (SABICODE_LSP_TRACE=1 ... 2> lsp-trace.log)
+*.log
+
+# --- Reference checkout (VS Code sources, ~2 GB; not ours to commit) ---
+/reference/
+/references/
+
+# --- Secrets / local config ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- Editors & IDEs ---
+.idea/
+*.iml
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.swp
+*.swo
+*~
+.claude/settings.local.json
+
+# --- OS junk ---
+.DS_Store
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/

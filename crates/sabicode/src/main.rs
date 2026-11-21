@@ -1,0 +1,120 @@
+use sabicode_core::{ConfigTarget, ConfigurationService, paths};
+use sabicode_git::query_repository_state;
+use sabicode_lsp::LspIntelligenceEngine;
+use sabicode_search::{
+    PatternInfo, TextSearchQuery, index_workspace_files, quick_open_files, search_workspace,
+};
+use sabicode_syntax::SyntaxRegistry;
+use sabicode_terminal::TerminalService;
+use sabicode_theme::{SetiIconTheme, builtin_extensions_dir, load_color_theme, vscode_layout};
+use sabicode_ui::run_workbench_app;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Loads user `settings.json` and the workspace's `.vscode/settings.json` into the configuration layers.
+fn load_settings(config: &ConfigurationService, workspace_root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    let layers = [
+        (ConfigTarget::User, paths::user_settings_path()),
+        (ConfigTarget::Workspace, Some(paths::workspace_settings_path(workspace_root))),
+    ];
+    for (target, path) in layers {
+        if let Some(path) = path
+            && let Ok(raw) = std::fs::read_to_string(&path)
+            && let Err(e) = config.load_jsonc(target, &raw)
+        {
+            errors.push(format!("{}: {e}", path.display()));
+        }
+    }
+    errors
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let headless_check = args.iter().any(|a| a == "--check" || a == "--version");
+
+    let workspace_root = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let config = Arc::new(ConfigurationService::new());
+    for e in load_settings(&config, &workspace_root) {
+        eprintln!("settings: {e}");
+    }
+    let mut syntax_reg = SyntaxRegistry::new();
+    let ext_dir = builtin_extensions_dir();
+    let linked_grammars = ext_dir
+        .as_deref()
+        .map(|d| syntax_reg.scan_vscode_extensions_dir(d))
+        .unwrap_or(0);
+
+    let wanted_theme = config
+        .get_str("workbench.colorTheme")
+        .unwrap_or_else(|| "Default Dark Modern".into());
+    let theme = load_color_theme(ext_dir.as_deref(), &wanted_theme);
+
+    let seti_icons = ext_dir
+        .as_deref()
+        .map(|d| d.join("theme-seti/icons/vs-seti-icon-theme.json"))
+        .and_then(|p| SetiIconTheme::load_from_file(p).ok())
+        .unwrap_or_default();
+
+    if !headless_check {
+        run_workbench_app(workspace_root, theme, seti_icons, Arc::new(syntax_reg), config);
+        return;
+    }
+
+    // `--check`: headless smoke test of every subsystem (kept out of the normal startup path).
+    let gallery_provider = config
+        .get_str("extensions.gallery.provider")
+        .unwrap_or_default();
+    let indexed_files = index_workspace_files(&workspace_root, 3000);
+    let quick_hits = quick_open_files(&indexed_files, "main.rs", 5);
+    let search_res = search_workspace(
+        &workspace_root,
+        &indexed_files,
+        &TextSearchQuery::new(PatternInfo::new("SabiWorkbench")),
+    )
+    .unwrap_or_default();
+    let git_state = query_repository_state(&workspace_root);
+    let term_service = TerminalService::new(&workspace_root);
+    let lsp_engine = LspIntelligenceEngine::new(&workspace_root, &indexed_files);
+    let def_check = lsp_engine
+        .find_definition("SabiWorkbench")
+        .map(|s| format!("{}:{}", s.relative_path, s.line + 1))
+        .unwrap_or_else(|| "none".to_string());
+
+    println!(
+        "SabiCode v{} | Theme: '{}' ({} colors, {} token rules) | Linked Grammars: {} | Indexed Files: {} (QuickOpen top='{}', Search 'SabiWorkbench'={} hits in {} files) | Git: branch='{}' ({} staged, {} changes) | Terminal: {} ('{}') | LSP: {} symbols, {} diagnostics, def(SabiWorkbench)='{}' | Gallery: {} | Layout: ActivityBar={}px, StatusBar={}px",
+        env!("CARGO_PKG_VERSION"),
+        theme.name,
+        theme.colors.len(),
+        theme.token_rules.len(),
+        linked_grammars,
+        indexed_files.len(),
+        quick_hits
+            .first()
+            .map(|h| h.entry.relative_path.as_str())
+            .unwrap_or("none"),
+        search_res.total_matches,
+        search_res.file_matches.len(),
+        git_state.branch_name,
+        git_state.staged_changes.len(),
+        git_state.working_tree_changes.len(),
+        term_service.sessions.len(),
+        term_service
+            .active_session()
+            .map(|s| s.title.as_str())
+            .unwrap_or("none"),
+        lsp_engine.workspace_symbols.len(),
+        lsp_engine.diagnostics.len(),
+        def_check,
+        gallery_provider,
+        vscode_layout::ACTIVITY_BAR_WIDTH_PX,
+        vscode_layout::STATUS_BAR_HEIGHT_PX,
+    );
+}

@@ -1,0 +1,12 @@
+[package]
+name = "sabicode-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+regex.workspace = true
+globset.workspace = true
+sabicode-core.workspace = true
+sabicode-fs.workspace = true
+ignore.workspace = true

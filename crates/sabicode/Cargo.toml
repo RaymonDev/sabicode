@@ -1,0 +1,23 @@
+[package]
+name = "sabicode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sabicode"
+path = "src/main.rs"
+
+[dependencies]
+sabicode-core.workspace = true
+sabicode-theme.workspace = true
+sabicode-buffer.workspace = true
+sabicode-fs.workspace = true
+sabicode-syntax.workspace = true
+sabicode-editor.workspace = true
+sabicode-search.workspace = true
+sabicode-terminal.workspace = true
+sabicode-git.workspace = true
+sabicode-lsp.workspace = true
+sabicode-ui.workspace = true
+serde_json.workspace = true

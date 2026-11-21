@@ -1,0 +1,1432 @@
+//! Headless Editor ViewModel & Controller (`src/vs/editor/browser` & `src/vs/editor/contrib`):
+//! - Multi-cursor & selection (`Cursor`, `add_cursor_next_occurrence` / `Ctrl+D`)
+//! - Virtualized viewport line rendering (O(visible_lines) highlight slicing, cached fold/diff state)
+//! - In-file Find (`Ctrl+F`)
+//! - Code folding (`toggle_fold_at_line`), auto-indent, and line comment toggle (`Ctrl+/`)
+
+use sabicode_buffer::{Position, TextBuffer, TextEdit};
+use sabicode_fs::{TextEncoding, read_text_file, write_text_file_atomic};
+use sabicode_git::{GutterDiffKind, compute_gutter_diff_markers};
+use sabicode_syntax::textmate::{CompiledGrammar, GrammarRegistry, LineState};
+use sabicode_syntax::{
+    HighlightSpan, LanguageInfo, SyntaxRegistry, compute_fold_regions, highlight_line, spans_from_tokens,
+};
+use sabicode_theme::{ResolvedTokenStyle, Rgba, VsCodeTheme};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    /// Active caret char index in the rope.
+    pub head: usize,
+    /// Selection anchor char index (`anchor == head` means no selection).
+    pub anchor: usize,
+}
+
+impl Cursor {
+    pub const fn new(char_idx: usize) -> Self {
+        Self {
+            head: char_idx,
+            anchor: char_idx,
+        }
+    }
+
+    pub fn selection_range(&self) -> Range<usize> {
+        if self.head <= self.anchor {
+            self.head..self.anchor
+        } else {
+            self.anchor..self.head
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.head == self.anchor
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VisibleLine {
+    /// 1-based line number for the gutter.
+    pub line_number: usize,
+    /// 0-based line index in the buffer.
+    pub line_index: usize,
+    pub is_active_line: bool,
+    pub is_fold_start: bool,
+    pub is_folded: bool,
+    pub cursor_column: Option<usize>,
+    pub gutter_diff: Option<GutterDiffKind>,
+    pub spans: Vec<HighlightSpan>,
+    /// `spans` split at caret / selection / squiggle boundaries, ready to draw.
+    pub segments: Vec<LineSegment>,
+    /// A caret sits after the last character of the line.
+    pub caret_at_end: bool,
+    /// The selection covers this line's line break (drawn as a small block after the text).
+    pub eol_selected: bool,
+}
+
+/// A run of one line with uniform styling and decorations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineSegment {
+    pub text: String,
+    pub color: Rgba,
+    pub italic: bool,
+    pub bold: bool,
+    pub selected: bool,
+    /// Wavy underline color (`editorError.foreground`, ...), for diagnostics.
+    pub squiggle: Option<Rgba>,
+    /// A caret is drawn at the start of this segment.
+    pub caret_before: bool,
+}
+
+/// A diagnostic range to underline, in LSP coordinates (0-based lines, UTF-16 columns).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Squiggle {
+    pub start: Position,
+    pub end: Position,
+    pub color: Rgba,
+}
+
+/// Line-local char column of a UTF-16 column in `line`.
+fn utf16_col_to_char(line: &str, col16: usize) -> usize {
+    let mut units = 0;
+    for (i, ch) in line.chars().enumerate() {
+        if units >= col16 {
+            return i;
+        }
+        units += ch.len_utf16();
+    }
+    line.chars().count()
+}
+
+/// Splits highlight spans into drawable segments at every decoration boundary (all in line-local chars).
+fn build_segments(
+    spans: &[HighlightSpan],
+    carets: &[usize],
+    selections: &[Range<usize>],
+    squiggles: &[(Range<usize>, Rgba)],
+) -> Vec<LineSegment> {
+    let mut cuts: Vec<usize> = carets.to_vec();
+    for r in selections {
+        cuts.extend([r.start, r.end]);
+    }
+    for (r, _) in squiggles {
+        cuts.extend([r.start, r.end]);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut out = Vec::with_capacity(spans.len());
+    let mut col = 0usize;
+    for span in spans {
+        let chars: Vec<char> = span.text.chars().collect();
+        let (start, end) = (col, col + chars.len());
+        let mut piece_start = start;
+        let inner = cuts.iter().copied().filter(|&c| c > start && c < end);
+        for piece_end in inner.chain(std::iter::once(end)) {
+            if piece_end > piece_start {
+                let a = piece_start;
+                out.push(LineSegment {
+                    text: chars[a - start..piece_end - start].iter().collect(),
+                    color: span.color,
+                    italic: span.italic,
+                    bold: span.bold,
+                    selected: selections.iter().any(|r| r.start <= a && a < r.end),
+                    squiggle: squiggles.iter().find(|(r, _)| r.start <= a && a < r.end).map(|(_, c)| *c),
+                    caret_before: carets.contains(&a),
+                });
+            }
+            piece_start = piece_end;
+        }
+        col = end;
+    }
+    out
+}
+
+/// Whole-document derived state that is expensive to compute (O(file)), cached per buffer version
+/// so rendering a frame only costs O(visible lines).
+#[derive(Debug, Clone)]
+struct DocumentViewCache {
+    buffer_version: u64,
+    head_key: Option<(usize, usize)>,
+    /// fold start line -> fold end line (outermost region starting on that line).
+    folds: HashMap<usize, usize>,
+    diff_markers: HashMap<usize, GutterDiffKind>,
+}
+
+/// Incremental TextMate tokenization state for one document (like VS Code's `TextMateTokenizationSupport`
+/// + `TokenizationStateStore`): the tokenizer state at the start of every line reached so far, and the
+/// colored spans of every tokenized line. Edits invalidate from the first changed line downwards only.
+#[derive(Clone)]
+struct TokenizationCache {
+    grammar: Arc<CompiledGrammar>,
+    buffer_version: u64,
+    theme_name: String,
+    /// `states[i]` = tokenizer state at the start of line `i`.
+    states: Vec<LineState>,
+    /// `spans[i]` = colored spans of line `i`, once tokenized.
+    spans: Vec<Option<Vec<HighlightSpan>>>,
+    style_cache: HashMap<Vec<Arc<str>>, ResolvedTokenStyle>,
+}
+
+/// Time spent per frame catching up on tokenization; the rest is done on following frames.
+const TOKENIZATION_BUDGET: Duration = Duration::from_millis(12);
+
+fn line_without_eol(rope: &ropey::Rope, line: usize) -> String {
+    let mut s = rope.line(line).to_string();
+    while s.ends_with('\n') || s.ends_with('\r') {
+        s.pop();
+    }
+    s
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Maps a char offset in the pre-edit document to the post-edit document.
+/// `edits` must be sorted by start, non-overlapping, and expressed against the pre-edit document.
+/// An insertion exactly at `p` pushes `p` after the inserted text.
+fn map_offset(p: usize, edits: &[TextEdit]) -> usize {
+    let mut shift: isize = 0;
+    for e in edits {
+        if e.range.start > p {
+            break;
+        }
+        let len = (e.range.end - e.range.start) as isize;
+        let new_len = e.new_text.chars().count() as isize;
+        if e.range.end <= p {
+            shift += new_len - len;
+        } else {
+            // `p` was strictly inside a replaced range: collapse to the start of the replacement.
+            return (e.range.start as isize + shift) as usize;
+        }
+    }
+    (p as isize + shift).max(0) as usize
+}
+
+#[derive(Clone)]
+pub struct EditorTab {
+    pub title: String,
+    pub file_path: Option<PathBuf>,
+    pub encoding: TextEncoding,
+    pub language: LanguageInfo,
+    pub buffer: TextBuffer,
+    pub cursors: Vec<Cursor>,
+    pub scroll_top_line: usize,
+    pub visible_line_count: usize,
+    pub folded_start_lines: HashSet<usize>,
+    pub find_query: String,
+    pub replace_text: String,
+    pub find_open: bool,
+    pub git_head_text: Option<String>,
+    view_cache: RefCell<Option<DocumentViewCache>>,
+    /// TextMate grammar registry + root scope for this document's language, if it has a grammar.
+    syntax: Option<(Arc<GrammarRegistry>, String)>,
+    token_cache: RefCell<Option<TokenizationCache>>,
+    tokenization_pending: Cell<bool>,
+}
+
+impl EditorTab {
+    fn with_buffer(
+        title: String,
+        file_path: Option<PathBuf>,
+        encoding: TextEncoding,
+        language: LanguageInfo,
+        buffer: TextBuffer,
+    ) -> Self {
+        Self {
+            title,
+            file_path,
+            encoding,
+            language,
+            buffer,
+            cursors: vec![Cursor::new(0)],
+            scroll_top_line: 0,
+            visible_line_count: 36,
+            folded_start_lines: HashSet::new(),
+            find_query: String::new(),
+            replace_text: String::new(),
+            find_open: false,
+            git_head_text: None,
+            view_cache: RefCell::new(None),
+            syntax: None,
+            token_cache: RefCell::new(None),
+            tokenization_pending: Cell::new(false),
+        }
+    }
+
+    /// Enables real TextMate highlighting using the language's grammar from `syntax_reg`.
+    pub fn attach_syntax(&mut self, syntax_reg: &SyntaxRegistry) {
+        self.syntax = self
+            .language
+            .scope_name
+            .clone()
+            .map(|scope| (syntax_reg.grammars(), scope));
+        *self.token_cache.borrow_mut() = None;
+    }
+
+    /// True while some visible lines are still shown with fallback colors because the TextMate
+    /// tokenizer has not reached them yet; the UI should schedule another frame.
+    pub fn tokenization_pending(&self) -> bool {
+        self.tokenization_pending.get()
+    }
+
+    pub fn new_untitled(title: impl Into<String>, text: &str, language: LanguageInfo) -> Self {
+        Self::with_buffer(
+            title.into(),
+            None,
+            TextEncoding::Utf8,
+            language,
+            TextBuffer::from_text(text),
+        )
+    }
+
+    pub fn open_file(path: impl AsRef<Path>, syntax_reg: &SyntaxRegistry) -> Result<Self, sabicode_fs::FsError> {
+        let path = path.as_ref();
+        let decoded = read_text_file(path)?;
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled")
+            .to_owned();
+        let language = syntax_reg.detect_language(path);
+        let mut tab = Self::with_buffer(
+            title,
+            Some(path.to_path_buf()),
+            decoded.encoding,
+            language,
+            TextBuffer::from_text(&decoded.text),
+        );
+        tab.attach_syntax(syntax_reg);
+        Ok(tab)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.buffer.is_dirty()
+    }
+
+    pub fn save(&mut self) -> Result<bool, sabicode_fs::FsError> {
+        let Some(path) = &self.file_path else {
+            return Ok(false);
+        };
+        write_text_file_atomic(path, &self.buffer.text(), self.encoding)?;
+        self.buffer.mark_saved();
+        Ok(true)
+    }
+
+    pub fn primary_cursor(&self) -> Cursor {
+        self.cursors.first().copied().unwrap_or(Cursor::new(0))
+    }
+
+    pub fn primary_position_1based(&self) -> (usize, usize) {
+        let pos: Position = self.buffer.char_to_position(self.primary_cursor().head);
+        (pos.line + 1, pos.character_utf16 + 1)
+    }
+
+    /// Moves the primary cursor to `(line_0based, col_0based)` and scrolls the viewport to reveal it.
+    pub fn reveal_line_column(&mut self, line_0based: usize, col_0based: usize) {
+        let char_idx = self.buffer.position_to_char(Position {
+            line: line_0based,
+            character_utf16: col_0based,
+        });
+        self.cursors = vec![Cursor::new(char_idx)];
+        self.ensure_primary_cursor_visible();
+    }
+
+    fn word_bounds_at(&self, pos: usize) -> Range<usize> {
+        let rope = self.buffer.rope();
+        let total = rope.len_chars();
+        let pos = pos.min(total);
+        let mut start = pos;
+        while start > 0 && is_word_char(rope.char(start - 1)) {
+            start -= 1;
+        }
+        let mut end = pos;
+        while end < total && is_word_char(rope.char(end)) {
+            end += 1;
+        }
+        start..end
+    }
+
+    /// Returns the identifier prefix immediately preceding the primary cursor head and its char range.
+    pub fn prefix_at_primary_cursor(&self) -> (String, Range<usize>) {
+        let head = self.primary_cursor().head.min(self.buffer.len_chars());
+        let start = self.word_bounds_at(head).start;
+        (self.buffer.rope().slice(start..head).to_string(), start..head)
+    }
+
+    /// Returns the full identifier word at or adjacent to the primary cursor head.
+    pub fn word_at_primary_cursor(&self) -> Option<(String, Range<usize>)> {
+        let r = self.word_bounds_at(self.primary_cursor().head);
+        (r.start < r.end).then(|| (self.buffer.rope().slice(r.clone()).to_string(), r))
+    }
+
+    /// Removes cursors that duplicate or overlap an earlier cursor (the earlier one wins, so the primary is kept).
+    fn dedup_cursors(&mut self) {
+        let mut kept: Vec<Cursor> = Vec::with_capacity(self.cursors.len());
+        for c in self.cursors.drain(..) {
+            let r = c.selection_range();
+            let clashes = kept.iter().any(|k| {
+                let kr = k.selection_range();
+                kr == r || (r.start < kr.end && kr.start < r.end)
+            });
+            if !clashes {
+                kept.push(c);
+            }
+        }
+        if kept.is_empty() {
+            kept.push(Cursor::new(0));
+        }
+        self.cursors = kept;
+    }
+
+    /// Applies one edit per cursor as a single undoable transaction and maps every cursor through it.
+    /// When `collapse` is set, each cursor ends up as a caret after its own edit.
+    fn apply_cursor_edits(&mut self, edits: Vec<TextEdit>, collapse: bool) {
+        let mut sorted = edits;
+        sorted.sort_by_key(|e| e.range.start);
+        // Drop overlapping edits (can only happen with overlapping cursors, which dedup prevents).
+        let mut non_overlapping: Vec<TextEdit> = Vec::with_capacity(sorted.len());
+        for e in sorted {
+            if non_overlapping.last().is_none_or(|last| last.range.end <= e.range.start) {
+                non_overlapping.push(e);
+            }
+        }
+        for c in &mut self.cursors {
+            let head = map_offset(c.head, &non_overlapping);
+            let anchor = map_offset(c.anchor, &non_overlapping);
+            *c = if collapse {
+                Cursor::new(head.max(anchor))
+            } else {
+                Cursor { head, anchor }
+            };
+        }
+        self.buffer.apply_edits(non_overlapping);
+        let max = self.buffer.len_chars();
+        for c in &mut self.cursors {
+            c.head = c.head.min(max);
+            c.anchor = c.anchor.min(max);
+        }
+        self.dedup_cursors();
+        self.ensure_primary_cursor_visible();
+    }
+
+    /// Converts an LSP position (`line`, UTF-16 column) to a char index.
+    pub fn lsp_position_to_char(&self, (line, col): (usize, usize)) -> usize {
+        self.buffer.position_to_char(Position::new(line, col))
+    }
+
+    /// Primary caret as an LSP position (`line`, UTF-16 column).
+    pub fn primary_lsp_position(&self) -> (usize, usize) {
+        let p = self.buffer.char_to_position(self.primary_cursor().head);
+        (p.line, p.character_utf16)
+    }
+
+    /// Accepts a language-server completion: replaces `start..caret` with `text` and applies `additional`
+    /// edits (e.g. auto-imports) in one undo step. The caret lands at `caret_in_text` (first snippet tab
+    /// stop) or after the inserted text. Additional edits overlapping the main range are dropped.
+    pub fn apply_completion(
+        &mut self,
+        start: usize,
+        text: &str,
+        caret_in_text: Option<usize>,
+        additional: Vec<TextEdit>,
+    ) {
+        let head = self.primary_cursor().head.min(self.buffer.len_chars());
+        let start = start.min(head);
+        let extra: Vec<TextEdit> = additional
+            .into_iter()
+            .filter(|e| e.range.end <= start || e.range.start >= head)
+            .collect();
+        let shift_before: isize = extra
+            .iter()
+            .filter(|e| e.range.end <= start)
+            .map(|e| e.new_text.chars().count() as isize - (e.range.end - e.range.start) as isize)
+            .sum();
+        let mut all = extra;
+        all.push(TextEdit {
+            range: start..head,
+            new_text: text.to_string(),
+        });
+        self.buffer.apply_edits(all);
+        let caret = (start as isize + shift_before).max(0) as usize
+            + caret_in_text.unwrap_or_else(|| text.chars().count());
+        self.cursors = vec![Cursor::new(caret.min(self.buffer.len_chars()))];
+        self.ensure_primary_cursor_visible();
+    }
+
+    /// Applies language-server text edits (`((line, col16), (line, col16), new_text)`, all relative to the
+    /// current document, as LSP specifies) as one undo step, mapping cursors through them.
+    pub fn apply_position_edits(&mut self, edits: Vec<((usize, usize), (usize, usize), String)>) {
+        let edits: Vec<TextEdit> = edits
+            .into_iter()
+            .map(|(s, e, t)| TextEdit {
+                range: self.lsp_position_to_char(s)..self.lsp_position_to_char(e).max(self.lsp_position_to_char(s)),
+                new_text: t,
+            })
+            .collect();
+        if !edits.is_empty() {
+            self.apply_cursor_edits(edits, false);
+        }
+    }
+
+    /// Text of all selections (VS Code copies the whole line when the selection is empty).
+    pub fn selection_text_for_clipboard(&self) -> String {
+        let rope = self.buffer.rope();
+        let mut parts = Vec::new();
+        for c in &self.cursors {
+            if c.is_empty() {
+                let line = rope.char_to_line(c.head.min(rope.len_chars()));
+                parts.push(rope.line(line).to_string());
+            } else {
+                parts.push(rope.slice(c.selection_range()).to_string());
+            }
+        }
+        parts.join("")
+    }
+
+    /// Cut: deletes the selections (or the whole caret lines when nothing is selected).
+    pub fn cut_selection(&mut self) {
+        let rope = self.buffer.rope();
+        let edits: Vec<TextEdit> = self
+            .cursors
+            .iter()
+            .map(|c| {
+                let range = if c.is_empty() {
+                    let line = rope.char_to_line(c.head.min(rope.len_chars()));
+                    let start = rope.line_to_char(line);
+                    start..start + rope.line(line).len_chars()
+                } else {
+                    c.selection_range()
+                };
+                TextEdit {
+                    range,
+                    new_text: String::new(),
+                }
+            })
+            .collect();
+        self.apply_cursor_edits(edits, true);
+    }
+
+    /// Replaces the identifier prefix before the primary cursor with `insert_text` (accepting a completion item).
+    pub fn accept_completion(&mut self, insert_text: &str) {
+        let (_, range) = self.prefix_at_primary_cursor();
+        self.cursors = vec![Cursor { anchor: range.start, head: range.end }];
+        self.insert_text(insert_text);
+    }
+
+    /// Inserts text at all active cursors (replacing selections) as a single undoable transaction.
+    pub fn insert_text(&mut self, text: &str) {
+        self.dedup_cursors();
+        let edits = self
+            .cursors
+            .iter()
+            .map(|c| TextEdit {
+                range: c.selection_range(),
+                new_text: text.to_owned(),
+            })
+            .collect();
+        self.apply_cursor_edits(edits, true);
+    }
+
+    /// Char index of the grapheme-ish boundary before `pos`, treating `\r\n` as a single unit.
+    fn prev_boundary(&self, pos: usize) -> usize {
+        let rope = self.buffer.rope();
+        if pos >= 2 && rope.char(pos - 1) == '\n' && rope.char(pos - 2) == '\r' {
+            pos - 2
+        } else {
+            pos.saturating_sub(1)
+        }
+    }
+
+    /// Char index of the boundary after `pos`, treating `\r\n` as a single unit.
+    fn next_boundary(&self, pos: usize) -> usize {
+        let rope = self.buffer.rope();
+        let total = rope.len_chars();
+        if pos + 1 < total && rope.char(pos) == '\r' && rope.char(pos + 1) == '\n' {
+            pos + 2
+        } else {
+            (pos + 1).min(total)
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        self.dedup_cursors();
+        let edits = self
+            .cursors
+            .iter()
+            .map(|c| {
+                let range = if !c.is_empty() {
+                    c.selection_range()
+                } else {
+                    self.prev_boundary(c.head)..c.head
+                };
+                TextEdit {
+                    range,
+                    new_text: String::new(),
+                }
+            })
+            .collect();
+        self.apply_cursor_edits(edits, true);
+    }
+
+    /// Inserts a newline at every cursor, preserving that line's leading indentation (plus one level after `{`).
+    pub fn insert_newline_auto_indent(&mut self) {
+        self.dedup_cursors();
+        let eol = self.buffer.line_ending().as_str();
+        let edits = self
+            .cursors
+            .iter()
+            .map(|c| {
+                let rope = self.buffer.rope();
+                let range = c.selection_range();
+                let line_idx = rope.char_to_line(range.start.min(rope.len_chars()));
+                let line_start = rope.line_to_char(line_idx);
+                let line_str = rope.line(line_idx).to_string();
+                let leading_ws: String = line_str
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                let before_cursor = rope.slice(line_start..range.start).to_string();
+                let extra = if before_cursor.trim_end().ends_with(['{', '[', '(']) {
+                    if leading_ws.starts_with('\t') { "\t" } else { "    " }
+                } else {
+                    ""
+                };
+                TextEdit {
+                    range,
+                    new_text: format!("{eol}{leading_ws}{extra}"),
+                }
+            })
+            .collect();
+        self.apply_cursor_edits(edits, true);
+    }
+
+    /// Toggles line comments on every line touched by a cursor or selection (`Ctrl+/`).
+    /// Like VS Code: if every non-blank line is commented, uncomment; otherwise comment at the minimum indentation.
+    pub fn toggle_line_comment(&mut self) {
+        let token = self.language.line_comment.trim().to_string();
+        if token.is_empty() {
+            return;
+        }
+        let rope = self.buffer.rope();
+        let total = rope.len_chars();
+        let mut lines: Vec<usize> = Vec::new();
+        for c in &self.cursors {
+            let r = c.selection_range();
+            let start_line = rope.char_to_line(r.start.min(total));
+            let mut end_line = rope.char_to_line(r.end.min(total));
+            // A selection ending at column 0 does not include that last line.
+            if end_line > start_line && rope.line_to_char(end_line) == r.end {
+                end_line -= 1;
+            }
+            lines.extend(start_line..=end_line);
+        }
+        lines.sort_unstable();
+        lines.dedup();
+
+        struct LineInfo {
+            start: usize,
+            indent: usize,
+            text: String,
+        }
+        let infos: Vec<LineInfo> = lines
+            .iter()
+            .map(|&l| {
+                let start = rope.line_to_char(l);
+                let text: String = rope.line(l).to_string();
+                let indent = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                LineInfo { start, indent, text }
+            })
+            .filter(|i| !i.text.trim().is_empty())
+            .collect();
+        if infos.is_empty() {
+            return;
+        }
+
+        let all_commented = infos
+            .iter()
+            .all(|i| i.text.chars().skip(i.indent).collect::<String>().starts_with(&token));
+        let token_len = token.chars().count();
+        let edits: Vec<TextEdit> = if all_commented {
+            infos
+                .iter()
+                .map(|i| {
+                    let after: String = i.text.chars().skip(i.indent + token_len).take(1).collect();
+                    let remove = token_len + usize::from(after == " ");
+                    let at = i.start + i.indent;
+                    TextEdit {
+                        range: at..at + remove,
+                        new_text: String::new(),
+                    }
+                })
+                .collect()
+        } else {
+            let min_indent = infos.iter().map(|i| i.indent).min().unwrap_or(0);
+            infos
+                .iter()
+                .map(|i| {
+                    let at = i.start + min_indent;
+                    TextEdit {
+                        range: at..at,
+                        new_text: format!("{token} "),
+                    }
+                })
+                .collect()
+        };
+        self.apply_cursor_edits(edits, false);
+    }
+
+    /// Undo (`Ctrl+Z`), placing a single caret at the restored location.
+    pub fn undo(&mut self) -> bool {
+        match self.buffer.undo() {
+            Some(caret) => {
+                self.cursors = vec![Cursor::new(caret)];
+                self.ensure_primary_cursor_visible();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Redo (`Ctrl+Y` / `Ctrl+Shift+Z`), placing a single caret after the re-applied edit.
+    pub fn redo(&mut self) -> bool {
+        match self.buffer.redo() {
+            Some(caret) => {
+                self.cursors = vec![Cursor::new(caret)];
+                self.ensure_primary_cursor_visible();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Multi-cursor `Ctrl+D`: selects the current word, or adds a cursor at the next occurrence (wrapping around).
+    pub fn add_cursor_next_occurrence(&mut self) {
+        let last = *self.cursors.last().unwrap_or(&Cursor::new(0));
+        if last.is_empty() {
+            let r = self.word_bounds_at(last.head);
+            if r.end > r.start
+                && let Some(c) = self.cursors.last_mut()
+            {
+                c.anchor = r.start;
+                c.head = r.end;
+            }
+            return;
+        }
+
+        let rope = self.buffer.rope();
+        let needle = rope.slice(last.selection_range()).to_string();
+        if needle.is_empty() {
+            return;
+        }
+        let needle_chars = needle.chars().count();
+        let text = rope.to_string();
+        let from_char = last.selection_range().end;
+        let from_byte = rope.char_to_byte(from_char);
+        let found_byte = text[from_byte..]
+            .find(&needle)
+            .map(|off| from_byte + off)
+            .or_else(|| text.find(&needle));
+        let Some(b) = found_byte else {
+            return;
+        };
+        let match_start = rope.byte_to_char(b);
+        let candidate = match_start..match_start + needle_chars;
+        if self.cursors.iter().any(|c| c.selection_range() == candidate) {
+            return;
+        }
+        self.cursors.push(Cursor {
+            anchor: candidate.start,
+            head: candidate.end,
+        });
+    }
+
+    pub fn move_left(&mut self) {
+        let moved: Vec<Cursor> = self
+            .cursors
+            .iter()
+            .map(|c| {
+                if c.is_empty() {
+                    Cursor::new(self.prev_boundary(c.head))
+                } else {
+                    Cursor::new(c.selection_range().start)
+                }
+            })
+            .collect();
+        self.cursors = moved;
+        self.dedup_cursors();
+        self.ensure_primary_cursor_visible();
+    }
+
+    pub fn move_right(&mut self) {
+        let moved: Vec<Cursor> = self
+            .cursors
+            .iter()
+            .map(|c| {
+                if c.is_empty() {
+                    Cursor::new(self.next_boundary(c.head))
+                } else {
+                    Cursor::new(c.selection_range().end)
+                }
+            })
+            .collect();
+        self.cursors = moved;
+        self.dedup_cursors();
+        self.ensure_primary_cursor_visible();
+    }
+
+    fn move_vertical(&mut self, down: bool) {
+        let last_line = self.buffer.len_lines().saturating_sub(1);
+        let moved: Vec<Cursor> = self
+            .cursors
+            .iter()
+            .map(|c| {
+                let pos = self.buffer.char_to_position(c.head);
+                let target_line = if down {
+                    (pos.line + 1).min(last_line)
+                } else {
+                    pos.line.saturating_sub(1)
+                };
+                if target_line == pos.line {
+                    // VS Code moves to line start/end when already on the first/last line.
+                    let line_start = self.buffer.rope().line_to_char(pos.line);
+                    let target = if down {
+                        line_start + self.buffer.line_content_len_chars(pos.line)
+                    } else {
+                        line_start
+                    };
+                    Cursor::new(target)
+                } else {
+                    Cursor::new(
+                        self.buffer
+                            .position_to_char(Position::new(target_line, pos.character_utf16)),
+                    )
+                }
+            })
+            .collect();
+        self.cursors = moved;
+        self.dedup_cursors();
+        self.ensure_primary_cursor_visible();
+    }
+
+    pub fn move_up(&mut self) {
+        self.move_vertical(false);
+    }
+
+    pub fn move_down(&mut self) {
+        self.move_vertical(true);
+    }
+
+    /// Moves every cursor with `target(head) -> new head`. With `extend` (Shift held) the anchor stays put,
+    /// growing the selection; otherwise the selection collapses.
+    fn move_cursors_with(&mut self, extend: bool, target: impl Fn(&Self, &Cursor) -> usize) {
+        let moved: Vec<Cursor> = self
+            .cursors
+            .iter()
+            .map(|c| {
+                let head = target(self, c);
+                if extend {
+                    Cursor { anchor: c.anchor, head }
+                } else {
+                    Cursor::new(head)
+                }
+            })
+            .collect();
+        self.cursors = moved;
+        self.dedup_cursors();
+        self.ensure_primary_cursor_visible();
+    }
+
+    /// `cursorHome`: VS Code's "smart home" — first non-whitespace character, or column 0 when already there.
+    pub fn move_home(&mut self, extend: bool) {
+        self.move_cursors_with(extend, |this, c| {
+            let rope = this.buffer.rope();
+            let line = rope.char_to_line(c.head.min(rope.len_chars()));
+            let line_start = rope.line_to_char(line);
+            let content_len = this.buffer.line_content_len_chars(line);
+            let first_non_ws = rope
+                .line(line)
+                .chars()
+                .take(content_len)
+                .take_while(|ch| *ch == ' ' || *ch == '\t')
+                .count();
+            let smart = line_start + first_non_ws;
+            if c.head == smart { line_start } else { smart }
+        });
+    }
+
+    /// `cursorEnd`: end of the line's content (before the line ending).
+    pub fn move_end(&mut self, extend: bool) {
+        self.move_cursors_with(extend, |this, c| {
+            let rope = this.buffer.rope();
+            let line = rope.char_to_line(c.head.min(rope.len_chars()));
+            rope.line_to_char(line) + this.buffer.line_content_len_chars(line)
+        });
+    }
+
+    /// `cursorTop` / `cursorBottom` (Ctrl+Home / Ctrl+End).
+    pub fn move_document_edge(&mut self, end: bool, extend: bool) {
+        self.move_cursors_with(extend, |this, _| if end { this.buffer.len_chars() } else { 0 });
+        if !extend {
+            self.cursors.truncate(1);
+        }
+    }
+
+    /// `cursorLeft`/`cursorRight`/`cursorUp`/`cursorDown` with Shift: extend the selection by one unit.
+    pub fn extend_selection(&mut self, key: &str) {
+        self.move_cursors_with(true, |this, c| match key {
+            "left" => this.prev_boundary(c.head),
+            "right" => this.next_boundary(c.head),
+            "up" | "down" => {
+                let pos = this.buffer.char_to_position(c.head);
+                let last_line = this.buffer.len_lines().saturating_sub(1);
+                let target_line = if key == "down" {
+                    (pos.line + 1).min(last_line)
+                } else {
+                    pos.line.saturating_sub(1)
+                };
+                if target_line == pos.line {
+                    let line_start = this.buffer.rope().line_to_char(pos.line);
+                    if key == "down" {
+                        line_start + this.buffer.line_content_len_chars(pos.line)
+                    } else {
+                        line_start
+                    }
+                } else {
+                    this.buffer
+                        .position_to_char(Position::new(target_line, pos.character_utf16))
+                }
+            }
+            _ => c.head,
+        });
+    }
+
+    /// `cursorPageUp` / `cursorPageDown`: move by one viewport height and scroll with it.
+    pub fn move_page(&mut self, down: bool, extend: bool) {
+        let page = self.visible_line_count.saturating_sub(1).max(1);
+        self.move_cursors_with(extend, |this, c| {
+            let pos = this.buffer.char_to_position(c.head);
+            let last_line = this.buffer.len_lines().saturating_sub(1);
+            let target_line = if down {
+                (pos.line + page).min(last_line)
+            } else {
+                pos.line.saturating_sub(page)
+            };
+            this.buffer
+                .position_to_char(Position::new(target_line, pos.character_utf16))
+        });
+        self.scroll_lines(if down { page as isize } else { -(page as isize) });
+        self.ensure_primary_cursor_visible();
+    }
+
+    /// `deleteRight` (Delete key): deletes the selection, or the character after each caret (`\r\n` as one).
+    pub fn delete_forward(&mut self) {
+        self.dedup_cursors();
+        let edits = self
+            .cursors
+            .iter()
+            .map(|c| {
+                let range = if !c.is_empty() {
+                    c.selection_range()
+                } else {
+                    c.head..self.next_boundary(c.head)
+                };
+                TextEdit {
+                    range,
+                    new_text: String::new(),
+                }
+            })
+            .filter(|e| !e.range.is_empty())
+            .collect::<Vec<_>>();
+        if !edits.is_empty() {
+            self.apply_cursor_edits(edits, true);
+        }
+    }
+
+    pub fn scroll_lines(&mut self, delta: isize) {
+        let max_top = self.buffer.len_lines().saturating_sub(5);
+        if delta < 0 {
+            self.scroll_top_line = self.scroll_top_line.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.scroll_top_line = (self.scroll_top_line + delta as usize).min(max_top);
+        }
+    }
+
+    pub fn ensure_primary_cursor_visible(&mut self) {
+        let line = self
+            .buffer
+            .rope()
+            .char_to_line(self.primary_cursor().head.min(self.buffer.len_chars()));
+        if line < self.scroll_top_line {
+            self.scroll_top_line = line;
+        } else if line >= self.scroll_top_line + self.visible_line_count {
+            self.scroll_top_line = line.saturating_sub(self.visible_line_count.saturating_sub(1));
+        }
+    }
+
+    /// Toggles code folding at `line_index`.
+    pub fn toggle_fold_at_line(&mut self, line_index: usize) {
+        if !self.folded_start_lines.remove(&line_index) {
+            self.folded_start_lines.insert(line_index);
+        }
+    }
+
+    /// In-file Find Next (`Ctrl+F` / `F3`), wrapping around to the top of the document.
+    pub fn find_next(&mut self) -> bool {
+        if self.find_query.is_empty() {
+            return false;
+        }
+        let rope = self.buffer.rope();
+        let full = rope.to_string();
+        let needle = &self.find_query;
+        let from_char = self.primary_cursor().selection_range().end.min(rope.len_chars());
+        let from_byte = rope.char_to_byte(from_char);
+
+        let found_byte = full[from_byte..]
+            .find(needle.as_str())
+            .map(|off| from_byte + off)
+            .or_else(|| full.find(needle.as_str()));
+
+        if let Some(b_start) = found_byte {
+            let c_start = rope.byte_to_char(b_start);
+            let c_end = c_start + needle.chars().count();
+            self.cursors = vec![Cursor {
+                anchor: c_start,
+                head: c_end,
+            }];
+            self.ensure_primary_cursor_visible();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Recomputes fold regions and quick-diff markers only when the buffer or HEAD text changed.
+    fn ensure_view_cache(&self) {
+        let head_key = self
+            .git_head_text
+            .as_deref()
+            .map(|s| (s.as_ptr() as usize, s.len()));
+        let version = self.buffer.version();
+        {
+            let cache = self.view_cache.borrow();
+            if let Some(c) = cache.as_ref()
+                && c.buffer_version == version
+                && c.head_key == head_key
+            {
+                return;
+            }
+        }
+        let rope = self.buffer.rope();
+        let all_lines: Vec<String> = (0..rope.len_lines()).map(|i| rope.line(i).to_string()).collect();
+        let mut folds: HashMap<usize, usize> = HashMap::new();
+        for r in compute_fold_regions(&all_lines) {
+            let e = folds.entry(r.start_line).or_insert(r.end_line);
+            *e = (*e).max(r.end_line);
+        }
+        let diff_markers = self
+            .git_head_text
+            .as_deref()
+            .map(|head| compute_gutter_diff_markers(head, &self.buffer.text()))
+            .unwrap_or_default();
+        *self.view_cache.borrow_mut() = Some(DocumentViewCache {
+            buffer_version: version,
+            head_key,
+            folds,
+            diff_markers,
+        });
+    }
+
+    /// Brings the TextMate cache up to date with the buffer and theme. Returns false without a grammar.
+    fn sync_token_cache(&self, theme: &VsCodeTheme) -> bool {
+        let Some((registry, scope)) = &self.syntax else {
+            return false;
+        };
+        let mut slot = self.token_cache.borrow_mut();
+        if slot.is_none() {
+            let Some(grammar) = registry.grammar(scope) else {
+                return false;
+            };
+            let initial = grammar.initial_state();
+            *slot = Some(TokenizationCache {
+                grammar,
+                buffer_version: self.buffer.version(),
+                theme_name: theme.name.clone(),
+                states: vec![initial],
+                spans: Vec::new(),
+                style_cache: HashMap::new(),
+            });
+        }
+        let cache = slot.as_mut().expect("just initialised");
+        if let Some(first) = self.buffer.first_changed_line_since(cache.buffer_version) {
+            // The start state of `first` is still valid; everything from that line on is stale.
+            cache.states.truncate(first + 1);
+            cache.spans.truncate(first);
+        }
+        cache.buffer_version = self.buffer.version();
+        if cache.theme_name != theme.name {
+            cache.theme_name = theme.name.clone();
+            cache.spans.clear();
+            cache.style_cache.clear();
+        }
+        true
+    }
+
+    /// Tokenizes `line` (whose start state must be known), storing its spans and the next line's state.
+    fn tokenize_cached_line(&self, cache: &mut TokenizationCache, line: usize, theme: &VsCodeTheme) {
+        let text = line_without_eol(self.buffer.rope(), line);
+        let (tokens, next) = cache.grammar.tokenize_line(&text, &cache.states[line], line == 0);
+        let spans = spans_from_tokens(&text, &tokens, theme, &mut cache.style_cache);
+        if cache.spans.len() <= line {
+            cache.spans.resize(line + 1, None);
+        }
+        cache.spans[line] = Some(spans);
+        if cache.states.len() == line + 1 {
+            cache.states.push(next);
+        } else if cache.states[line + 1] != next {
+            // The end state changed (e.g. a `/*` was typed): every following line must be re-tokenized.
+            cache.states.truncate(line + 1);
+            cache.states.push(next);
+            cache.spans.truncate(line + 1);
+        }
+    }
+
+    /// TextMate spans for `line`, advancing the tokenizer until `deadline`.
+    /// `None` = the tokenizer has not reached the line yet (the caller uses fallback colors).
+    fn textmate_spans(&self, line: usize, theme: &VsCodeTheme, deadline: Instant) -> Option<Vec<HighlightSpan>> {
+        let mut slot = self.token_cache.borrow_mut();
+        let cache = slot.as_mut()?;
+        if let Some(Some(spans)) = cache.spans.get(line) {
+            return Some(spans.clone());
+        }
+        while cache.states.len() <= line {
+            if Instant::now() > deadline {
+                return None;
+            }
+            let next_line = cache.states.len() - 1;
+            self.tokenize_cached_line(cache, next_line, theme);
+        }
+        self.tokenize_cached_line(cache, line, theme);
+        cache.spans.get(line).cloned().flatten()
+    }
+
+    /// Computes only the visible highlighted lines for the current viewport (skipping folded interiors).
+    pub fn visible_highlighted_lines(&self, theme: &VsCodeTheme) -> Vec<VisibleLine> {
+        self.visible_decorated_lines(theme, &[])
+    }
+
+    /// Visible lines with carets, selections and diagnostic squiggles split into `segments`.
+    pub fn visible_decorated_lines(&self, theme: &VsCodeTheme, squiggles: &[Squiggle]) -> Vec<VisibleLine> {
+        self.ensure_view_cache();
+        let has_textmate = self.sync_token_cache(theme);
+        let deadline = Instant::now() + TOKENIZATION_BUDGET;
+        let mut pending = false;
+
+        let cache_ref = self.view_cache.borrow();
+        let Some(cache) = cache_ref.as_ref() else {
+            return Vec::new();
+        };
+        let rope = self.buffer.rope();
+        let total_lines = rope.len_lines();
+
+        let primary_pos = self.buffer.char_to_position(self.primary_cursor().head);
+        let mut out = Vec::with_capacity(self.visible_line_count);
+        let mut line_idx = self.scroll_top_line.min(total_lines.saturating_sub(1));
+
+        while line_idx < total_lines && out.len() < self.visible_line_count {
+            let fold_end = cache.folds.get(&line_idx).copied();
+            let is_folded = self.folded_start_lines.contains(&line_idx) && fold_end.is_some();
+
+            let raw_line = line_without_eol(rope, line_idx);
+            let mut spans = match has_textmate.then(|| self.textmate_spans(line_idx, theme, deadline)) {
+                Some(Some(s)) => s,
+                Some(None) => {
+                    pending = true;
+                    highlight_line(&raw_line, &self.language.id, theme)
+                }
+                None => highlight_line(&raw_line, &self.language.id, theme),
+            };
+            if is_folded {
+                let start = raw_line.len();
+                spans.push(HighlightSpan {
+                    byte_range: start..start + 6,
+                    text: " ... }".to_string(),
+                    scope: "meta.folded".to_string(),
+                    color: theme.color_or("editor.foreground", sabicode_theme::Rgba::new(0xCC, 0xCC, 0xCC, 0xFF)),
+                    italic: false,
+                    bold: false,
+                });
+            }
+
+            let is_active = primary_pos.line == line_idx;
+            let cursor_col = is_active.then_some(primary_pos.character_utf16);
+
+            // Decorations, in line-local chars.
+            let line_start = rope.line_to_char(line_idx);
+            let line_len = raw_line.chars().count();
+            let line_end = line_start + line_len;
+            let mut carets = Vec::new();
+            let mut selections = Vec::new();
+            let mut eol_selected = false;
+            for c in &self.cursors {
+                if (line_start..=line_end).contains(&c.head) {
+                    carets.push(c.head - line_start);
+                }
+                let r = c.selection_range();
+                if !r.is_empty() && r.start <= line_end && r.end > line_start {
+                    let s = r.start.max(line_start) - line_start;
+                    let e = r.end.min(line_end) - line_start;
+                    if e > s {
+                        selections.push(s..e);
+                    }
+                    if r.end > line_end && line_idx + 1 < total_lines {
+                        eol_selected = true;
+                    }
+                }
+            }
+            let line_squiggles: Vec<(Range<usize>, Rgba)> = squiggles
+                .iter()
+                .filter(|q| q.start.line <= line_idx && line_idx <= q.end.line)
+                .filter_map(|q| {
+                    let mut s = if q.start.line == line_idx {
+                        utf16_col_to_char(&raw_line, q.start.character_utf16)
+                    } else {
+                        0
+                    };
+                    let mut e = if q.end.line == line_idx {
+                        utf16_col_to_char(&raw_line, q.end.character_utf16)
+                    } else {
+                        line_len
+                    };
+                    // Empty ranges still get a visible squiggle (one char; the last one at end of line).
+                    if e <= s {
+                        if line_len == 0 {
+                            return None;
+                        }
+                        s = s.min(line_len - 1);
+                        e = s + 1;
+                    }
+                    Some((s..e, q.color))
+                })
+                .collect();
+            let segments = build_segments(&spans, &carets, &selections, &line_squiggles);
+            let caret_at_end = carets.contains(&line_len);
+
+            out.push(VisibleLine {
+                line_number: line_idx + 1,
+                line_index: line_idx,
+                is_active_line: is_active,
+                is_fold_start: fold_end.is_some(),
+                is_folded,
+                cursor_column: cursor_col,
+                gutter_diff: cache.diff_markers.get(&line_idx).copied(),
+                spans,
+                segments,
+                caret_at_end,
+                eol_selected,
+            });
+
+            match fold_end {
+                Some(end) if is_folded => line_idx = end + 1,
+                _ => line_idx += 1,
+            }
+        }
+        self.tokenization_pending.set(pending);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rust_tab(text: &str) -> EditorTab {
+        let reg = SyntaxRegistry::new();
+        EditorTab::new_untitled("lib.rs", text, reg.detect_language("lib.rs"))
+    }
+
+    #[test]
+    fn test_multi_cursor_find_and_viewport_folding() {
+        let theme = VsCodeTheme::dark_modern_default();
+        let mut tab = rust_tab("fn demo() {\n    let value = 1;\n    let value = 2;\n}\n");
+
+        // Find "value"
+        tab.find_query = "value".into();
+        assert!(tab.find_next());
+        assert_eq!(tab.cursors.len(), 1);
+
+        // Ctrl+D adds second cursor on the next "value"
+        tab.add_cursor_next_occurrence();
+        assert_eq!(tab.cursors.len(), 2);
+
+        // Typing replaces both occurrences simultaneously!
+        tab.insert_text("count");
+        assert!(tab.buffer.text().contains("let count = 1;\n    let count = 2;"));
+
+        // Fold line 0 (`fn demo() { ... }`)
+        tab.toggle_fold_at_line(0);
+        let vis = tab.visible_highlighted_lines(&theme);
+        // Line 0 is folded so lines 1..=3 are collapsed into line 0!
+        assert_eq!(vis.len(), 2);
+        assert!(vis[0].is_folded);
+    }
+
+    #[test]
+    fn test_multi_cursor_edits_with_length_change_keep_cursors_aligned() {
+        let mut tab = rust_tab("a = x;\nb = x;\nc = x;\n");
+        tab.find_query = "x".into();
+        tab.find_next();
+        tab.add_cursor_next_occurrence();
+        tab.add_cursor_next_occurrence();
+        assert_eq!(tab.cursors.len(), 3);
+
+        tab.insert_text("long_name");
+        assert_eq!(tab.buffer.text(), "a = long_name;\nb = long_name;\nc = long_name;\n");
+        // Every caret sits right after its own replacement.
+        tab.insert_text("!");
+        assert_eq!(tab.buffer.text(), "a = long_name!;\nb = long_name!;\nc = long_name!;\n");
+        tab.backspace();
+        tab.backspace();
+        assert_eq!(tab.buffer.text(), "a = long_nam;\nb = long_nam;\nc = long_nam;\n");
+    }
+
+    #[test]
+    fn test_textmate_highlighting_tracks_multiline_state_across_edits() {
+        let mut reg = SyntaxRegistry::new();
+        reg.scan_vscode_extensions_dir(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../reference/vscode/extensions"),
+        );
+        let theme = VsCodeTheme::load_from_file(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../reference/vscode/extensions/theme-defaults/themes/dark_modern.json"),
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("sabicode_tm_{}.rs", std::process::id()));
+        std::fs::write(&path, "fn a() {}\nlet x = 1;\nlet y = 2;\n").unwrap();
+        let mut tab = EditorTab::open_file(&path, &reg).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let comment_color = |tab: &EditorTab, line: usize| {
+            let lines = tab.visible_highlighted_lines(&theme);
+            let l = &lines[line];
+            l.spans.iter().find(|s| s.text.contains('x') || s.text.contains('y')).map(|s| s.scope.clone())
+        };
+        assert!(!comment_color(&tab, 1).unwrap_or_default().contains("comment"));
+
+        // Typing `/*` on line 0 turns the following lines into a block comment (multi-line state).
+        tab.cursors = vec![Cursor::new(9)];
+        tab.insert_text(" /*");
+        assert!(comment_color(&tab, 1).unwrap().contains("comment.block"));
+        assert!(comment_color(&tab, 2).unwrap().contains("comment.block"));
+        assert!(!tab.tokenization_pending());
+
+        // Undo restores normal highlighting below.
+        tab.undo();
+        assert!(!comment_color(&tab, 2).unwrap_or_default().contains("comment"));
+    }
+
+    #[test]
+    fn test_crlf_is_a_single_caret_stop() {
+        let mut tab = rust_tab("ab\r\ncd");
+        tab.cursors = vec![Cursor::new(4)]; // start of "cd"
+        tab.backspace();
+        assert_eq!(tab.buffer.text(), "abcd");
+
+        let mut tab = rust_tab("ab\r\ncd");
+        tab.cursors = vec![Cursor::new(2)];
+        tab.move_right();
+        assert_eq!(tab.primary_cursor().head, 4);
+        tab.move_left();
+        assert_eq!(tab.primary_cursor().head, 2);
+    }
+
+    #[test]
+    fn test_toggle_comment_block_and_undo_cursor() {
+        let mut tab = rust_tab("fn a() {\n    one();\n    two();\n}\n");
+        // Select lines 1..=2
+        tab.cursors = vec![Cursor { anchor: 9, head: 30 }];
+        tab.toggle_line_comment();
+        assert_eq!(tab.buffer.text(), "fn a() {\n    // one();\n    // two();\n}\n");
+        tab.toggle_line_comment();
+        assert_eq!(tab.buffer.text(), "fn a() {\n    one();\n    two();\n}\n");
+
+        // `//x` without a space is still recognised as commented.
+        let mut tab = rust_tab("//x\n");
+        tab.toggle_line_comment();
+        assert_eq!(tab.buffer.text(), "x\n");
+
+        let mut tab = rust_tab("hello");
+        tab.cursors = vec![Cursor::new(5)];
+        tab.insert_text(" world");
+        assert!(tab.undo());
+        assert_eq!(tab.buffer.text(), "hello");
+        assert!(tab.primary_cursor().head <= tab.buffer.len_chars());
+    }
+
+    #[test]
+    fn test_home_end_delete() {
+        let mut tab = rust_tab("    let x = 1;\r\nab");
+        tab.cursors = vec![Cursor::new(8)];
+        tab.move_home(false);
+        assert_eq!(tab.primary_cursor().head, 4, "smart home -> first non-whitespace");
+        tab.move_home(false);
+        assert_eq!(tab.primary_cursor().head, 0, "second Home -> column 0");
+        tab.move_end(false);
+        assert_eq!(tab.primary_cursor().head, 14, "End stops before CRLF");
+        tab.move_home(true);
+        assert_eq!(tab.primary_cursor().selection_range(), 4..14, "Shift+Home selects");
+
+        // Delete at end of line joins the next line (CRLF removed as one unit).
+        tab.cursors = vec![Cursor::new(14)];
+        tab.delete_forward();
+        assert_eq!(tab.buffer.text(), "    let x = 1;ab");
+        tab.delete_forward();
+        assert_eq!(tab.buffer.text(), "    let x = 1;b");
+        // Delete at end of document is a no-op.
+        tab.move_document_edge(true, false);
+        tab.delete_forward();
+        assert_eq!(tab.buffer.text(), "    let x = 1;b");
+        tab.move_document_edge(false, true);
+        assert_eq!(tab.primary_cursor().selection_range(), 0..15);
+        tab.delete_forward();
+        assert_eq!(tab.buffer.text(), "");
+    }
+
+    #[test]
+    fn test_segments_split_at_caret_selection_and_squiggle() {
+        let theme = VsCodeTheme::dark_modern_default();
+        let mut tab = rust_tab("let abc = 1;\nx\n");
+        tab.visible_line_count = 10;
+        // Select "abc" (4..7), caret at 7.
+        tab.cursors = vec![Cursor { anchor: 4, head: 7 }];
+        let red = Rgba::new(0xF1, 0x4C, 0x4C, 0xFF);
+        let squiggles = [Squiggle {
+            start: Position::new(0, 10),
+            end: Position::new(0, 11),
+            color: red,
+        }];
+        let lines = tab.visible_decorated_lines(&theme, &squiggles);
+        let l0 = &lines[0];
+        let joined: String = l0.segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "let abc = 1;");
+        let sel: String = l0.segments.iter().filter(|s| s.selected).map(|s| s.text.as_str()).collect();
+        assert_eq!(sel, "abc");
+        let sq: String = l0.segments.iter().filter(|s| s.squiggle.is_some()).map(|s| s.text.as_str()).collect();
+        assert_eq!(sq, "1");
+        let caret_seg = l0.segments.iter().find(|s| s.caret_before).unwrap();
+        assert!(caret_seg.text.starts_with(' '));
+        assert!(!l0.caret_at_end && !l0.eol_selected);
+
+        // Selection across the line break.
+        tab.cursors = vec![Cursor { anchor: 8, head: 14 }];
+        let lines = tab.visible_decorated_lines(&theme, &[]);
+        assert!(lines[0].eol_selected);
+        assert!(lines[1].caret_at_end);
+        assert!(lines[1].segments.iter().all(|s| s.selected));
+    }
+}

@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sabicode-core",
+    "crates/sabicode-theme",
+    "crates/sabicode-buffer",
+    "crates/sabicode-fs",
+    "crates/sabicode-syntax",
+    "crates/sabicode-editor",
+    "crates/sabicode-search",
+    "crates/sabicode-terminal",
+    "crates/sabicode-git",
+    "crates/sabicode-lsp",
+    "crates/sabicode-ui",
+    "crates/sabicode",
+]
+default-members = ["crates/sabicode"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["SabiCode Contributors"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+ropey = "1.6"
+encoding_rs = "0.8"
+parking_lot = "0.12"
+tracing = "0.1"
+regex = "1.13"
+globset = "0.4"
+ignore = "0.4"
+similar = "2"
+fancy-regex = "0.20"
+portable-pty = "0.9"
+vt100 = "0.18"
+url = "2"
+gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
+
+sabicode-core = { path = "crates/sabicode-core" }
+sabicode-theme = { path = "crates/sabicode-theme" }
+sabicode-buffer = { path = "crates/sabicode-buffer" }
+sabicode-fs = { path = "crates/sabicode-fs" }
+sabicode-syntax = { path = "crates/sabicode-syntax" }
+sabicode-editor = { path = "crates/sabicode-editor" }
+sabicode-search = { path = "crates/sabicode-search" }
+sabicode-terminal = { path = "crates/sabicode-terminal" }
+sabicode-git = { path = "crates/sabicode-git" }
+sabicode-lsp = { path = "crates/sabicode-lsp" }
+sabicode-ui = { path = "crates/sabicode-ui" }

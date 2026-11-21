@@ -1,0 +1,417 @@
+//! VS Code Keybinding Engine with multi-key chord support (`Ctrl+K Ctrl+S`)
+//! and `when`-clause filtering (`src/vs/platform/keybinding/common/keybindingResolver.ts`).
+
+use crate::context_key::ContextKeyService;
+use crate::jsonc::parse_jsonc;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Keystroke {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+    pub key: String,
+}
+
+impl Keystroke {
+    pub fn parse(spec: &str) -> Option<Self> {
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut alt = false;
+        let mut meta = false;
+        let mut main_key = None;
+
+        for token in spec.trim().split('+') {
+            let lower = token.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "ctrl" | "ctrlcmd" | "cmd" => ctrl = true,
+                "shift" => shift = true,
+                "alt" | "opt" => alt = true,
+                "win" | "meta" | "super" => meta = true,
+                "" => continue,
+                other => main_key = Some(other.to_owned()),
+            }
+        }
+
+        Some(Self {
+            ctrl,
+            shift,
+            alt,
+            meta,
+            key: main_key?,
+        })
+    }
+}
+
+impl Keystroke {
+    /// User-facing label, e.g. `Ctrl+Shift+P`, `F12`, ``Ctrl+` ``.
+    pub fn label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl".into());
+        }
+        if self.shift {
+            parts.push("Shift".into());
+        }
+        if self.alt {
+            parts.push("Alt".into());
+        }
+        if self.meta {
+            parts.push("Win".into());
+        }
+        let key = match self.key.as_str() {
+            k if k.len() == 1 => k.to_ascii_uppercase(),
+            "pageup" => "PageUp".into(),
+            "pagedown" => "PageDown".into(),
+            k => {
+                let mut c = k.chars();
+                c.next()
+                    .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                    .unwrap_or_default()
+            }
+        };
+        parts.push(key);
+        parts.join("+")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyChord(pub Vec<Keystroke>);
+
+impl KeyChord {
+    pub fn label(&self) -> String {
+        self.0.iter().map(Keystroke::label).collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn parse(spec: &str) -> Option<Self> {
+        let strokes: Option<Vec<Keystroke>> = spec
+            .split_whitespace()
+            .map(Keystroke::parse)
+            .collect();
+        let strokes = strokes?;
+        if strokes.is_empty() {
+            None
+        } else {
+            Some(Self(strokes))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeybindingRule {
+    pub key: String,
+    pub command: String,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub args: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymatchResult {
+    Matched { command: String, args: Option<Value> },
+    PendingChord,
+    NoMatch,
+}
+
+struct CompiledRule {
+    chord: KeyChord,
+    command: String,
+    when: Option<String>,
+    args: Option<Value>,
+    /// Added from a user `keybindings.json` (vs. the built-in defaults).
+    user: bool,
+}
+
+pub struct KeybindingService {
+    rules: RwLock<Vec<CompiledRule>>,
+    pending: RwLock<Vec<Keystroke>>,
+    loading_defaults: std::sync::atomic::AtomicBool,
+}
+
+impl Default for KeybindingService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeybindingService {
+    pub fn new() -> Self {
+        let svc = Self {
+            rules: RwLock::new(Vec::new()),
+            pending: RwLock::new(Vec::new()),
+            loading_defaults: std::sync::atomic::AtomicBool::new(false),
+        };
+        svc.register_defaults();
+        svc
+    }
+
+    /// VS Code's default keymap (Windows/Linux keys) for every command SabiCode implements, with the same
+    /// command IDs and `when` clauses so user `keybindings.json` files written for VS Code work unchanged.
+    /// Later rules take precedence, so generic fallbacks come first.
+    pub const DEFAULT_KEYBINDINGS: &'static [(&'static str, &'static str, Option<&'static str>)] = &[
+        // Escape: generic fallback first, context-specific variants after (later wins).
+        ("escape", "workbench.action.focusActiveEditorGroup", None),
+        ("escape", "closeFindWidget", Some("editorFocus && findWidgetVisible")),
+        ("escape", "editor.action.hideHover", Some("editorHoverVisible")),
+        ("escape", "workbench.action.closeQuickOpen", Some("inQuickOpen")),
+        ("escape", "hideSuggestWidget", Some("suggestWidgetVisible")),
+        // Files & editors
+        ("ctrl+s", "workbench.action.files.save", None),
+        ("ctrl+w", "workbench.action.closeActiveEditor", None),
+        ("ctrl+f4", "workbench.action.closeActiveEditor", None),
+        ("ctrl+\\", "workbench.action.splitEditor", None),
+        ("ctrl+tab", "workbench.action.nextEditor", None),
+        ("ctrl+pagedown", "workbench.action.nextEditor", None),
+        ("ctrl+pageup", "workbench.action.previousEditor", None),
+        // Quick input
+        ("ctrl+p", "workbench.action.quickOpen", None),
+        ("ctrl+e", "workbench.action.quickOpen", None),
+        ("ctrl+shift+p", "workbench.action.showCommands", None),
+        ("f1", "workbench.action.showCommands", None),
+        ("ctrl+shift+o", "workbench.action.gotoSymbol", None),
+        ("down", "workbench.action.quickOpenSelectNext", Some("inQuickOpen")),
+        ("up", "workbench.action.quickOpenSelectPrevious", Some("inQuickOpen")),
+        ("enter", "workbench.action.acceptSelectedQuickOpenItem", Some("inQuickOpen")),
+        // Views & layout
+        ("ctrl+shift+e", "workbench.view.explorer", None),
+        ("ctrl+shift+f", "workbench.action.findInFiles", None),
+        ("ctrl+shift+h", "workbench.action.replaceInFiles", None),
+        ("ctrl+shift+g", "workbench.view.scm", None),
+        ("ctrl+shift+x", "workbench.view.extensions", None),
+        ("ctrl+shift+m", "workbench.actions.view.problems", None),
+        ("ctrl+b", "workbench.action.toggleSidebarVisibility", None),
+        ("ctrl+j", "workbench.action.togglePanel", None),
+        ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
+        ("ctrl+shift+`", "workbench.action.terminal.new", None),
+        ("ctrl+k ctrl+s", "workbench.action.openGlobalKeybindings", None),
+        ("ctrl+,", "workbench.action.openSettingsJson", None),
+        // Editor
+        ("ctrl+f", "actions.find", Some("editorFocus")),
+        ("f3", "editor.action.nextMatchFindAction", Some("editorFocus")),
+        ("enter", "editor.action.nextMatchFindAction", Some("findInputFocussed")),
+        ("ctrl+z", "undo", Some("editorTextFocus")),
+        ("ctrl+y", "redo", Some("editorTextFocus")),
+        ("ctrl+shift+z", "redo", Some("editorTextFocus")),
+        ("ctrl+d", "editor.action.addSelectionToNextFindMatch", Some("editorFocus")),
+        ("ctrl+/", "editor.action.commentLine", Some("editorTextFocus")),
+        ("ctrl+space", "editor.action.triggerSuggest", Some("editorTextFocus")),
+        ("ctrl+i", "editor.action.triggerSuggest", Some("editorTextFocus")),
+        ("f12", "editor.action.revealDefinition", Some("editorTextFocus")),
+        ("ctrl+k ctrl+i", "editor.action.showHover", Some("editorTextFocus")),
+        ("alt+h", "editor.action.showHover", Some("editorTextFocus")),
+        ("f2", "editor.action.rename", Some("editorTextFocus")),
+        ("shift+alt+f", "editor.action.formatDocument", Some("editorTextFocus")),
+        ("f8", "editor.action.marker.nextInFiles", Some("editorFocus")),
+        // Suggest widget
+        ("down", "selectNextSuggestion", Some("suggestWidgetVisible")),
+        ("up", "selectPrevSuggestion", Some("suggestWidgetVisible")),
+        ("tab", "acceptSelectedSuggestion", Some("suggestWidgetVisible")),
+        ("enter", "acceptSelectedSuggestion", Some("suggestWidgetVisible")),
+        // Source control
+        ("ctrl+enter", "git.commit", Some("scmInputFocus")),
+        // Terminal
+        ("ctrl+shift+c", "workbench.action.terminal.copySelection", Some("terminalFocus")),
+        ("ctrl+shift+v", "workbench.action.terminal.paste", Some("terminalFocus")),
+        ("ctrl+v", "workbench.action.terminal.paste", Some("terminalFocus")),
+    ];
+
+    fn register_defaults(&self) {
+        self.loading_defaults.store(true, std::sync::atomic::Ordering::Relaxed);
+        for &(key, cmd, when) in Self::DEFAULT_KEYBINDINGS {
+            self.add_rule(KeybindingRule {
+                key: key.into(),
+                command: cmd.into(),
+                when: when.map(Into::into),
+                args: None,
+            });
+        }
+        self.loading_defaults.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Display label of the primary binding for `command`, e.g. `"Ctrl+K Ctrl+S"`: the most recent user
+    /// binding if any, otherwise the first default (like VS Code's palette, which shows Ctrl+Shift+P, not F1).
+    pub fn label_for_command(&self, command: &str) -> Option<String> {
+        let rules = self.rules.read();
+        rules
+            .iter()
+            .rev()
+            .find(|r| r.user && r.command == command)
+            .or_else(|| rules.iter().find(|r| !r.user && r.command == command))
+            .map(|r| r.chord.label())
+    }
+
+    /// True while the first stroke(s) of a multi-stroke chord have been pressed.
+    pub fn has_pending_chord(&self) -> bool {
+        !self.pending.read().is_empty()
+    }
+
+    /// Label of the strokes pressed so far in a pending chord (for the status bar).
+    pub fn pending_chord_label(&self) -> String {
+        KeyChord(self.pending.read().clone()).label()
+    }
+
+    pub fn cancel_pending_chord(&self) {
+        self.pending.write().clear();
+    }
+
+    /// Drops all user rules and re-registers the defaults (used before reloading `keybindings.json`).
+    pub fn reset_to_defaults(&self) {
+        self.rules.write().clear();
+        self.pending.write().clear();
+        self.register_defaults();
+    }
+
+    pub fn add_rule(&self, rule: KeybindingRule) {
+        // Removal rule (`"command": "-foo"`): like VS Code's `KeybindingResolver.handleRemovals`, it only removes
+        // the default binding matching the given key (and `when`, if specified), not every binding of the command.
+        if let Some(negative_cmd) = rule.command.strip_prefix('-') {
+            let key_filter = KeyChord::parse(&rule.key);
+            let when_filter = rule.when.as_deref().map(str::trim).filter(|w| !w.is_empty());
+            self.rules.write().retain(|r| {
+                let same_cmd = r.command == negative_cmd;
+                let key_matches = key_filter.as_ref().is_none_or(|k| *k == r.chord);
+                let when_matches =
+                    when_filter.is_none_or(|w| r.when.as_deref().map(str::trim) == Some(w));
+                !(same_cmd && key_matches && when_matches)
+            });
+            return;
+        }
+        if let Some(chord) = KeyChord::parse(&rule.key) {
+            let user = !self.loading_defaults.load(std::sync::atomic::Ordering::Relaxed);
+            self.rules.write().push(CompiledRule {
+                chord,
+                command: rule.command,
+                when: rule.when,
+                args: rule.args,
+                user,
+            });
+        }
+    }
+
+    pub fn load_jsonc(&self, jsonc_str: &str) -> Result<(), serde_json::Error> {
+        let rules: Vec<KeybindingRule> = parse_jsonc(jsonc_str)?;
+        for r in rules {
+            self.add_rule(r);
+        }
+        Ok(())
+    }
+
+    pub fn dispatch(&self, stroke: Keystroke, ctx: &ContextKeyService) -> KeymatchResult {
+        let mut pending = self.pending.write();
+        pending.push(stroke);
+
+        let rules = self.rules.read();
+        let mut exact_match: Option<(&CompiledRule, usize)> = None;
+        let mut has_prefix = false;
+
+        // Later rules override earlier rules (VS Code precedence). Keys are compared first so `when`
+        // clauses are only evaluated for the handful of rules bound to this key.
+        for (idx, rule) in rules.iter().enumerate() {
+            let exact = rule.chord.0 == *pending;
+            let prefix = !exact
+                && rule.chord.0.len() > pending.len()
+                && rule.chord.0[..pending.len()] == *pending;
+            if !(exact || prefix) || !ctx.matches(rule.when.as_deref()) {
+                continue;
+            }
+            if exact {
+                exact_match = Some((rule, idx));
+            } else {
+                has_prefix = true;
+            }
+        }
+
+        if let Some((matched, _)) = exact_match {
+            let res = KeymatchResult::Matched {
+                command: matched.command.clone(),
+                args: matched.args.clone(),
+            };
+            pending.clear();
+            return res;
+        }
+
+        if has_prefix {
+            return KeymatchResult::PendingChord;
+        }
+
+        pending.clear();
+        KeymatchResult::NoMatch
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_single_and_chord_keybindings() {
+        let kb = KeybindingService::new();
+        let ctx = ContextKeyService::new();
+        ctx.set_bool("editorTextFocus", true);
+
+        // Single keystroke
+        let save = kb.dispatch(Keystroke::parse("Ctrl+S").unwrap(), &ctx);
+        assert_eq!(
+            save,
+            KeymatchResult::Matched {
+                command: "workbench.action.files.save".into(),
+                args: None
+            }
+        );
+
+        // Multi-key chord: Ctrl+K -> PendingChord -> Ctrl+S -> Matched
+        let step1 = kb.dispatch(Keystroke::parse("Ctrl+K").unwrap(), &ctx);
+        assert_eq!(step1, KeymatchResult::PendingChord);
+
+        let step2 = kb.dispatch(Keystroke::parse("Ctrl+S").unwrap(), &ctx);
+        assert_eq!(
+            step2,
+            KeymatchResult::Matched {
+                command: "workbench.action.openGlobalKeybindings".into(),
+                args: None
+            }
+        );
+    }
+
+    #[test]
+    fn test_when_clauses_pick_context_specific_command_and_labels() {
+        let kb = KeybindingService::new();
+        let ctx = ContextKeyService::new();
+        let esc = || Keystroke::parse("escape").unwrap();
+        assert_eq!(
+            kb.dispatch(esc(), &ctx),
+            KeymatchResult::Matched { command: "workbench.action.focusActiveEditorGroup".into(), args: None }
+        );
+        ctx.set_bool("suggestWidgetVisible", true);
+        assert_eq!(
+            kb.dispatch(esc(), &ctx),
+            KeymatchResult::Matched { command: "hideSuggestWidget".into(), args: None }
+        );
+        assert_eq!(kb.label_for_command("workbench.action.showCommands").as_deref(), Some("Ctrl+Shift+P"));
+        assert_eq!(kb.label_for_command("workbench.action.openGlobalKeybindings").as_deref(), Some("Ctrl+K Ctrl+S"));
+        kb.load_jsonc(r#"[{ "key": "f1", "command": "workbench.action.quickOpen" }]"#).unwrap();
+        assert_eq!(kb.label_for_command("workbench.action.quickOpen").as_deref(), Some("F1"));
+    }
+
+    #[test]
+    fn test_removal_rule_only_removes_matching_key() {
+        let kb = KeybindingService::new();
+        let ctx = ContextKeyService::new();
+        kb.load_jsonc(
+            r#"[
+                { "key": "ctrl+alt+s", "command": "workbench.action.files.save" },
+                { "key": "ctrl+s", "command": "-workbench.action.files.save" },
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(kb.dispatch(Keystroke::parse("ctrl+s").unwrap(), &ctx), KeymatchResult::NoMatch);
+        assert_eq!(
+            kb.dispatch(Keystroke::parse("ctrl+alt+s").unwrap(), &ctx),
+            KeymatchResult::Matched { command: "workbench.action.files.save".into(), args: None }
+        );
+    }
+}

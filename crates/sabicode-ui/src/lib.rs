@@ -1,0 +1,5550 @@
+//! GPUI-powered 1:1 VS Code Desktop Workbench UI (`crates/sabicode-ui`).
+//! Ported directly from `reference/vscode/src/vs/workbench/browser/parts/{titlebar,activitybar,sidebar,editor,panel,statusbar}`,
+//! `reference/vscode/src/vs/workbench/contrib/search/browser/media/searchview.css`,
+//! `reference/vscode/src/vs/platform/quickinput/browser/media/quickInput.css`, and
+//! `reference/vscode/src/vs/editor/contrib/find/browser/findWidget.css`:
+//! - Uses `WindowOptions { titlebar: None, .. }` for a borderless custom 35px VS Code Titlebar + Windows caption controls
+//! - Loads official `assets/fonts/codicon.ttf` (`"codicon"`) & `assets/fonts/seti.ttf` (`"seti"`) into GPUI's text system
+//! - Renders authentic Codicon vector glyphs (`codiconsLibrary.ts`) and Seti file icons (`vs-seti-icon-theme.json`)
+//! - Implements Phase 2 Search & Replace Viewlet (`searchview.css`), Quick Input (`Ctrl+P` / `Ctrl+Shift+P`, `quickInput.css`),
+//!   In-Editor Find Widget (`Ctrl+F`, `findWidget.css`), Side-by-Side Split Editor Groups (`Ctrl+\`), and Empty Editor Watermark (`letterpress-dark.svg`)
+
+use gpui::{
+    App, Application, AssetSource, Bounds, Context, FocusHandle, Focusable,
+    Keystroke as GpuiKeystroke, MouseButton, Result as GpuiResult, ScrollWheelEvent, SharedString,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, rgba, size, svg,
+};
+use sabicode_buffer::TextEdit;
+use sabicode_core::{
+    CommandRegistry, ConfigTarget, ConfigurationService, ContextKeyService, KeybindingService,
+    KeymatchResult, Keystroke as CoreKeystroke, paths, score_fuzzy, score_item_fuzzy,
+};
+use sabicode_lsp::{DiagnosticMarker, DiagnosticSeverity};
+use sabicode_lsp::client::{LspEvent, LspManager, LspTextEdit};
+use sabicode_editor::{EditorTab, Squiggle};
+use sabicode_fs::{TreeRow, build_visible_tree_rows};
+use sabicode_git::{
+    GitRepositoryState, git_commit, git_discard_file, git_show_head_file, git_stage_all,
+    git_stage_file, git_unstage_all, git_unstage_file, query_repository_state,
+};
+use sabicode_lsp::{
+    CompletionItem, HoverInfo, LspIntelligenceEngine, WorkspaceSymbol, extract_document_symbols,
+};
+use sabicode_search::{
+    PatternInfo, QuickOpenFileMatch, TextSearchQuery, WorkspaceFileEntry, WorkspaceSearchResult,
+    index_workspace_files, quick_open_files, replace_all_in_workspace, search_workspace,
+};
+use sabicode_syntax::SyntaxRegistry;
+use sabicode_terminal::{ShellProfile, TerminalService};
+use sabicode_theme::{Rgba, SetiIconTheme, VsCodeTheme, codicons, vscode_layout};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+static CODICON_TTF: &[u8] = include_bytes!("../../../assets/fonts/codicon.ttf");
+static SETI_TTF: &[u8] = include_bytes!("../../../assets/fonts/seti.ttf");
+
+struct SabiAssets {
+    base_dir: PathBuf,
+}
+
+impl AssetSource for SabiAssets {
+    fn load(&self, path: &str) -> GpuiResult<Option<Cow<'static, [u8]>>> {
+        let full = self.base_dir.join(path);
+        match fs::read(full) {
+            Ok(bytes) => Ok(Some(Cow::Owned(bytes))),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn list(&self, path: &str) -> GpuiResult<Vec<SharedString>> {
+        let full = self.base_dir.join(path);
+        let Ok(rd) = fs::read_dir(full) else {
+            return Ok(Vec::new());
+        };
+        Ok(rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok().map(SharedString::from))
+            .collect())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityView {
+    Explorer,
+    Search,
+    SourceControl,
+    RunAndDebug,
+    Extensions,
+}
+
+impl ActivityView {
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Explorer => "EXPLORER",
+            Self::Search => "SEARCH",
+            Self::SourceControl => "SOURCE CONTROL",
+            Self::RunAndDebug => "RUN AND DEBUG",
+            Self::Extensions => "EXTENSIONS: MARKETPLACE",
+        }
+    }
+
+    pub const fn codicon(self) -> &'static str {
+        match self {
+            Self::Explorer => codicons::FILES,
+            Self::Search => codicons::SEARCH,
+            Self::SourceControl => codicons::SOURCE_CONTROL,
+            Self::RunAndDebug => codicons::DEBUG_ALT,
+            Self::Extensions => codicons::EXTENSIONS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelTab {
+    Problems,
+    Output,
+    DebugConsole,
+    Terminal,
+    Ports,
+}
+
+impl PanelTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Problems => "PROBLEMS",
+            Self::Output => "OUTPUT",
+            Self::DebugConsole => "DEBUG CONSOLE",
+            Self::Terminal => "TERMINAL",
+            Self::Ports => "PORTS",
+        }
+    }
+}
+
+/// Identifies which text field currently receives typed characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputFocus {
+    Editor,
+    QuickInput,
+    SearchQuery,
+    SearchReplace,
+    EditorFind,
+    ScmCommitMessage,
+    Terminal,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteCommandEntry {
+    pub id: String,
+    pub category: String,
+    pub title: String,
+    /// Label of the effective keybinding (from the `KeybindingService`, so user overrides show up).
+    pub keybinding: String,
+}
+
+/// Commands implemented by the workbench: `(id, category, title)`. They are registered in the
+/// `CommandRegistry` (the Command Palette's source); their shortcuts come from the `KeybindingService`
+/// (VS Code defaults + the user's `keybindings.json`).
+pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
+    ("workbench.action.quickOpen", "Go", "Go to File..."),
+    ("workbench.action.showCommands", "View", "Show All Commands"),
+    ("workbench.action.gotoSymbol", "Go", "Go to Symbol in Editor..."),
+    ("workbench.action.findInFiles", "Search", "Find in Files"),
+    ("workbench.action.replaceInFiles", "Search", "Replace in Files"),
+    ("workbench.view.explorer", "View", "Show Explorer"),
+    ("workbench.view.scm", "View", "Show Source Control"),
+    ("workbench.view.extensions", "View", "Show Extensions"),
+    ("workbench.actions.view.problems", "View", "Focus Problems (Errors, Warnings, Infos)"),
+    ("workbench.action.toggleSidebarVisibility", "View", "Toggle Primary Side Bar Visibility"),
+    ("workbench.action.togglePanel", "View", "Toggle Panel Visibility"),
+    ("workbench.action.splitEditor", "View", "Split Editor"),
+    ("workbench.action.closeActiveEditor", "View", "Close Editor"),
+    ("workbench.action.nextEditor", "View", "Open Next Editor"),
+    ("workbench.action.previousEditor", "View", "Open Previous Editor"),
+    ("workbench.action.files.save", "File", "Save"),
+    ("workbench.action.terminal.new", "Terminal", "Create New Terminal"),
+    ("workbench.action.terminal.toggleTerminal", "Terminal", "Toggle Terminal"),
+    ("workbench.action.terminal.kill", "Terminal", "Kill the Active Terminal Instance"),
+    ("workbench.action.openGlobalKeybindings", "Preferences", "Open Keyboard Shortcuts (JSON)"),
+    ("workbench.action.openSettingsJson", "Preferences", "Open User Settings (JSON)"),
+    ("workbench.action.openWorkspaceSettingsFile", "Preferences", "Open Workspace Settings (JSON)"),
+    ("actions.find", "Edit", "Find"),
+    ("undo", "Edit", "Undo"),
+    ("redo", "Edit", "Redo"),
+    ("editor.action.clipboardCopyAction", "Edit", "Copy"),
+    ("editor.action.clipboardCutAction", "Edit", "Cut"),
+    ("editor.action.clipboardPasteAction", "Edit", "Paste"),
+    ("editor.action.selectAll", "Selection", "Select All"),
+    ("editor.action.commentLine", "Edit", "Toggle Line Comment"),
+    ("editor.action.addSelectionToNextFindMatch", "Selection", "Add Selection To Next Find Match"),
+    ("editor.action.triggerSuggest", "Editor", "Trigger Suggest"),
+    ("editor.action.showHover", "Editor", "Show or Focus Hover"),
+    ("editor.action.revealDefinition", "Editor", "Go to Definition"),
+    ("editor.action.rename", "Editor", "Rename Symbol"),
+    ("editor.action.formatDocument", "Editor", "Format Document"),
+    ("editor.action.marker.nextInFiles", "Editor", "Go to Next Problem in Files (Error, Warning, Info)"),
+    ("git.commit", "Git", "Commit"),
+];
+
+/// Commands that still reach the workbench while the terminal has focus; every other key goes to the
+/// shell (VS Code's `terminal.integrated.commandsToSkipShell` defaults).
+const COMMANDS_TO_SKIP_SHELL: &[&str] = &[
+    "workbench.action.quickOpen",
+    "workbench.action.showCommands",
+    "workbench.action.togglePanel",
+    "workbench.action.terminal.toggleTerminal",
+    "workbench.action.terminal.new",
+    "workbench.action.terminal.copySelection",
+    "workbench.action.terminal.paste",
+    "workbench.action.toggleSidebarVisibility",
+    "workbench.view.explorer",
+    "workbench.view.scm",
+    "workbench.view.extensions",
+    "workbench.action.findInFiles",
+    "workbench.action.replaceInFiles",
+    "workbench.actions.view.problems",
+    "workbench.action.openGlobalKeybindings",
+    "workbench.action.openSettingsJson",
+    "workbench.action.nextEditor",
+    "workbench.action.previousEditor",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickInputMode {
+    /// Files (`Ctrl+P`), commands (`>`) or symbols (`@`), chosen by the query prefix.
+    Default,
+    /// `F2` Rename Symbol: the query is the new name.
+    Rename,
+}
+
+pub struct SabiWorkbench {
+    focus_handle: FocusHandle,
+    pub workspace_root: PathBuf,
+    pub expanded_dirs: HashSet<PathBuf>,
+    pub tree_rows: Vec<TreeRow>,
+    pub indexed_files: Vec<WorkspaceFileEntry>,
+    pub syntax_registry: Arc<SyntaxRegistry>,
+    pub theme: VsCodeTheme,
+    /// `workbench.colorTheme` value the current theme was loaded for.
+    color_theme_setting: String,
+    pub seti_icons: SetiIconTheme,
+    pub active_activity: ActivityView,
+    pub sidebar_visible: bool,
+    pub panel_visible: bool,
+    pub active_panel_tab: PanelTab,
+    pub tabs: Vec<EditorTab>,
+    pub active_tab_idx: usize,
+    /// Side-by-side split editor group (`reference/vscode/src/vs/workbench/browser/parts/editor/sideBySideEditor.ts`)
+    pub split_tabs: Vec<EditorTab>,
+    pub active_split_tab_idx: usize,
+    pub split_editor_active: bool,
+    pub focused_group: usize,
+    /// Active text input focus (`Editor`, `QuickInput`, `SearchQuery`, `SearchReplace`, `EditorFind`, `ScmCommitMessage`, `Terminal`)
+    pub input_focus: InputFocus,
+    /// Quick Input (`Ctrl+P` / `Ctrl+Shift+P`) state (`reference/vscode/src/vs/platform/quickinput/browser/quickInputController.ts`)
+    pub quick_input_open: bool,
+    pub quick_input_query: String,
+    pub quick_input_selected_idx: usize,
+    /// Workspace Search & Replace Viewlet state (`reference/vscode/src/vs/workbench/contrib/search/browser/searchView.ts`)
+    pub search_pattern: PatternInfo,
+    pub search_replace_text: String,
+    pub search_replace_expanded: bool,
+    pub search_results: WorkspaceSearchResult,
+    /// Phase 3: Native Git & Source Control state (`reference/vscode/extensions/git/src/repository.ts`)
+    pub git_state: GitRepositoryState,
+    pub git_commit_message: String,
+    /// Phase 3: Integrated Terminal Service (`reference/vscode/src/vs/workbench/contrib/terminal/`)
+    pub terminal_service: TerminalService,
+    /// Phase 4: Native LSP & Code Intelligence Engine (`reference/vscode/src/vs/editor/contrib/{suggest,hover,gotoSymbol}/`)
+    pub lsp_engine: LspIntelligenceEngine,
+    pub suggest_open: bool,
+    pub suggest_items: Vec<CompletionItem>,
+    pub suggest_selected_idx: usize,
+    pub hover_info: Option<HoverInfo>,
+    pub outline_expanded: bool,
+    pub status_message: String,
+    /// Discard is destructive (untracked files are deleted), so it needs a second click on the same item.
+    pub pending_discard: Option<String>,
+    /// Background workspace refresh (file index, symbol scan, git status) requested / in flight.
+    refresh_requested: bool,
+    git_refresh_requested: bool,
+    refresh_generation: u64,
+    git_generation: u64,
+    /// True until the first background index finishes (shown in the status bar).
+    pub indexing: bool,
+    /// Phase 0 platform services, wired into keyboard dispatch and the Command Palette.
+    pub commands: CommandRegistry,
+    pub keybindings: KeybindingService,
+    pub context_keys: ContextKeyService,
+    pub config: Arc<ConfigurationService>,
+    /// Language servers (rust-analyzer, typescript-language-server, pyright, clangd, gopls).
+    pub lsp: LspManager,
+    pub lsp_diagnostics: HashMap<PathBuf, Vec<DiagnosticMarker>>,
+    lsp_synced: HashMap<PathBuf, u64>,
+    pending_completion: Option<u64>,
+    pending_hover: Option<u64>,
+    pending_definition: Option<u64>,
+    pending_format: Option<u64>,
+    pending_rename: Option<u64>,
+    completion_all: Vec<CompletionItem>,
+    completion_incomplete: bool,
+    completion_from_lsp: bool,
+    pub quick_input_mode: QuickInputMode,
+    /// Time of the last terminal output not yet followed by an Explorer/git refresh.
+    terminal_dirty_since: Option<std::time::Instant>,
+    /// Command picked in the palette, run after the palette has closed.
+    deferred_command: Option<String>,
+}
+
+impl Focusable for SabiWorkbench {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+/// Helper to render a Codicon glyph at `size_px` using the loaded `"codicon"` font.
+fn codicon(glyph: &'static str, size_px: f32) -> gpui::Div {
+    div()
+        .font_family("codicon")
+        .text_size(px(size_px))
+        .line_height(px(size_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph)
+}
+
+/// Helper to render a Seti file icon glyph at `size_px` using the loaded `"seti"` font.
+fn seti_glyph(glyph: String, color: Rgba, size_px: f32) -> gpui::Div {
+    div()
+        .font_family("seti")
+        .text_size(px(size_px))
+        .line_height(px(size_px))
+        .text_color(rgba(color.to_u32()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(SharedString::from(glyph))
+}
+
+const TERMINAL_ROW_HEIGHT_PX: f32 = 17.0;
+/// Advance width of a Consolas 13px cell (used to size the PTY to the panel).
+const TERMINAL_CELL_WIDTH_PX: f32 = 7.2;
+const TERMINAL_PADDING_LEFT_PX: f32 = 20.0;
+const TERMINAL_TABS_WIDTH_PX: f32 = 140.0;
+
+/// A styled run of a terminal row, split around the cursor cell.
+struct TerminalSegment {
+    text: String,
+    fg: Rgba,
+    bg: Option<Rgba>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    cursor_outline: bool,
+}
+
+/// Splits a terminal row into styled segments, drawing the cursor as a block (focused) or outline (unfocused)
+/// like xterm.js does.
+fn terminal_row_segments(line: &sabicode_terminal::TerminalLine, focused: bool) -> Vec<TerminalSegment> {
+    let mut out = Vec::new();
+    let cursor = line.cursor_col;
+    let mut col = 0usize;
+    for span in &line.spans {
+        let chars: Vec<char> = span.text.chars().collect();
+        let span_start = col;
+        let span_end = col + chars.len();
+        let mut push = |text: String, cursor_cell: bool| {
+            if text.is_empty() {
+                return;
+            }
+            let (fg, bg) = if cursor_cell && focused {
+                (sabicode_terminal::DEFAULT_TERMINAL_BG, Some(Rgba::new(0xAE, 0xAF, 0xAD, 0xFF)))
+            } else {
+                (span.fg, span.bg)
+            };
+            out.push(TerminalSegment {
+                text,
+                fg,
+                bg,
+                bold: span.bold,
+                italic: span.italic,
+                underline: span.underline,
+                cursor_outline: cursor_cell && !focused,
+            });
+        };
+        match cursor {
+            Some(c) if c >= span_start && c < span_end => {
+                let rel = c - span_start;
+                push(chars[..rel].iter().collect(), false);
+                push(chars[rel].to_string(), true);
+                push(chars[rel + 1..].iter().collect(), false);
+            }
+            _ => push(span.text.clone(), false),
+        }
+        col = span_end;
+    }
+    // Cursor after the last written cell (the usual case at a shell prompt).
+    if let Some(c) = cursor
+        && c >= col
+    {
+        if c > col {
+            out.push(TerminalSegment {
+                text: " ".repeat(c - col),
+                fg: sabicode_terminal::DEFAULT_TERMINAL_FG,
+                bg: None,
+                bold: false,
+                italic: false,
+                underline: false,
+                cursor_outline: false,
+            });
+        }
+        out.push(TerminalSegment {
+            text: " ".into(),
+            fg: sabicode_terminal::DEFAULT_TERMINAL_BG,
+            bg: focused.then_some(Rgba::new(0xAE, 0xAF, 0xAD, 0xFF)),
+            bold: false,
+            italic: false,
+            underline: false,
+            cursor_outline: !focused,
+        });
+    }
+    out
+}
+
+impl SabiWorkbench {
+    pub fn new(
+        workspace_root: PathBuf,
+        theme: VsCodeTheme,
+        seti_icons: SetiIconTheme,
+        syntax_registry: Arc<SyntaxRegistry>,
+        config: Arc<ConfigurationService>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut expanded_dirs = HashSet::new();
+        let crates_dir = workspace_root.join("crates");
+        let sabicode_dir = crates_dir.join("sabicode");
+        let sabicode_src = sabicode_dir.join("src");
+        for d in [&crates_dir, &sabicode_dir, &sabicode_src] {
+            if d.exists() {
+                expanded_dirs.insert(d.clone());
+            }
+        }
+        // Only the visible Explorer rows are read synchronously; indexing, the symbol scan and git
+        // run on the background executor (see `spawn_workspace_refresh`).
+        let tree_rows = build_visible_tree_rows(&workspace_root, &expanded_dirs);
+        let indexed_files = Vec::new();
+
+        let mut tabs = Vec::new();
+        let default_candidates = [
+            workspace_root.join("crates/sabicode/src/main.rs"),
+            workspace_root.join("Cargo.toml"),
+            workspace_root.join("README.md"),
+        ];
+        for cand in default_candidates {
+            if cand.exists() {
+                if let Ok(tab) = EditorTab::open_file(&cand, &syntax_registry) {
+                    tabs.push(tab);
+                }
+            }
+        }
+        if tabs.is_empty() {
+            let lang = syntax_registry.detect_language("main.rs");
+            tabs.push(EditorTab::new_untitled(
+                "main.rs",
+                "fn main() {\n    println!(\"Welcome to SabiCode!\");\n}\n",
+                lang,
+            ));
+        }
+
+        // The Search viewlet starts empty, like VS Code (no workspace-wide search at startup).
+        let initial_pattern = PatternInfo::new("");
+        let search_results = WorkspaceSearchResult::default();
+        let git_state = GitRepositoryState::default();
+        let terminal_service = TerminalService::new(&workspace_root);
+        let lsp_engine = LspIntelligenceEngine {
+            workspace_symbols: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+
+        // Phase 0 services: commands for the palette, keybindings (defaults + user keybindings.json),
+        // context keys for `when` clauses.
+        let commands = CommandRegistry::new();
+        for &(id, category, title) in WORKBENCH_COMMANDS {
+            commands.register_workbench_command(id, title, category);
+        }
+        let keybindings = KeybindingService::new();
+        let mut startup_messages: Vec<String> = Vec::new();
+        if let Some(path) = paths::user_keybindings_path()
+            && let Ok(raw) = fs::read_to_string(&path)
+            && let Err(e) = keybindings.load_jsonc(&raw)
+        {
+            startup_messages.push(format!("keybindings.json: {e}"));
+        }
+        let context_keys = ContextKeyService::new();
+        let lsp = LspManager::new(&workspace_root);
+
+        // Pump background terminal output into the view (~30 fps) so commands never block the UI thread.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(33))
+                    .await;
+                let alive = this.update(cx, |wb: &mut SabiWorkbench, cx| {
+                    let (changed, _) = wb.terminal_service.poll_all();
+                    // Commands run in the terminal may create/delete/modify files (`cargo new`, `git checkout`):
+                    // refresh the Explorer, index and git once the terminal has been quiet for a moment.
+                    let now = std::time::Instant::now();
+                    if changed {
+                        wb.terminal_dirty_since = Some(now);
+                    } else if wb
+                        .terminal_dirty_since
+                        .is_some_and(|t| now.duration_since(t) > std::time::Duration::from_millis(800))
+                    {
+                        wb.terminal_dirty_since = None;
+                        wb.refresh_tree();
+                    }
+                    let lsp_events = wb.lsp.poll();
+                    let lsp_changed = !lsp_events.is_empty();
+                    if lsp_changed {
+                        wb.handle_lsp_events(lsp_events);
+                    }
+                    wb.lsp_sync_all();
+                    if wb.refresh_requested {
+                        wb.spawn_workspace_refresh(cx);
+                    } else if wb.git_refresh_requested {
+                        wb.spawn_git_refresh(cx);
+                    }
+                    // Keep painting while the TextMate tokenizer is still catching up on visible lines.
+                    let tokenizing = wb.tabs.iter().chain(wb.split_tabs.iter()).any(|t| t.tokenization_pending());
+                    if changed || tokenizing || lsp_changed {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            focus_handle: cx.focus_handle(),
+            workspace_root,
+            expanded_dirs,
+            tree_rows,
+            indexed_files,
+            syntax_registry,
+            color_theme_setting: config.get_str("workbench.colorTheme").unwrap_or_else(|| "Default Dark Modern".into()),
+            theme,
+            seti_icons,
+            active_activity: ActivityView::Explorer,
+            sidebar_visible: true,
+            panel_visible: true,
+            active_panel_tab: PanelTab::Terminal,
+            tabs,
+            active_tab_idx: 0,
+            split_tabs: Vec::new(),
+            active_split_tab_idx: 0,
+            split_editor_active: false,
+            focused_group: 0,
+            input_focus: InputFocus::Editor,
+            quick_input_open: false,
+            quick_input_query: String::new(),
+            quick_input_selected_idx: 0,
+            search_pattern: initial_pattern,
+            search_replace_text: String::new(),
+            search_replace_expanded: true,
+            search_results,
+            git_state,
+            git_commit_message: String::new(),
+            terminal_service,
+            lsp_engine,
+            suggest_open: false,
+            suggest_items: Vec::new(),
+            suggest_selected_idx: 0,
+            hover_info: None,
+            outline_expanded: true,
+            status_message: startup_messages.join("  "),
+            pending_discard: None,
+            refresh_requested: true,
+            git_refresh_requested: false,
+            refresh_generation: 0,
+            git_generation: 0,
+            indexing: true,
+            commands,
+            keybindings,
+            context_keys,
+            config,
+            lsp,
+            lsp_diagnostics: HashMap::new(),
+            lsp_synced: HashMap::new(),
+            pending_completion: None,
+            pending_hover: None,
+            pending_definition: None,
+            pending_format: None,
+            pending_rename: None,
+            completion_all: Vec::new(),
+            completion_incomplete: false,
+            completion_from_lsp: false,
+            quick_input_mode: QuickInputMode::Default,
+            terminal_dirty_since: None,
+            deferred_command: None,
+        }
+    }
+
+    /// Re-indexes the workspace (files, heuristic symbols), git status and quick-diff HEAD texts on the
+    /// background executor, then applies the result on the UI thread. Stale results are discarded.
+    fn spawn_workspace_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_requested = false;
+        self.git_refresh_requested = false;
+        self.refresh_generation += 1;
+        self.git_generation += 1;
+        let (generation, git_generation) = (self.refresh_generation, self.git_generation);
+        let root = self.workspace_root.clone();
+        let open_paths: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .chain(self.split_tabs.iter())
+            .filter_map(|t| t.file_path.clone())
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let (files, engine, git, heads) = cx
+                .background_executor()
+                .spawn(async move {
+                    let files = index_workspace_files(&root, 3000);
+                    let engine = LspIntelligenceEngine::new(&root, &files);
+                    let git = query_repository_state(&root);
+                    let heads: Vec<(PathBuf, Option<String>)> = open_paths
+                        .into_iter()
+                        .map(|p| {
+                            let h = git_show_head_file(&root, &p);
+                            (p, h)
+                        })
+                        .collect();
+                    (files, engine, git, heads)
+                })
+                .await;
+            let _ = this.update(cx, |wb: &mut SabiWorkbench, cx| {
+                if wb.refresh_generation != generation {
+                    return;
+                }
+                wb.indexed_files = files;
+                let diagnostics = std::mem::take(&mut wb.lsp_engine.diagnostics);
+                wb.lsp_engine = engine;
+                // Language-server diagnostics are owned by the LSP client, not the heuristic scan.
+                if wb.lsp_engine.diagnostics.is_empty() {
+                    wb.lsp_engine.diagnostics = diagnostics;
+                }
+                if wb.git_generation == git_generation {
+                    wb.apply_git_state(git);
+                }
+                for (path, head) in heads {
+                    for tab in wb.tabs.iter_mut().chain(wb.split_tabs.iter_mut()) {
+                        if tab.file_path.as_deref() == Some(path.as_path()) {
+                            tab.git_head_text = head.clone();
+                        }
+                    }
+                }
+                wb.indexing = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Runs `git status` on the background executor (after stage / unstage / commit / save).
+    fn spawn_git_refresh(&mut self, cx: &mut Context<Self>) {
+        self.git_refresh_requested = false;
+        self.git_generation += 1;
+        let generation = self.git_generation;
+        let root = self.workspace_root.clone();
+        cx.spawn(async move |this, cx| {
+            let git = cx
+                .background_executor()
+                .spawn(async move { query_repository_state(&root) })
+                .await;
+            let _ = this.update(cx, |wb: &mut SabiWorkbench, cx| {
+                if wb.git_generation == generation {
+                    wb.apply_git_state(git);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_git_state(&mut self, mut git: GitRepositoryState) {
+        git.staged_expanded = self.git_state.staged_expanded || !self.git_state.is_git_repo;
+        git.changes_expanded = self.git_state.changes_expanded || !self.git_state.is_git_repo;
+        self.git_state = git;
+    }
+
+    /// Surfaces git command failures in the status bar instead of silently dropping them.
+    fn report_git(&mut self, action: &str, res: Result<(), String>) {
+        if let Err(e) = res {
+            self.status_message = format!("Git {action} failed: {e}");
+        }
+    }
+
+    /// Reloads open tabs for `paths` from disk, skipping tabs with unsaved edits.
+    /// Returns the titles of dirty tabs that were left untouched.
+    fn reload_clean_tabs(&mut self, paths: &[PathBuf]) -> Vec<String> {
+        let mut skipped = Vec::new();
+        let registry = Arc::clone(&self.syntax_registry);
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+            let Some(p) = tab.file_path.clone() else { continue };
+            if !paths.iter().any(|x| x == &p) {
+                continue;
+            }
+            if tab.is_dirty() {
+                skipped.push(tab.title.clone());
+                continue;
+            }
+            if let Ok(mut fresh) = EditorTab::open_file(&p, &registry) {
+                fresh.git_head_text = tab.git_head_text.take();
+                fresh.scroll_top_line = tab.scroll_top_line;
+                *tab = fresh;
+            }
+        }
+        skipped
+    }
+
+    fn dirty_open_paths(&self) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .chain(self.split_tabs.iter())
+            .filter(|t| t.is_dirty())
+            .filter_map(|t| t.file_path.clone())
+            .collect()
+    }
+
+    /// Two-step discard (VS Code shows a modal confirmation before discarding).
+    pub fn request_discard(&mut self, rel: String, status: sabicode_git::GitFileStatus, full_path: PathBuf) {
+        if self.pending_discard.as_deref() != Some(rel.as_str()) {
+            let what = if status == sabicode_git::GitFileStatus::Untracked {
+                "DELETE the untracked file"
+            } else {
+                "discard all changes in"
+            };
+            self.status_message = format!("Click discard again to {what} '{rel}' (this cannot be undone)");
+            self.pending_discard = Some(rel);
+            return;
+        }
+        self.pending_discard = None;
+        let res = git_discard_file(&self.workspace_root, &rel, status);
+        let ok = res.is_ok();
+        self.report_git("discard", res);
+        if ok {
+            self.status_message = format!("Discarded changes in '{rel}'");
+            // Refresh open editors of this file so they don't show stale content.
+            for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+                if tab.file_path.as_deref() == Some(full_path.as_path()) && !tab.is_dirty() {
+                    tab.git_head_text = git_show_head_file(&self.workspace_root, &full_path);
+                }
+            }
+            self.reload_clean_tabs(&[full_path]);
+        }
+        self.refresh_tree();
+    }
+
+    /// Refreshes the visible Explorer rows now and schedules a background re-index + git refresh.
+    pub fn refresh_tree(&mut self) {
+        self.tree_rows = build_visible_tree_rows(&self.workspace_root, &self.expanded_dirs);
+        self.refresh_requested = true;
+    }
+
+    /// Schedules a background `git status` (applied within one poll tick, ~33 ms).
+    pub fn refresh_git_state(&mut self) {
+        self.git_refresh_requested = true;
+    }
+
+    pub fn toggle_dir(&mut self, dir_path: &Path) {
+        if !self.expanded_dirs.remove(dir_path) {
+            self.expanded_dirs.insert(dir_path.to_path_buf());
+        }
+        self.tree_rows = build_visible_tree_rows(&self.workspace_root, &self.expanded_dirs);
+    }
+
+    pub fn active_tab(&self) -> Option<&EditorTab> {
+        if self.focused_group == 1 && self.split_editor_active {
+            self.split_tabs.get(self.active_split_tab_idx)
+        } else {
+            self.tabs.get(self.active_tab_idx)
+        }
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut EditorTab> {
+        if self.focused_group == 1 && self.split_editor_active {
+            self.split_tabs.get_mut(self.active_split_tab_idx)
+        } else {
+            self.tabs.get_mut(self.active_tab_idx)
+        }
+    }
+
+    pub fn open_or_focus_file(&mut self, path: &Path) {
+        if self.focused_group == 1 && self.split_editor_active {
+            if let Some(existing_idx) = self
+                .split_tabs
+                .iter()
+                .position(|t| t.file_path.as_deref() == Some(path))
+            {
+                self.active_split_tab_idx = existing_idx;
+                return;
+            }
+            if let Ok(mut tab) = EditorTab::open_file(path, &self.syntax_registry) {
+                tab.git_head_text = git_show_head_file(&self.workspace_root, path);
+                self.split_tabs.push(tab);
+                self.active_split_tab_idx = self.split_tabs.len() - 1;
+            }
+            return;
+        }
+
+        if let Some(existing_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.file_path.as_deref() == Some(path))
+        {
+            self.active_tab_idx = existing_idx;
+            return;
+        }
+        if let Ok(mut tab) = EditorTab::open_file(path, &self.syntax_registry) {
+            tab.git_head_text = git_show_head_file(&self.workspace_root, path);
+            self.tabs.push(tab);
+            self.active_tab_idx = self.tabs.len() - 1;
+        }
+    }
+
+    pub fn open_file_at_location(&mut self, path: &Path, line_0based: usize, col_0based: usize) {
+        self.open_or_focus_file(path);
+        if let Some(tab) = self.active_tab_mut() {
+            tab.reveal_line_column(line_0based, col_0based);
+        }
+        self.input_focus = InputFocus::Editor;
+    }
+
+    pub fn close_tab(&mut self, idx: usize) {
+        if idx < self.tabs.len() {
+            let closed = self.tabs.remove(idx);
+            if let Some(p) = &closed.file_path
+                && !self.split_tabs.iter().any(|t| t.file_path.as_ref() == Some(p))
+            {
+                self.lsp.did_close(p, &closed.language.id);
+                self.lsp_synced.remove(p);
+            }
+            if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
+                self.active_tab_idx = self.tabs.len() - 1;
+            } else if self.tabs.is_empty() {
+                self.active_tab_idx = 0;
+            }
+        }
+    }
+
+    pub fn close_split_tab(&mut self, idx: usize) {
+        if idx < self.split_tabs.len() {
+            self.split_tabs.remove(idx);
+            if self.split_tabs.is_empty() {
+                self.split_editor_active = false;
+                self.focused_group = 0;
+                self.active_split_tab_idx = 0;
+            } else if self.active_split_tab_idx >= self.split_tabs.len() {
+                self.active_split_tab_idx = self.split_tabs.len() - 1;
+            }
+        }
+    }
+
+    pub fn split_editor_right(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active_tab_idx).cloned() {
+            if !self.split_editor_active {
+                self.split_editor_active = true;
+                self.split_tabs = vec![tab];
+                self.active_split_tab_idx = 0;
+                self.focused_group = 1;
+            } else {
+                self.split_tabs.push(tab);
+                self.active_split_tab_idx = self.split_tabs.len() - 1;
+                self.focused_group = 1;
+            }
+        }
+    }
+
+    pub fn run_workspace_search(&mut self) {
+        if self.search_pattern.pattern.trim().is_empty() {
+            self.search_results = WorkspaceSearchResult::default();
+            return;
+        }
+        let query = TextSearchQuery::new(self.search_pattern.clone());
+        if let Ok(res) = search_workspace(&self.workspace_root, &self.indexed_files, &query) {
+            self.search_results = res;
+        }
+    }
+
+    pub fn run_workspace_replace_all(&mut self) {
+        if self.search_results.file_matches.is_empty() {
+            return;
+        }
+        // Never rewrite a file on disk underneath an editor with unsaved edits: those edits would be
+        // lost on reload or clobber the replacement on the next save.
+        let dirty = self.dirty_open_paths();
+        let (targets, skipped): (Vec<_>, Vec<_>) = self
+            .search_results
+            .file_matches
+            .iter()
+            .cloned()
+            .partition(|fm| !dirty.iter().any(|d| d == &fm.path));
+        match replace_all_in_workspace(&targets, &self.search_pattern, &self.search_replace_text) {
+            Ok((replaced, files_mod)) => {
+                let changed: Vec<PathBuf> = targets.iter().map(|fm| fm.path.clone()).collect();
+                self.reload_clean_tabs(&changed);
+                self.status_message = format!(
+                    "Replaced {replaced} occurrences across {files_mod} files with '{}'",
+                    self.search_replace_text
+                );
+                if !skipped.is_empty() {
+                    let names: Vec<&str> = skipped.iter().map(|fm| fm.file_name.as_str()).collect();
+                    self.status_message.push_str(&format!(
+                        " — skipped {} file(s) with unsaved changes: {}",
+                        skipped.len(),
+                        names.join(", ")
+                    ));
+                }
+                self.run_workspace_search();
+            }
+            Err(e) => self.status_message = format!("Replace failed: {e}"),
+        }
+    }
+
+    pub fn open_quick_input(&mut self, command_mode: bool) {
+        self.quick_input_open = true;
+        self.quick_input_mode = QuickInputMode::Default;
+        self.quick_input_query = if command_mode {
+            ">".to_string()
+        } else {
+            String::new()
+        };
+        self.quick_input_selected_idx = 0;
+        self.input_focus = InputFocus::QuickInput;
+    }
+
+    pub fn filtered_palette_commands(&self) -> Vec<(PaletteCommandEntry, i32)> {
+        let q = self
+            .quick_input_query
+            .trim_start()
+            .strip_prefix('>')
+            .unwrap_or(&self.quick_input_query)
+            .trim();
+        let entries = self.commands.list_commands().into_iter().filter_map(|d| {
+            let title = d.title?;
+            Some(PaletteCommandEntry {
+                keybinding: self.keybindings.label_for_command(&d.id).unwrap_or_default(),
+                category: d.category.unwrap_or_default(),
+                title,
+                id: d.id,
+            })
+        });
+        if q.is_empty() {
+            let mut all: Vec<(PaletteCommandEntry, i32)> = entries.map(|c| (c, 1)).collect();
+            all.sort_by(|a, b| (&a.0.category, &a.0.title).cmp(&(&b.0.category, &b.0.title)));
+            return all;
+        }
+        let mut out: Vec<(PaletteCommandEntry, i32)> = entries
+            .filter_map(|cmd| {
+                let full_label = format!("{}: {}", cmd.category, cmd.title);
+                let sc = score_item_fuzzy(&full_label, Some(&cmd.id), None, q, true);
+                (sc.score > 0).then_some((cmd, sc.score))
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out
+    }
+
+    pub fn filtered_quick_open_files(&self) -> Vec<QuickOpenFileMatch> {
+        quick_open_files(&self.indexed_files, &self.quick_input_query, 12)
+    }
+
+    /// Extracts all document symbols (`fn`, `struct`, `enum`, `trait`, `const`) from the active editor tab for Outline & `@` Quick Open.
+    pub fn active_document_symbols(&self) -> Vec<WorkspaceSymbol> {
+        let Some(tab) = self.active_tab() else {
+            return Vec::new();
+        };
+        let path = tab
+            .file_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&tab.title));
+        let rel = path
+            .strip_prefix(&self.workspace_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        extract_document_symbols(path, &rel, &tab.buffer.text())
+    }
+
+    pub fn filtered_document_symbols(&self) -> Vec<WorkspaceSymbol> {
+        let q = self
+            .quick_input_query
+            .trim_start()
+            .strip_prefix('@')
+            .unwrap_or(&self.quick_input_query)
+            .trim();
+        let syms = self.active_document_symbols();
+        if q.is_empty() {
+            return syms;
+        }
+        let mut ranked: Vec<(WorkspaceSymbol, i32)> = syms
+            .into_iter()
+            .filter_map(|s| {
+                let sc = score_item_fuzzy(&s.name, Some(&s.signature), None, q, true);
+                if sc.score > 0 {
+                    Some((s, sc.score))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1));
+        ranked.into_iter().map(|(s, _)| s).collect()
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Language features: language servers when installed, heuristic engine as a fallback.
+    // ------------------------------------------------------------------------------------------
+
+    /// Sends `didOpen` / `didChange` for every open file whose buffer changed since the last sync.
+    pub fn lsp_sync_all(&mut self) {
+        let todo: Vec<(PathBuf, String, u64)> = self
+            .tabs
+            .iter()
+            .chain(self.split_tabs.iter())
+            .filter_map(|t| {
+                let p = t.file_path.as_ref()?;
+                let v = t.buffer.version();
+                (self.lsp_synced.get(p) != Some(&v)).then(|| (p.clone(), t.language.id.clone(), v))
+            })
+            .collect();
+        for (path, lang, version) in todo {
+            self.lsp_synced.insert(path.clone(), version);
+            if !self.lsp.supports(&lang) {
+                continue;
+            }
+            let text = self
+                .tabs
+                .iter()
+                .chain(self.split_tabs.iter())
+                .find(|t| t.file_path.as_deref() == Some(path.as_path()))
+                .map(|t| t.buffer.text());
+            if let Some(text) = text {
+                self.lsp.sync_document(&path, &lang, version as i64, &text);
+            }
+            if let Some(reason) = self.lsp.take_unavailable_reason(&lang) {
+                self.status_message = reason;
+            }
+        }
+    }
+
+    /// `(path, language, caret position)` of the active editor if a language server handles it.
+    fn active_lsp_target(&mut self) -> Option<(PathBuf, String, (usize, usize))> {
+        let tab = self.active_tab()?;
+        let path = tab.file_path.clone()?;
+        let lang = tab.language.id.clone();
+        let pos = tab.primary_lsp_position();
+        self.lsp.supports(&lang).then_some((path, lang, pos))
+    }
+
+    /// Opens the Suggest widget (`Ctrl+Space`, trigger characters, or quick suggestions while typing).
+    pub fn trigger_suggest(&mut self, trigger: Option<char>) {
+        if let Some((path, lang, (line, col))) = self.active_lsp_target() {
+            self.lsp_sync_all();
+            if let Some(client) = self.lsp.client_for(&lang) {
+                self.pending_completion = Some(client.completion(&path, line, col, trigger));
+                return;
+            }
+        }
+        // Fallback: workspace symbols + words of the document (VS Code's word-based suggestions).
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let (prefix, _) = tab.prefix_at_primary_cursor();
+        let text = tab.buffer.text();
+        self.completion_all = self.lsp_engine.compute_completions(&prefix, &text, 50);
+        self.completion_incomplete = false;
+        self.completion_from_lsp = false;
+        self.refilter_suggestions();
+    }
+
+    /// Filters and ranks the last completion result by the word prefix at the caret (client-side, like VS Code).
+    fn refilter_suggestions(&mut self) {
+        let prefix = self
+            .active_tab()
+            .map(|t| t.prefix_at_primary_cursor().0)
+            .unwrap_or_default();
+        let mut scored: Vec<(i32, CompletionItem)> = self
+            .completion_all
+            .iter()
+            .filter_map(|item| {
+                if prefix.is_empty() {
+                    return Some((item.score, item.clone()));
+                }
+                let key = item.filter_text.as_deref().unwrap_or(&item.label);
+                let s = score_fuzzy(key, &prefix, true).score;
+                (s > 0).then(|| (s + item.score, item.clone()))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.sort_text.cmp(&b.1.sort_text))
+                .then_with(|| a.1.label.len().cmp(&b.1.label.len()))
+        });
+        self.suggest_items = scored.into_iter().take(50).map(|(_, i)| i).collect();
+        self.suggest_open = !self.suggest_items.is_empty();
+        self.suggest_selected_idx = 0;
+    }
+
+    pub fn accept_suggest_selection(&mut self) {
+        let Some(item) = self.suggest_items.get(self.suggest_selected_idx).cloned() else {
+            self.suggest_open = false;
+            return;
+        };
+        self.suggest_open = false;
+        self.pending_completion = None;
+        if let Some(tab) = self.active_tab_mut() {
+            let start = match &item.text_edit {
+                Some(e) => tab.lsp_position_to_char(e.start),
+                None => tab.prefix_at_primary_cursor().1.start,
+            };
+            let additional: Vec<TextEdit> = item
+                .additional_edits
+                .iter()
+                .map(|e| TextEdit {
+                    range: tab.lsp_position_to_char(e.start)..tab.lsp_position_to_char(e.end),
+                    new_text: e.new_text.clone(),
+                })
+                .collect();
+            tab.apply_completion(start, &item.insert_text, item.caret_offset, additional);
+        }
+    }
+
+    /// `F12` Go to Definition.
+    pub fn trigger_go_to_definition(&mut self) {
+        if let Some((path, lang, (line, col))) = self.active_lsp_target() {
+            self.lsp_sync_all();
+            if let Some(client) = self.lsp.client_for(&lang) {
+                self.pending_definition = Some(client.definition(&path, line, col));
+                return;
+            }
+        }
+        let word = self
+            .active_tab()
+            .and_then(|t| t.word_at_primary_cursor().map(|(w, _)| w));
+        let Some(symbol_name) = word else {
+            self.status_message = "No symbol under cursor".to_string();
+            return;
+        };
+        if let Some(def) = self.lsp_engine.find_definition(&symbol_name).cloned() {
+            self.open_file_at_location(&def.file_path, def.line, def.column);
+        } else {
+            self.status_message = format!("No definition found for '{symbol_name}'");
+        }
+    }
+
+    /// Hover documentation (`Ctrl+K Ctrl+I` / `Alt+H`); toggles off if already shown.
+    pub fn trigger_hover(&mut self) {
+        if self.hover_info.is_some() {
+            self.hover_info = None;
+            return;
+        }
+        let word = self
+            .active_tab()
+            .and_then(|t| t.word_at_primary_cursor().map(|(w, _)| w))
+            .unwrap_or_default();
+        if let Some((path, lang, (line, col))) = self.active_lsp_target() {
+            self.lsp_sync_all();
+            if let Some(client) = self.lsp.client_for(&lang) {
+                self.pending_hover = Some(client.hover(&path, line, col, &word));
+                return;
+            }
+        }
+        if !word.is_empty() {
+            self.hover_info = self.lsp_engine.compute_hover(&word);
+            if self.hover_info.is_none() {
+                self.status_message = format!("No hover info for '{word}'");
+            }
+        }
+    }
+
+    /// `Shift+Alt+F` Format Document (language server formatting provider).
+    pub fn format_document(&mut self) {
+        let tab_size = self.config.get_u64("editor.tabSize").unwrap_or(4) as u32;
+        let insert_spaces = self.config.get_bool("editor.insertSpaces").unwrap_or(true);
+        match self.active_lsp_target() {
+            Some((path, lang, _)) => {
+                self.lsp_sync_all();
+                if let Some(c) = self.lsp.client_for(&lang) {
+                    self.pending_format = Some(c.formatting(&path, tab_size, insert_spaces));
+                }
+            }
+            None => self.status_message = "There is no formatter for this file type installed.".into(),
+        }
+    }
+
+    /// `F2` Rename Symbol: asks for the new name in the Quick Input box.
+    pub fn start_rename(&mut self) {
+        if self.active_lsp_target().is_none() {
+            self.status_message = "Rename requires a language server for this file type.".into();
+            return;
+        }
+        let Some((word, _)) = self.active_tab().and_then(|t| t.word_at_primary_cursor()) else {
+            self.status_message = "No symbol at the cursor to rename.".into();
+            return;
+        };
+        self.quick_input_open = true;
+        self.quick_input_mode = QuickInputMode::Rename;
+        self.quick_input_query = word;
+        self.quick_input_selected_idx = 0;
+        self.input_focus = InputFocus::QuickInput;
+    }
+
+    fn commit_rename(&mut self) {
+        let new_name = self.quick_input_query.trim().to_string();
+        self.quick_input_open = false;
+        self.quick_input_mode = QuickInputMode::Default;
+        self.input_focus = InputFocus::Editor;
+        if new_name.is_empty() {
+            return;
+        }
+        if let Some((path, lang, (line, col))) = self.active_lsp_target() {
+            self.lsp_sync_all();
+            if let Some(c) = self.lsp.client_for(&lang) {
+                self.pending_rename = Some(c.rename(&path, line, col, &new_name));
+            }
+        }
+    }
+
+    /// Diagnostic squiggles for the document at `path` (hints are not underlined, like VS Code's default).
+    fn squiggles_for(&self, path: Option<&Path>) -> Vec<Squiggle> {
+        let Some(path) = path else {
+            return Vec::new();
+        };
+        self.lsp_engine
+            .diagnostics
+            .iter()
+            .filter(|d| d.file_path == path)
+            .filter_map(|d| {
+                let (key, fallback) = match d.severity {
+                    DiagnosticSeverity::Error => ("editorError.foreground", Rgba::new(0xF1, 0x4C, 0x4C, 0xFF)),
+                    DiagnosticSeverity::Warning => ("editorWarning.foreground", Rgba::new(0xCC, 0xA7, 0x00, 0xFF)),
+                    DiagnosticSeverity::Info => ("editorInfo.foreground", Rgba::new(0x37, 0x94, 0xFF, 0xFF)),
+                    DiagnosticSeverity::Hint => return None,
+                };
+                Some(Squiggle {
+                    start: sabicode_buffer::Position::new(d.line, d.column),
+                    end: sabicode_buffer::Position::new(d.end_line, d.end_column),
+                    color: self.theme.color_or(key, fallback),
+                })
+            })
+            .collect()
+    }
+
+    /// `F8` Go to Next Problem in Files.
+    fn goto_next_problem(&mut self) {
+        let mut all = self.lsp_engine.diagnostics.clone();
+        if all.is_empty() {
+            self.status_message = "No problems have been detected in the workspace.".into();
+            return;
+        }
+        all.sort_by(|a, b| (&a.file_path, a.line, a.column).cmp(&(&b.file_path, b.line, b.column)));
+        let cur = self
+            .active_tab()
+            .and_then(|t| t.file_path.clone().map(|p| (p, t.primary_lsp_position())));
+        let next = cur
+            .and_then(|(p, (l, c))| {
+                all.iter()
+                    .find(|d| (&d.file_path, d.line, d.column) > (&p, l, c))
+                    .cloned()
+            })
+            .unwrap_or_else(|| all[0].clone());
+        self.status_message = format!("{}: {}", next.file_name, next.message);
+        self.open_file_at_location(&next.file_path, next.line, next.column);
+    }
+
+    /// Applies results arriving from language servers.
+    fn handle_lsp_events(&mut self, events: Vec<LspEvent>) {
+        let mut diagnostics_changed = false;
+        for ev in events {
+            match ev {
+                LspEvent::Diagnostics { path, items } => {
+                    if items.is_empty() {
+                        self.lsp_diagnostics.remove(&path);
+                    } else {
+                        self.lsp_diagnostics.insert(path, items);
+                    }
+                    diagnostics_changed = true;
+                }
+                LspEvent::Completion { request, items, is_incomplete } if self.pending_completion == Some(request) => {
+                    self.pending_completion = None;
+                    self.completion_all = items;
+                    self.completion_incomplete = is_incomplete;
+                    self.completion_from_lsp = true;
+                    if self.input_focus == InputFocus::Editor {
+                        self.refilter_suggestions();
+                    }
+                }
+                LspEvent::Hover { request, info } if self.pending_hover == Some(request) => {
+                    self.pending_hover = None;
+                    match info {
+                        Some(h) => self.hover_info = Some(h),
+                        None => self.status_message = "No hover information.".into(),
+                    }
+                }
+                LspEvent::Definition { request, locations } if self.pending_definition == Some(request) => {
+                    self.pending_definition = None;
+                    match locations.into_iter().next() {
+                        Some((p, l, c)) => self.open_file_at_location(&p, l, c),
+                        None => self.status_message = "No definition found.".into(),
+                    }
+                }
+                LspEvent::Edits { request, path, edits } if self.pending_format == Some(request) => {
+                    self.pending_format = None;
+                    let n = edits.len();
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .chain(self.split_tabs.iter_mut())
+                        .find(|t| t.file_path.as_deref() == Some(path.as_path()))
+                    {
+                        tab.apply_position_edits(edits.into_iter().map(|e| (e.start, e.end, e.new_text)).collect());
+                    }
+                    self.status_message = if n == 0 {
+                        "Document is already formatted.".into()
+                    } else {
+                        format!("Formatted document ({n} edits).")
+                    };
+                }
+                LspEvent::WorkspaceEdit { request, changes } if self.pending_rename == Some(request) => {
+                    self.pending_rename = None;
+                    self.apply_workspace_edit(changes);
+                }
+                LspEvent::Error { request, message } => {
+                    let ours = [
+                        &mut self.pending_completion,
+                        &mut self.pending_hover,
+                        &mut self.pending_definition,
+                        &mut self.pending_format,
+                        &mut self.pending_rename,
+                    ];
+                    for slot in ours {
+                        if *slot == Some(request) {
+                            *slot = None;
+                            self.status_message = message.clone();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if diagnostics_changed {
+            let mut all: Vec<DiagnosticMarker> = self.lsp_diagnostics.values().flatten().cloned().collect();
+            all.sort_by(|a, b| {
+                b.severity
+                    .cmp(&a.severity)
+                    .then_with(|| a.relative_path.cmp(&b.relative_path))
+                    .then(a.line.cmp(&b.line))
+            });
+            self.lsp_engine.diagnostics = all;
+        }
+    }
+
+    /// Applies a rename's `WorkspaceEdit`: open documents are edited in their buffers (undoable, unsaved,
+    /// like VS Code); other files are edited on disk, preserving their encoding.
+    fn apply_workspace_edit(&mut self, changes: Vec<(PathBuf, Vec<LspTextEdit>)>) {
+        let mut files = 0;
+        let mut total = 0;
+        for (path, edits) in changes {
+            if edits.is_empty() {
+                continue;
+            }
+            files += 1;
+            total += edits.len();
+            let converted: Vec<((usize, usize), (usize, usize), String)> =
+                edits.into_iter().map(|e| (e.start, e.end, e.new_text)).collect();
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .chain(self.split_tabs.iter_mut())
+                .find(|t| t.file_path.as_deref() == Some(path.as_path()))
+            {
+                tab.apply_position_edits(converted);
+                continue;
+            }
+            match sabicode_fs::read_text_file(&path) {
+                Ok(decoded) => {
+                    let mut tmp = EditorTab::new_untitled("", &decoded.text, self.syntax_registry.detect_language(&path));
+                    tmp.apply_position_edits(converted);
+                    if let Err(e) = sabicode_fs::write_text_file_atomic(&path, &tmp.buffer.text(), decoded.encoding) {
+                        self.status_message = format!("Rename failed for {}: {e}", path.display());
+                        return;
+                    }
+                }
+                Err(e) => {
+                    self.status_message = format!("Rename failed for {}: {e}", path.display());
+                    return;
+                }
+            }
+        }
+        self.status_message = format!("Rename: {total} edits in {files} file(s).");
+        self.refresh_tree();
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Commands
+    // ------------------------------------------------------------------------------------------
+
+    fn save_active_tab(&mut self) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        match tab.save() {
+            Ok(true) => {
+                let title = tab.title.clone();
+                let path = tab.file_path.clone();
+                let lang = tab.language.id.clone();
+                let text = tab.buffer.text();
+                self.status_message = format!("Saved {title}");
+                if let Some(p) = path {
+                    self.lsp_sync_all();
+                    self.lsp.did_save(&p, &lang, &text);
+                    self.reload_settings_if_needed(&p, &text);
+                }
+                self.refresh_git_state();
+            }
+            Ok(false) => self.status_message = "Untitled files cannot be saved yet.".into(),
+            Err(e) => self.status_message = format!("Failed to save: {e}"),
+        }
+    }
+
+    /// Saving `keybindings.json` / `settings.json` applies them immediately, like VS Code.
+    fn reload_settings_if_needed(&mut self, path: &Path, text: &str) {
+        if paths::user_keybindings_path().as_deref() == Some(path) {
+            self.keybindings.reset_to_defaults();
+            self.status_message = match self.keybindings.load_jsonc(text) {
+                Ok(()) => "Keyboard shortcuts reloaded.".into(),
+                Err(e) => format!("keybindings.json: {e}"),
+            };
+        } else if paths::user_settings_path().as_deref() == Some(path) {
+            self.status_message = match self.config.load_jsonc(ConfigTarget::User, text) {
+                Ok(()) => "User settings reloaded.".into(),
+                Err(e) => format!("settings.json: {e}"),
+            };
+        } else if path == paths::workspace_settings_path(&self.workspace_root) {
+            self.status_message = match self.config.load_jsonc(ConfigTarget::Workspace, text) {
+                Ok(()) => "Workspace settings reloaded.".into(),
+                Err(e) => format!(".vscode/settings.json: {e}"),
+            };
+        } else {
+            return;
+        }
+        self.apply_color_theme_setting();
+    }
+
+    /// Switches the color theme when `workbench.colorTheme` changed (VS Code applies it without a restart).
+    /// Every color is read from `self.theme` at render time, and tokenization caches are keyed by theme name.
+    fn apply_color_theme_setting(&mut self) {
+        let wanted = self
+            .config
+            .get_str("workbench.colorTheme")
+            .unwrap_or_else(|| "Default Dark Modern".into());
+        if wanted == self.color_theme_setting {
+            return;
+        }
+        self.color_theme_setting = wanted.clone();
+        let ext_dir = sabicode_theme::builtin_extensions_dir();
+        match ext_dir.as_deref().and_then(|d| sabicode_theme::find_color_theme(d, &wanted)) {
+            Some(found) => match VsCodeTheme::load_from_file(&found.path) {
+                Ok(theme) => {
+                    self.theme = theme;
+                    self.status_message = format!("Color theme: {}", found.label);
+                }
+                Err(e) => self.status_message = format!("Could not load color theme '{wanted}': {e}"),
+            },
+            None => self.status_message = format!("Color theme '{wanted}' not found."),
+        }
+    }
+
+    fn open_settings_file(&mut self, path: Option<PathBuf>, template: &str) {
+        let Some(path) = path else {
+            self.status_message = "Could not determine the user data folder.".into();
+            return;
+        };
+        if let Err(e) = paths::ensure_file(&path, template) {
+            self.status_message = format!("Could not create {}: {e}", path.display());
+            return;
+        }
+        self.open_or_focus_file(&path);
+        self.input_focus = InputFocus::Editor;
+    }
+
+    fn quick_input_item_count(&self) -> usize {
+        let q = self.quick_input_query.trim_start();
+        if self.quick_input_mode == QuickInputMode::Rename {
+            0
+        } else if q.starts_with('>') {
+            self.filtered_palette_commands().len()
+        } else if q.starts_with('@') {
+            self.filtered_document_symbols().len()
+        } else {
+            self.filtered_quick_open_files().len()
+        }
+    }
+
+    fn show_terminal(&mut self) {
+        self.panel_visible = true;
+        self.active_panel_tab = PanelTab::Terminal;
+        self.terminal_service.ensure_terminal(&self.workspace_root);
+        self.input_focus = InputFocus::Terminal;
+    }
+
+    /// Kept for UI call sites (watermark links, palette rows): runs a command by id.
+    pub fn execute_palette_command(&mut self, cmd_id: &str, cx: &mut Context<Self>) {
+        self.execute_command(cmd_id, None, cx);
+    }
+
+    /// Executes a command by id: workbench commands are handled here; anything else is looked up in the
+    /// `CommandRegistry` (commands contributed with a handler, e.g. by extensions).
+    pub fn execute_command(&mut self, id: &str, args: Option<serde_json::Value>, cx: &mut Context<Self>) {
+        let keeps_quick_input = matches!(
+            id,
+            "workbench.action.quickOpenSelectNext"
+                | "workbench.action.quickOpenSelectPrevious"
+                | "workbench.action.acceptSelectedQuickOpenItem"
+        );
+        if !keeps_quick_input && self.quick_input_open {
+            self.quick_input_open = false;
+            self.quick_input_mode = QuickInputMode::Default;
+            if self.input_focus == InputFocus::QuickInput {
+                self.input_focus = InputFocus::Editor;
+            }
+        }
+        match id {
+            // Quick input
+            "workbench.action.quickOpen" => self.open_quick_input(false),
+            "workbench.action.showCommands" => self.open_quick_input(true),
+            "workbench.action.gotoSymbol" => {
+                self.quick_input_open = true;
+                self.quick_input_mode = QuickInputMode::Default;
+                self.quick_input_query = "@".to_string();
+                self.quick_input_selected_idx = 0;
+                self.input_focus = InputFocus::QuickInput;
+            }
+            "workbench.action.closeQuickOpen" => self.input_focus = InputFocus::Editor,
+            "workbench.action.quickOpenSelectNext" => {
+                if self.quick_input_selected_idx + 1 < self.quick_input_item_count() {
+                    self.quick_input_selected_idx += 1;
+                }
+            }
+            "workbench.action.quickOpenSelectPrevious" => {
+                self.quick_input_selected_idx = self.quick_input_selected_idx.saturating_sub(1);
+            }
+            "workbench.action.acceptSelectedQuickOpenItem" => self.accept_quick_input_selection(),
+            // Focus / widgets
+            "workbench.action.focusActiveEditorGroup" => {
+                self.input_focus = InputFocus::Editor;
+                self.suggest_open = false;
+            }
+            "hideSuggestWidget" => {
+                self.suggest_open = false;
+                self.pending_completion = None;
+            }
+            "selectNextSuggestion" => {
+                let n = self.suggest_items.len().max(1);
+                self.suggest_selected_idx = (self.suggest_selected_idx + 1) % n;
+            }
+            "selectPrevSuggestion" => {
+                let n = self.suggest_items.len().max(1);
+                self.suggest_selected_idx = (self.suggest_selected_idx + n - 1) % n;
+            }
+            "acceptSelectedSuggestion" => self.accept_suggest_selection(),
+            "editor.action.hideHover" => self.hover_info = None,
+            "closeFindWidget" => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.find_open = false;
+                }
+                self.input_focus = InputFocus::Editor;
+            }
+            "actions.find" => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.find_open = true;
+                    self.input_focus = InputFocus::EditorFind;
+                }
+            }
+            "editor.action.nextMatchFindAction" => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.find_next();
+                }
+            }
+            // Editing
+            "undo" => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.undo();
+                }
+            }
+            "redo" => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.redo();
+                }
+            }
+            "editor.action.addSelectionToNextFindMatch" => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.add_cursor_next_occurrence();
+                }
+            }
+            "editor.action.commentLine" => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.toggle_line_comment();
+                }
+            }
+            "editor.action.selectAll" => {
+                if let Some(tab) = self.active_tab_mut() {
+                    let len = tab.buffer.len_chars();
+                    tab.cursors = vec![sabicode_editor::Cursor { anchor: 0, head: len }];
+                }
+            }
+            "editor.action.clipboardCopyAction" => {
+                if let Some(text) = self.active_tab().map(|t| t.selection_text_for_clipboard()) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }
+            "editor.action.clipboardCutAction" => {
+                if let Some(text) = self.active_tab().map(|t| t.selection_text_for_clipboard()) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.cut_selection();
+                }
+            }
+            "editor.action.clipboardPasteAction" => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                    && let Some(tab) = self.active_tab_mut()
+                {
+                    tab.insert_text(&text);
+                }
+            }
+            // Language features
+            "editor.action.triggerSuggest" => self.trigger_suggest(None),
+            "editor.action.showHover" => self.trigger_hover(),
+            "editor.action.revealDefinition" => self.trigger_go_to_definition(),
+            "editor.action.rename" => self.start_rename(),
+            "editor.action.formatDocument" => self.format_document(),
+            "editor.action.marker.nextInFiles" => self.goto_next_problem(),
+            // Views
+            "workbench.actions.view.problems" => {
+                self.panel_visible = true;
+                self.active_panel_tab = PanelTab::Problems;
+            }
+            "workbench.action.findInFiles" => {
+                self.active_activity = ActivityView::Search;
+                self.sidebar_visible = true;
+                self.input_focus = InputFocus::SearchQuery;
+            }
+            "workbench.action.replaceInFiles" => {
+                self.active_activity = ActivityView::Search;
+                self.sidebar_visible = true;
+                self.search_replace_expanded = true;
+                self.input_focus = InputFocus::SearchReplace;
+            }
+            "workbench.view.scm" => {
+                self.active_activity = ActivityView::SourceControl;
+                self.sidebar_visible = true;
+                self.refresh_git_state();
+                self.input_focus = InputFocus::ScmCommitMessage;
+            }
+            "workbench.view.explorer" => {
+                self.active_activity = ActivityView::Explorer;
+                self.sidebar_visible = true;
+            }
+            "workbench.view.extensions" => {
+                self.active_activity = ActivityView::Extensions;
+                self.sidebar_visible = true;
+            }
+            "workbench.action.toggleSidebarVisibility" => self.sidebar_visible = !self.sidebar_visible,
+            "workbench.action.togglePanel" => {
+                self.panel_visible = !self.panel_visible;
+                if self.panel_visible && self.active_panel_tab == PanelTab::Terminal {
+                    self.show_terminal();
+                } else if !self.panel_visible && self.input_focus == InputFocus::Terminal {
+                    self.input_focus = InputFocus::Editor;
+                }
+            }
+            // Terminal
+            "workbench.action.terminal.new" => {
+                self.show_terminal();
+                self.terminal_service
+                    .create_terminal(ShellProfile::default_for_os(), self.workspace_root.clone());
+            }
+            "workbench.action.terminal.toggleTerminal" => {
+                if self.panel_visible && self.active_panel_tab == PanelTab::Terminal && self.input_focus == InputFocus::Terminal {
+                    self.panel_visible = false;
+                    self.input_focus = InputFocus::Editor;
+                } else {
+                    self.show_terminal();
+                }
+            }
+            "workbench.action.terminal.kill" => self.terminal_service.kill_active_terminal(),
+            "workbench.action.terminal.paste" => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                    && let Some(s) = self.terminal_service.active_session_mut()
+                {
+                    s.paste(&text);
+                }
+            }
+            "workbench.action.terminal.copySelection" => {
+                self.status_message = "Terminal text selection is not supported yet.".into();
+            }
+            // Editors & files
+            "workbench.action.splitEditor" => self.split_editor_right(),
+            "workbench.action.files.save" => self.save_active_tab(),
+            "workbench.action.closeActiveEditor" => {
+                if self.focused_group == 1 && self.split_editor_active {
+                    self.close_split_tab(self.active_split_tab_idx);
+                } else {
+                    self.close_tab(self.active_tab_idx);
+                }
+            }
+            "workbench.action.nextEditor" | "workbench.action.previousEditor" => {
+                let forward = id == "workbench.action.nextEditor";
+                let (len, idx) = if self.focused_group == 1 && self.split_editor_active {
+                    (self.split_tabs.len(), &mut self.active_split_tab_idx)
+                } else {
+                    (self.tabs.len(), &mut self.active_tab_idx)
+                };
+                if len > 0 {
+                    *idx = if forward { (*idx + 1) % len } else { (*idx + len - 1) % len };
+                }
+            }
+            // Preferences
+            "workbench.action.openGlobalKeybindings" => self.open_settings_file(
+                paths::user_keybindings_path(),
+                "// Place your key bindings in this file to override the defaults\n[\n]\n",
+            ),
+            "workbench.action.openSettingsJson" => self.open_settings_file(paths::user_settings_path(), "{\n}\n"),
+            "workbench.action.openWorkspaceSettingsFile" => {
+                let p = paths::workspace_settings_path(&self.workspace_root);
+                self.open_settings_file(Some(p), "{\n}\n");
+            }
+            "git.commit" => self.commit_staged_git_changes(),
+            other => {
+                if let Err(e) = self.commands.execute(other, args.unwrap_or(serde_json::Value::Null)) {
+                    self.status_message = e.to_string();
+                }
+            }
+        }
+    }
+
+    pub fn accept_quick_input_selection(&mut self) {
+        if self.quick_input_mode == QuickInputMode::Rename {
+            self.commit_rename();
+            return;
+        }
+        let trimmed = self.quick_input_query.trim_start().to_string();
+        if trimmed.starts_with('>') {
+            let cmds = self.filtered_palette_commands();
+            if let Some((cmd, _)) = cmds.get(self.quick_input_selected_idx) {
+                let id = cmd.id.clone();
+                self.quick_input_open = false;
+                self.input_focus = InputFocus::Editor;
+                self.deferred_command = Some(id);
+            }
+        } else if trimmed.starts_with('@') {
+            let syms = self.filtered_document_symbols();
+            if let Some(sym) = syms.get(self.quick_input_selected_idx) {
+                let line = sym.line;
+                let col = sym.column;
+                self.quick_input_open = false;
+                self.input_focus = InputFocus::Editor;
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.reveal_line_column(line, col);
+                }
+            }
+        } else {
+            let files = self.filtered_quick_open_files();
+            if let Some(fm) = files.get(self.quick_input_selected_idx) {
+                let path = fm.entry.path.clone();
+                self.quick_input_open = false;
+                self.input_focus = InputFocus::Editor;
+                self.open_or_focus_file(&path);
+            }
+        }
+    }
+
+    /// Context keys for `when` clauses (`src/vs/workbench/common/contextkeys.ts` names).
+    fn update_context_keys(&self) {
+        let ck = &self.context_keys;
+        let has_tab = self.active_tab().is_some();
+        let editor_text_focus = has_tab && !self.quick_input_open && self.input_focus == InputFocus::Editor;
+        let editor_focus = has_tab
+            && !self.quick_input_open
+            && matches!(self.input_focus, InputFocus::Editor | InputFocus::EditorFind);
+        ck.set_bool("editorTextFocus", editor_text_focus);
+        ck.set_bool("editorFocus", editor_focus);
+        ck.set_bool("inQuickOpen", self.quick_input_open);
+        ck.set_bool("suggestWidgetVisible", self.suggest_open && editor_text_focus);
+        ck.set_bool("editorHoverVisible", self.hover_info.is_some());
+        ck.set_bool("findWidgetVisible", self.active_tab().is_some_and(|t| t.find_open));
+        ck.set_bool("findInputFocussed", self.input_focus == InputFocus::EditorFind);
+        ck.set_bool("terminalFocus", self.input_focus == InputFocus::Terminal && !self.quick_input_open);
+        ck.set_bool("scmInputFocus", self.input_focus == InputFocus::ScmCommitMessage);
+        ck.set_bool(
+            "searchInputBoxFocus",
+            matches!(self.input_focus, InputFocus::SearchQuery | InputFocus::SearchReplace),
+        );
+        ck.set_bool(
+            "inputFocus",
+            !matches!(self.input_focus, InputFocus::Editor | InputFocus::Terminal),
+        );
+        ck.set_bool("sideBarVisible", self.sidebar_visible);
+        ck.set_bool("panelVisible", self.panel_visible);
+        if let Some(tab) = self.active_tab() {
+            ck.set_str("editorLangId", tab.language.id.clone());
+            let path = tab.file_path.as_deref();
+            ck.set_str(
+                "resourceExtname",
+                path.and_then(|p| p.extension())
+                    .map(|e| format!(".{}", e.to_string_lossy()))
+                    .unwrap_or_default(),
+            );
+            ck.set_str(
+                "resourceFilename",
+                path.and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+
+    /// Keyboard entry point: every key is resolved through the `KeybindingService` (defaults + user
+    /// `keybindings.json`, `when` clauses evaluated against the `ContextKeyService`); unbound keys are
+    /// text input for the focused widget.
+    pub fn handle_keystroke(&mut self, ks: &GpuiKeystroke, cx: &mut Context<Self>) {
+        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
+        let key = ks.key.to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "" | "shift" | "control" | "alt" | "platform" | "function" | "capslock"
+        ) {
+            return;
+        }
+        self.update_context_keys();
+        let pending_label = self.keybindings.pending_chord_label();
+        let was_pending = self.keybindings.has_pending_chord();
+        let stroke = CoreKeystroke {
+            ctrl,
+            shift,
+            alt,
+            meta: false,
+            key: key.clone(),
+        };
+        let in_terminal = self.input_focus == InputFocus::Terminal && !self.quick_input_open;
+        match self.keybindings.dispatch(stroke.clone(), &self.context_keys) {
+            KeymatchResult::Matched { command, args } => {
+                if !in_terminal || COMMANDS_TO_SKIP_SHELL.contains(&command.as_str()) {
+                    if was_pending {
+                        self.status_message.clear();
+                    }
+                    self.execute_command(&command, args, cx);
+                    self.run_deferred_command(cx);
+                    self.lsp_sync_all();
+                    return;
+                }
+            }
+            KeymatchResult::PendingChord => {
+                self.status_message = format!(
+                    "({}) was pressed. Waiting for second key of chord...",
+                    self.keybindings.pending_chord_label()
+                );
+                return;
+            }
+            KeymatchResult::NoMatch => {
+                if was_pending {
+                    self.status_message = format!(
+                        "The key combination ({}, {}) is not a command.",
+                        pending_label,
+                        stroke.label()
+                    );
+                    return;
+                }
+            }
+        }
+        self.handle_text_input(&key, ks.key_char.as_deref(), ctrl, alt, shift);
+        self.run_deferred_command(cx);
+        self.lsp_sync_all();
+    }
+
+    /// Commands chosen in the palette run after the palette closes (they may reopen quick input).
+    fn run_deferred_command(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.deferred_command.take() {
+            self.execute_command(&id, None, cx);
+        }
+    }
+
+    fn printable(key_char: Option<&str>, ctrl: bool, alt: bool) -> Option<&str> {
+        if ctrl || alt {
+            return None;
+        }
+        key_char.filter(|c| !c.is_empty() && c.chars().all(|ch| !ch.is_control()))
+    }
+
+    /// Unbound keys: typing into whichever widget has focus.
+    fn handle_text_input(&mut self, key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bool) {
+        let typed = Self::printable(key_char, ctrl, alt);
+        if self.quick_input_open || self.input_focus == InputFocus::QuickInput {
+            match key {
+                "backspace" => {
+                    self.quick_input_query.pop();
+                    self.quick_input_selected_idx = 0;
+                }
+                _ => {
+                    if let Some(ch) = typed {
+                        self.quick_input_query.push_str(ch);
+                        self.quick_input_selected_idx = 0;
+                    }
+                }
+            }
+            return;
+        }
+        match self.input_focus {
+            InputFocus::SearchQuery => match key {
+                "enter" => self.run_workspace_search(),
+                "backspace" => {
+                    self.search_pattern.pattern.pop();
+                    self.run_workspace_search();
+                }
+                "tab" => {
+                    self.search_replace_expanded = true;
+                    self.input_focus = InputFocus::SearchReplace;
+                }
+                _ => {
+                    if let Some(ch) = typed {
+                        self.search_pattern.pattern.push_str(ch);
+                        self.run_workspace_search();
+                    }
+                }
+            },
+            InputFocus::SearchReplace => match key {
+                "enter" => self.run_workspace_replace_all(),
+                "backspace" => {
+                    self.search_replace_text.pop();
+                }
+                _ => {
+                    if let Some(ch) = typed {
+                        self.search_replace_text.push_str(ch);
+                    }
+                }
+            },
+            InputFocus::EditorFind => {
+                let Some(tab) = self.active_tab_mut() else {
+                    return;
+                };
+                match key {
+                    "backspace" => {
+                        tab.find_query.pop();
+                        tab.find_next();
+                    }
+                    _ => {
+                        if let Some(ch) = typed {
+                            tab.find_query.push_str(ch);
+                            tab.find_next();
+                        }
+                    }
+                }
+            }
+            InputFocus::ScmCommitMessage => match key {
+                "enter" => self.commit_staged_git_changes(),
+                "backspace" => {
+                    self.git_commit_message.pop();
+                }
+                _ => {
+                    if let Some(ch) = typed {
+                        self.git_commit_message.push_str(ch);
+                    }
+                }
+            },
+            InputFocus::Terminal => {
+                self.terminal_service.ensure_terminal(&self.workspace_root);
+                if let Some(s) = self.terminal_service.active_session_mut() {
+                    s.send_key(key, key_char, ctrl, alt, shift);
+                }
+            }
+            InputFocus::QuickInput => {}
+            InputFocus::Editor => self.handle_editor_input(key, typed, ctrl, shift),
+        }
+    }
+
+    fn handle_editor_input(&mut self, key: &str, typed: Option<&str>, ctrl: bool, shift: bool) {
+        let tab_size = self.config.get_u64("editor.tabSize").unwrap_or(4) as usize;
+        let insert_spaces = self.config.get_bool("editor.insertSpaces").unwrap_or(true);
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        match key {
+            "backspace" => {
+                tab.backspace();
+                if self.suggest_open {
+                    self.refilter_suggestions();
+                }
+            }
+            "enter" => {
+                tab.insert_newline_auto_indent();
+                self.suggest_open = false;
+            }
+            "delete" => {
+                tab.delete_forward();
+                if self.suggest_open {
+                    self.refilter_suggestions();
+                }
+            }
+            "left" | "right" | "up" | "down" if shift => {
+                tab.extend_selection(key);
+                self.suggest_open = false;
+            }
+            "left" => {
+                tab.move_left();
+                self.suggest_open = false;
+            }
+            "right" => {
+                tab.move_right();
+                self.suggest_open = false;
+            }
+            "up" => tab.move_up(),
+            "down" => tab.move_down(),
+            "home" | "end" if ctrl => {
+                tab.move_document_edge(key == "end", shift);
+                self.suggest_open = false;
+            }
+            "home" => {
+                tab.move_home(shift);
+                self.suggest_open = false;
+            }
+            "end" => {
+                tab.move_end(shift);
+                self.suggest_open = false;
+            }
+            "pageup" | "pagedown" => {
+                tab.move_page(key == "pagedown", shift);
+                self.suggest_open = false;
+            }
+            "tab" => {
+                let indent = if insert_spaces { " ".repeat(tab_size.max(1)) } else { "\t".to_string() };
+                tab.insert_text(&indent);
+            }
+            _ => {
+                let Some(text) = typed else {
+                    return;
+                };
+                tab.insert_text(text);
+                let last = text.chars().last();
+                let prefix_len = tab.prefix_at_primary_cursor().0.chars().count();
+                let lang = tab.language.id.clone();
+                let lsp_active = self.active_lsp_target().is_some();
+                let triggers: Vec<char> = if lsp_active {
+                    self.lsp.client_for(&lang).map(|c| c.trigger_characters()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                match last {
+                    Some(c) if c.is_alphanumeric() || c == '_' => {
+                        if self.suggest_open || self.pending_completion.is_some() {
+                            if self.completion_from_lsp && self.completion_incomplete {
+                                self.trigger_suggest(None);
+                            } else {
+                                self.refilter_suggestions();
+                            }
+                        } else if (lsp_active && prefix_len >= 1) || prefix_len >= 3 {
+                            // `editor.quickSuggestions`: suggest while typing.
+                            self.trigger_suggest(None);
+                        }
+                    }
+                    Some(c) if triggers.contains(&c) => self.trigger_suggest(Some(c)),
+                    _ => {
+                        self.suggest_open = false;
+                        self.pending_completion = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn commit_staged_git_changes(&mut self) {
+        let msg = self.git_commit_message.trim().to_string();
+        if msg.is_empty() {
+            self.status_message = "Please enter a commit message".to_string();
+            return;
+        }
+        match git_commit(&self.workspace_root, &msg) {
+            Ok(summary) => {
+                self.git_commit_message.clear();
+                self.status_message = summary;
+                self.refresh_git_state();
+            }
+            Err(err) => {
+                self.status_message = format!("Git commit error: {err}");
+            }
+        }
+    }
+
+    fn c(&self, key: &str, fallback_hex: u32) -> gpui::Rgba {
+        self.theme
+            .colors
+            .get(key)
+            .copied()
+            .map(|c: Rgba| rgba(c.to_u32()))
+            .unwrap_or_else(|| rgb(fallback_hex))
+    }
+
+    /// Renders the Search & Replace Viewlet (`reference/vscode/src/vs/workbench/contrib/search/browser/media/searchview.css`).
+    fn render_search_viewlet(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let act_border = self.c("activityBar.activeBorder", 0x0078D4);
+        let input_bg = self.c("input.background", 0x313131);
+        let input_border = self.c("input.border", 0x3C3C3C);
+        let query_focused = self.input_focus == InputFocus::SearchQuery;
+        let replace_focused = self.input_focus == InputFocus::SearchReplace;
+
+        let pat = self.search_pattern.clone();
+        let rep_text = self.search_replace_text.clone();
+        let rep_expanded = self.search_replace_expanded;
+        let file_matches = self.search_results.file_matches.clone();
+        let total_matches = self.search_results.total_matches;
+        let file_count = file_matches.len();
+        let seti = self.seti_icons.clone();
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // `.search-widgets-container` (margin: 0 12px 0 2px, padding-bottom: 6px)
+            .child(
+                div()
+                    .pl(px(4.0))
+                    .pr(px(12.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(2.0))
+                    // `.toggle-replace-button` (18px wide vertical button on the left)
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .h(if rep_expanded { px(58.0) } else { px(26.0) })
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                            .child(codicon(
+                                if rep_expanded {
+                                    codicons::CHEVRON_DOWN
+                                } else {
+                                    codicons::CHEVRON_RIGHT
+                                },
+                                16.0,
+                            ))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.search_replace_expanded = !this.search_replace_expanded;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    // Search + Replace Input Container
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            // Search Input Box (26px height, inline Match Case / Whole Word / Regex buttons)
+                            .child(
+                                div()
+                                    .h(px(26.0))
+                                    .w_full()
+                                    .px(px(6.0))
+                                    .bg(input_bg)
+                                    .border_1()
+                                    .border_color(if query_focused {
+                                        act_border
+                                    } else {
+                                        input_border
+                                    })
+                                    .rounded(px(2.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.input_focus = InputFocus::SearchQuery;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_size(px(13.0))
+                                            .text_color(if pat.pattern.is_empty() {
+                                                rgb(0x868686)
+                                            } else {
+                                                rgb(0xCCCCCC)
+                                            })
+                                            .child(if pat.pattern.is_empty() {
+                                                SharedString::from("Search")
+                                            } else {
+                                                SharedString::from(pat.pattern.clone())
+                                            }),
+                                    )
+                                    // Inline Option Toggles (`Aa`, `ab`, `.*`)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(if pat.is_case_sensitive {
+                                                        rgb(0x0078D4)
+                                                    } else {
+                                                        input_bg
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| s.cursor_pointer())
+                                                    .child(codicon(codicons::CASE_SENSITIVE, 14.0))
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.search_pattern.is_case_sensitive =
+                                                                !this
+                                                                    .search_pattern
+                                                                    .is_case_sensitive;
+                                                            this.run_workspace_search();
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(if pat.is_word_match {
+                                                        rgb(0x0078D4)
+                                                    } else {
+                                                        input_bg
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| s.cursor_pointer())
+                                                    .child(codicon(codicons::WHOLE_WORD, 14.0))
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.search_pattern.is_word_match =
+                                                                !this.search_pattern.is_word_match;
+                                                            this.run_workspace_search();
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(if pat.is_reg_exp {
+                                                        rgb(0x0078D4)
+                                                    } else {
+                                                        input_bg
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| s.cursor_pointer())
+                                                    .child(codicon(codicons::REGEX, 14.0))
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.search_pattern.is_reg_exp =
+                                                                !this.search_pattern.is_reg_exp;
+                                                            this.run_workspace_search();
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            // Replace Input Box + Replace All Button
+                            .children(rep_expanded.then(|| {
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h(px(26.0))
+                                            .px(px(6.0))
+                                            .bg(input_bg)
+                                            .border_1()
+                                            .border_color(if replace_focused {
+                                                act_border
+                                            } else {
+                                                input_border
+                                            })
+                                            .rounded(px(2.0))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(13.0))
+                                            .text_color(if rep_text.is_empty() {
+                                                rgb(0x868686)
+                                            } else {
+                                                rgb(0xCCCCCC)
+                                            })
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.input_focus = InputFocus::SearchReplace;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if rep_text.is_empty() {
+                                                SharedString::from("Replace")
+                                            } else {
+                                                SharedString::from(rep_text)
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(3.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                            .child(codicon(codicons::REPLACE_ALL, 16.0))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.run_workspace_replace_all();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                            })),
+                    ),
+            )
+            // `.messages` Result Count Summary (`padding: 0 22px 8px`)
+            .child(
+                div()
+                    .px(px(20.0))
+                    .pb(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(rgba(0xCCCCCC99))
+                    .child(format!("{total_matches} results in {file_count} files")),
+            )
+            // `.results` Tree of FileSearchMatch & LineSearchMatch rows
+            .child({
+                let mut rows: Vec<gpui::Div> = Vec::new();
+                for (f_idx, fm) in file_matches.into_iter().enumerate() {
+                    if rows.len() >= 26 {
+                        break;
+                    }
+                    let f_icon = seti.icon_for_file(&fm.file_name, None);
+                    let match_count = fm.matches.len();
+                    let expanded = fm.expanded;
+                    let file_path = fm.path.clone();
+
+                    // FileMatch row (`.filematch`)
+                    rows.push(
+                        div()
+                            .h(px(22.0))
+                            .w_full()
+                            .pl(px(10.0))
+                            .pr(px(12.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(slot) =
+                                        this.search_results.file_matches.get_mut(f_idx)
+                                    {
+                                        slot.expanded = !slot.expanded;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .overflow_hidden()
+                                    .child(codicon(
+                                        if expanded {
+                                            codicons::CHEVRON_DOWN
+                                        } else {
+                                            codicons::CHEVRON_RIGHT
+                                        },
+                                        16.0,
+                                    ))
+                                    .child(seti_glyph(f_icon.glyph, f_icon.color, 18.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(rgb(0xCCCCCC))
+                                            .child(SharedString::from(fm.file_name)),
+                                    )
+                                    .children((!fm.dir_display.is_empty()).then(|| {
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0x868686))
+                                            .child(SharedString::from(fm.dir_display))
+                                    })),
+                            )
+                            // Right Count Badge (`badge.background` / `badge.foreground`)
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .h(px(16.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(0x4D4D4D))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .text_size(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(format!("{match_count}")),
+                            ),
+                    );
+
+                    if expanded {
+                        for lm in fm.matches.into_iter().take(6) {
+                            if rows.len() >= 26 {
+                                break;
+                            }
+                            let target_path = file_path.clone();
+                            let target_line = lm.line_number;
+                            let target_col = lm.column_start;
+
+                            // LineMatch row (`.linematch`) with highlighted `.findInFileMatch`
+                            rows.push(
+                                div()
+                                    .h(px(22.0))
+                                    .w_full()
+                                    .pl(px(34.0))
+                                    .pr(px(10.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .text_size(px(12.0))
+                                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.open_file_at_location(
+                                                &target_path,
+                                                target_line,
+                                                target_col,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0xCCCCCC))
+                                            .child(SharedString::from(lm.preview_before)),
+                                    )
+                                    .child(
+                                        div()
+                                            .bg(rgba(0x9E6A0366))
+                                            .text_color(rgb(0xFFFFFF))
+                                            .child(SharedString::from(lm.preview_match)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0x9D9D9D))
+                                            .child(SharedString::from(lm.preview_after)),
+                                    ),
+                            );
+                        }
+                    }
+                }
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .children(rows)
+            })
+    }
+
+    /// Renders an Editor Group (`group_idx == 0` primary, `group_idx == 1` split right).
+    /// When `tabs` in the group is empty, renders the official VS Code Empty Editor Group Watermark (`letterpress-dark.svg` + `.watermark-entry` shortcuts from `editorgroupview.css`).
+    fn render_editor_group(&self, group_idx: usize, cx: &mut Context<Self>) -> gpui::Div {
+        let border_col = self.c("sideBar.border", 0x2B2B2B);
+        let ed_bg = self.c("editor.background", 0x1F1F1F);
+        let tab_active_bg = self.c("tab.activeBackground", 0x1F1F1F);
+        let tab_active_fg = self.c("tab.activeForeground", 0xFFFFFF);
+        let tab_active_top = self.c("tab.activeBorderTop", 0x0078D4);
+        let tab_inactive_bg = self.c("tab.inactiveBackground", 0x181818);
+        let tab_inactive_fg = self.c("tab.inactiveForeground", 0x9D9D9D);
+        let act_border = self.c("activityBar.activeBorder", 0x0078D4);
+
+        let (group_tabs, active_idx) = if group_idx == 0 {
+            (&self.tabs, self.active_tab_idx)
+        } else {
+            (&self.split_tabs, self.active_split_tab_idx)
+        };
+        let is_group_focused = self.focused_group == group_idx;
+
+        if group_tabs.is_empty() {
+            // Empty Editor Group Watermark (`editorgroupview.css` lines 83-230)
+            return div()
+                .flex_1()
+                .h_full()
+                .bg(ed_bg)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(24.0))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.focused_group = group_idx;
+                        this.input_focus = InputFocus::Editor;
+                        cx.notify();
+                    }),
+                )
+                .child(svg().path("icons/letterpress-dark.svg").size(px(200.0)))
+                .child(
+                    div()
+                        .w(px(280.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(
+                            [
+                                (
+                                    "Show All Commands",
+                                    "Ctrl+Shift+P",
+                                    "workbench.action.showCommands",
+                                ),
+                                ("Go to File", "Ctrl+P", "workbench.action.quickOpen"),
+                                ("Find in Files", "Ctrl+Shift+F", "workbench.action.findInFiles"),
+                                ("Toggle Panel", "Ctrl+J", "workbench.action.togglePanel"),
+                            ]
+                            .into_iter()
+                            .map(|(label, kb, cmd_id)| {
+                                div()
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(0xCCCCCC))
+                                    .hover(|s| s.bg(rgba(0xFFFFFF12)).cursor_pointer())
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.execute_palette_command(cmd_id, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(label)
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(rgba(0x8080802B))
+                                            .border_1()
+                                            .border_color(rgba(0x33333399))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0x9D9D9D))
+                                            .child(kb),
+                                    )
+                            }),
+                        ),
+                );
+        }
+
+        let cur_tab = group_tabs
+            .get(active_idx)
+            .unwrap_or_else(|| &group_tabs[0]);
+        let breadcrumb_segments: Vec<String> = cur_tab
+            .file_path
+            .as_ref()
+            .and_then(|p| p.strip_prefix(&self.workspace_root).ok())
+            .map(|p| {
+                p.components()
+                    .map(|comp| comp.as_os_str().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![cur_tab.title.clone()]);
+        let active_file_icon = self
+            .seti_icons
+            .icon_for_file(&cur_tab.title, Some(&cur_tab.language.id));
+        let squiggles = self.squiggles_for(cur_tab.file_path.as_deref());
+        let visible_lines = cur_tab.visible_decorated_lines(&self.theme, &squiggles);
+        let sel_bg = self.c("editor.selectionBackground", 0x264F78);
+        let caret_col = self.c("editorCursor.foreground", 0xAEAFAD);
+        let find_open = cur_tab.find_open;
+        let find_query = cur_tab.find_query.clone();
+
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(ed_bg)
+            .overflow_hidden()
+            .children((group_idx == 1).then(|| {
+                div().w(px(1.0)).h(px(0.0)) // marker
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.focused_group = group_idx;
+                    cx.notify();
+                }),
+            )
+            // 35px Editor Tab Bar (multieditortabscontrol.css)
+            .child(
+                div()
+                    .h(px(vscode_layout::EDITOR_TAB_HEIGHT_PX))
+                    .w_full()
+                    .bg(tab_inactive_bg)
+                    .border_b_1()
+                    .border_color(border_col)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div().h_full().flex().flex_row().children(
+                            group_tabs.iter().enumerate().map(|(idx, tab)| {
+                                let is_active = idx == active_idx;
+                                let dirty = tab.buffer.is_dirty();
+                                let tab_icon = self
+                                    .seti_icons
+                                    .icon_for_file(&tab.title, Some(&tab.language.id));
+                                let tab_title = SharedString::from(tab.title.clone());
+
+                                div()
+                                    .h_full()
+                                    .px(px(10.0))
+                                    .bg(if is_active {
+                                        tab_active_bg
+                                    } else {
+                                        tab_inactive_bg
+                                    })
+                                    .text_color(if is_active {
+                                        tab_active_fg
+                                    } else {
+                                        tab_inactive_fg
+                                    })
+                                    .border_t_1()
+                                    .border_color(if is_active && is_group_focused {
+                                        tab_active_top
+                                    } else {
+                                        tab_inactive_bg
+                                    })
+                                    .border_r_1()
+                                    .border_color(border_col)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(13.0))
+                                    .child(seti_glyph(tab_icon.glyph, tab_icon.color, 18.0))
+                                    .child(tab_title)
+                                    .child(
+                                        div()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                            .child(codicon(
+                                                if dirty {
+                                                    codicons::CIRCLE_FILLED
+                                                } else {
+                                                    codicons::CLOSE
+                                                },
+                                                14.0,
+                                            ))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if group_idx == 0 {
+                                                        this.close_tab(idx);
+                                                    } else {
+                                                        this.close_split_tab(idx);
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.focused_group = group_idx;
+                                            this.input_focus = InputFocus::Editor;
+                                            if group_idx == 0 {
+                                                this.active_tab_idx = idx;
+                                            } else {
+                                                this.active_split_tab_idx = idx;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                            }),
+                        ),
+                    )
+                    // Right Editor Group Actions (Split Editor Right + More Actions)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .pr(px(10.0))
+                            .text_color(rgb(0xCCCCCC))
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                    .child(codicon(codicons::SPLIT_HORIZONTAL, 16.0))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.split_editor_right();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                    .child(codicon(codicons::ELLIPSIS, 16.0)),
+                            ),
+                    ),
+            )
+            // 22px Breadcrumbs Bar (breadcrumbscontrol.css) + In-Editor Find Widget (`findWidget.css`)
+            .child(
+                div()
+                    .h(if find_open {
+                        px(34.0)
+                    } else {
+                        px(vscode_layout::BREADCRUMBS_HEIGHT_PX)
+                    })
+                    .w_full()
+                    .bg(ed_bg)
+                    .px(px(16.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.0))
+                    .text_color(rgb(0x9D9D9D))
+                    .child(
+                        div().flex().flex_row().items_center().gap(px(4.0)).children(
+                            breadcrumb_segments.iter().enumerate().map(|(i, seg)| {
+                                let is_last = i + 1 == breadcrumb_segments.len();
+                                let f_icon = active_file_icon.clone();
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children((i > 0).then(|| codicon(codicons::CHEVRON_RIGHT, 14.0)))
+                                    .children(
+                                        is_last
+                                            .then(|| seti_glyph(f_icon.glyph, f_icon.color, 16.0)),
+                                    )
+                                    .child(SharedString::from(seg.clone()))
+                            }),
+                        ),
+                    )
+                    // In-Editor Find Widget (`findWidget.css` - 32px height, `#202020` bg, `1px solid #454545` border)
+                    .children(find_open.then(|| {
+                        let find_focused = self.input_focus == InputFocus::EditorFind;
+                        div()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .bg(rgb(0x202020))
+                            .border_1()
+                            .border_color(rgb(0x454545))
+                            .rounded(px(4.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_color(rgb(0xCCCCCC))
+                            .child(codicon(codicons::SEARCH, 14.0))
+                            .child(
+                                div()
+                                    .w(px(160.0))
+                                    .h(px(22.0))
+                                    .px(px(6.0))
+                                    .bg(rgb(0x313131))
+                                    .border_1()
+                                    .border_color(if find_focused {
+                                        act_border
+                                    } else {
+                                        rgb(0x3C3C3C)
+                                    })
+                                    .rounded(px(2.0))
+                                    .flex()
+                                    .items_center()
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.focused_group = group_idx;
+                                            this.input_focus = InputFocus::EditorFind;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if find_query.is_empty() {
+                                        SharedString::from("Find")
+                                    } else {
+                                        SharedString::from(find_query)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                    .child(codicon(codicons::ARROW_RIGHT, 14.0))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.focused_group = group_idx;
+                                            if let Some(t) = this.active_tab_mut() {
+                                                t.find_next();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                    .child(codicon(codicons::CLOSE, 14.0))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.focused_group = group_idx;
+                                            if let Some(t) = this.active_tab_mut() {
+                                                t.find_open = false;
+                                            }
+                                            this.input_focus = InputFocus::Editor;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                    })),
+            )
+            // Code Editor Surface ("Consolas" 14px, 19px line height) + Minimap
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .font_family("Consolas")
+                    .text_size(px(14.0))
+                    .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                        this.focused_group = group_idx;
+                        let dy = ev.delta.pixel_delta(px(19.0)).y;
+                        let lines = if dy < px(0.0) { 3 } else { -3 };
+                        if let Some(tab) = this.active_tab_mut() {
+                            tab.scroll_lines(lines);
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .py(px(2.0))
+                            .children(visible_lines.iter().map(|vline| {
+                                let line_idx = vline.line_index;
+                                let row_bg = if vline.is_active_line && is_group_focused {
+                                    rgb(0x262626)
+                                } else {
+                                    ed_bg
+                                };
+                                let num_fg = if vline.is_active_line && is_group_focused {
+                                    rgb(0xCCCCCC)
+                                } else {
+                                    rgb(0x6E7681)
+                                };
+
+                                div()
+                                    .h(px(19.0))
+                                    .w_full()
+                                    .bg(row_bg)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    // 64px Line Number, Codicon Fold Chevron & 3px Quick Diff Gutter Bar
+                                    .child(
+                                        div()
+                                            .w(px(vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX))
+                                            .pr(px(6.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(4.0))
+                                            .text_size(px(13.0))
+                                            .text_color(num_fg)
+                                            .child(format!("{:>3}", vline.line_number))
+                                            .child(if vline.is_fold_start {
+                                                codicon(
+                                                    if vline.is_folded {
+                                                        codicons::CHEVRON_RIGHT
+                                                    } else {
+                                                        codicons::CHEVRON_DOWN
+                                                    },
+                                                    14.0,
+                                                )
+                                            } else {
+                                                div().w(px(14.0))
+                                            })
+                                            .child(if let Some(diff_kind) = vline.gutter_diff {
+                                                div()
+                                                    .w(px(3.0))
+                                                    .h(px(19.0))
+                                                    .bg(rgba(diff_kind.color().to_u32()))
+                                            } else {
+                                                div().w(px(3.0)).h(px(19.0))
+                                            })
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.focused_group = group_idx;
+                                                    if let Some(tab) = this.active_tab_mut() {
+                                                        tab.toggle_fold_at_line(line_idx);
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ),
+                                    )
+                                    // Highlighted code: segments split at carets, selections and diagnostic squiggles.
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .whitespace_nowrap()
+                                            .children(vline.segments.iter().map(|seg| {
+                                                let caret = (seg.caret_before && is_group_focused).then(|| {
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(-1.0))
+                                                        .top(px(1.5))
+                                                        .w(px(2.0))
+                                                        .h(px(16.0))
+                                                        .bg(caret_col)
+                                                });
+                                                div()
+                                                    .relative()
+                                                    .h_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_color(rgba(seg.color.to_u32()))
+                                                    .when(seg.italic, |d| d.italic())
+                                                    .when(seg.bold, |d| d.font_weight(gpui::FontWeight::BOLD))
+                                                    .when(seg.selected, |d| d.bg(sel_bg))
+                                                    .when_some(seg.squiggle, |d, c| {
+                                                        d.text_decoration_1()
+                                                            .text_decoration_wavy()
+                                                            .text_decoration_color(rgba(c.to_u32()))
+                                                    })
+                                                    .child(SharedString::from(seg.text.clone()))
+                                                    .children(caret)
+                                            }))
+                                            // Selected line break (VS Code paints a char-wide block after the text).
+                                            .children(vline.eol_selected.then(|| div().w(px(7.7)).h_full().bg(sel_bg)))
+                                            .children((vline.caret_at_end && is_group_focused).then(|| {
+                                                div().w(px(2.0)).h(px(16.0)).ml(px(-1.0)).bg(caret_col)
+                                            })),
+                                    )
+                            })),
+                    )
+                    // 96px Minimap
+                    .child(
+                        div()
+                            .w(px(vscode_layout::MINIMAP_WIDTH_PX))
+                            .h_full()
+                            .bg(ed_bg)
+                            .border_l_1()
+                            .border_color(rgb(0x252526))
+                            .p(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(visible_lines.iter().take(36).map(|vl| {
+                                let bar_w = ((vl.spans.len() * 8).clamp(6, 72)) as f32;
+                                div()
+                                    .h(px(2.0))
+                                    .w(px(bar_w))
+                                    .bg(if vl.is_active_line {
+                                        rgb(0x0078D4)
+                                    } else {
+                                        rgb(0x3B3B3B)
+                                    })
+                            })),
+                    ),
+            )
+            // Phase 4: Floating Suggest / Autocomplete Widget (`suggest.css` - width: 430px, `#202020` bg, `1px solid #454545` border)
+            .children((self.suggest_open && is_group_focused).then(|| {
+                let items = self.suggest_items.clone();
+                let sel_idx = self.suggest_selected_idx;
+                let selected_doc = items
+                    .get(sel_idx)
+                    .map(|it| it.documentation.clone())
+                    .unwrap_or_default();
+                div()
+                    .mx(px(68.0))
+                    .mb(px(6.0))
+                    .w(px(430.0))
+                    .bg(rgb(0x202020))
+                    .border_1()
+                    .border_color(rgb(0x454545))
+                    .rounded(px(6.0))
+                    .p(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(items.into_iter().enumerate().map(|(idx, item)| {
+                        let is_sel = idx == sel_idx;
+                        let icon_col = item.kind.icon_color();
+                        div()
+                            .h(px(22.0))
+                            .w_full()
+                            .px(px(8.0))
+                            .rounded(px(3.0))
+                            .bg(if is_sel {
+                                rgb(0x04395E)
+                            } else {
+                                rgb(0x202020)
+                            })
+                            .text_color(if is_sel {
+                                rgb(0xFFFFFF)
+                            } else {
+                                rgb(0xCCCCCC)
+                            })
+                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(13.0))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.suggest_selected_idx = idx;
+                                    this.accept_suggest_selection();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgba(icon_col.to_u32()))
+                                            .child(codicon(item.kind.codicon(), 16.0)),
+                                    )
+                                    .child(SharedString::from(item.label)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if is_sel {
+                                        rgb(0xCCCCCC)
+                                    } else {
+                                        rgb(0x868686)
+                                    })
+                                    .child(SharedString::from(item.detail)),
+                            )
+                    }))
+                    .children((!selected_doc.is_empty()).then(|| {
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(rgb(0x313131))
+                            .text_size(px(11.0))
+                            .text_color(rgb(0x9D9D9D))
+                            .child(SharedString::from(selected_doc))
+                    }))
+            }))
+            // Phase 4: Floating Hover Documentation Card (`hover.css` - width: 460px, `#202020` bg, `1px solid #454545` border)
+            .children(
+                self.hover_info
+                    .clone()
+                    .filter(|_| is_group_focused)
+                    .map(|hover| {
+                        let def_target = hover.target_path.clone();
+                        let def_line = hover.target_line;
+                        let def_col = hover.target_col;
+                        div()
+                            .mx(px(68.0))
+                            .mb(px(6.0))
+                            .w(px(460.0))
+                            .bg(rgb(0x202020))
+                            .border_1()
+                            .border_color(rgb(0x454545))
+                            .rounded(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            // Signature Code Block
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .border_b_1()
+                                    .border_color(rgb(0x313131))
+                                    .font_family("Consolas")
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(0xDCDCAA))
+                                    .child(SharedString::from(hover.signature)),
+                            )
+                            // Documentation Body
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0xCCCCCC))
+                                    .child(SharedString::from(hover.doc_comment)),
+                            )
+                            // Hover Status Bar (`editorHoverWidget.statusBarBackground` `#252526`)
+                            .child(
+                                div()
+                                    .h(px(24.0))
+                                    .px(px(10.0))
+                                    .bg(rgb(0x252526))
+                                    .border_t_1()
+                                    .border_color(rgb(0x313131))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x9D9D9D))
+                                    .child(format!("Defined in {}", hover.defined_in))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .children(def_target.map(|p| {
+                                                div()
+                                                    .text_color(rgb(0x3794FF))
+                                                    .hover(|s| s.cursor_pointer())
+                                                    .child("Go to Definition (F12)")
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.hover_info = None;
+                                                            this.open_file_at_location(
+                                                                &p, def_line, def_col,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                            }))
+                                            .child(
+                                                div()
+                                                    .hover(|s| s.cursor_pointer())
+                                                    .child(codicon(codicons::CLOSE, 12.0))
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.hover_info = None;
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                    }),
+            )
+    }
+
+    /// Renders the Floating Quick Input Modal (`reference/vscode/src/vs/platform/quickinput/browser/media/quickInput.css`).
+    fn render_quick_input_modal(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let act_border = self.c("activityBar.activeBorder", 0x0078D4);
+        let quick_bg = self.c("quickInput.background", 0x222222);
+        let widget_border = self.c("widget.border", 0x313131);
+        let trimmed_q = self.quick_input_query.trim_start();
+        let is_cmd = trimmed_q.starts_with('>');
+        let is_sym = trimmed_q.starts_with('@');
+        let selected_idx = self.quick_input_selected_idx;
+        let query_str = self.quick_input_query.clone();
+        let seti = self.seti_icons.clone();
+
+        let list_rows: Vec<gpui::Div> = if self.quick_input_mode == QuickInputMode::Rename {
+            vec![div()
+                .h(px(22.0))
+                .w_full()
+                .px(px(10.0))
+                .text_size(px(12.0))
+                .text_color(rgb(0x9D9D9D))
+                .flex()
+                .items_center()
+                .child("Rename symbol: type the new name, press Enter to rename or Escape to cancel")]
+        } else if is_cmd {
+            self.filtered_palette_commands()
+                .into_iter()
+                .enumerate()
+                .take(12)
+                .map(|(idx, (cmd, _))| {
+                    let is_sel = idx == selected_idx;
+                    let cmd_id = cmd.id.clone();
+                    div()
+                        .h(px(22.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .rounded(px(3.0))
+                        .bg(if is_sel {
+                            rgb(0x04395E)
+                        } else {
+                            quick_bg
+                        })
+                        .text_color(if is_sel {
+                            rgb(0xFFFFFF)
+                        } else {
+                            rgb(0xCCCCCC)
+                        })
+                        .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(13.0))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.execute_palette_command(&cmd_id, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("{}: {}", cmd.category, cmd.title))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(rgba(0x8080802B))
+                                .border_1()
+                                .border_color(rgba(0x33333399))
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xCCCCCC))
+                                .child(cmd.keybinding),
+                        )
+                })
+                .collect()
+        } else if is_sym {
+            self.filtered_document_symbols()
+                .into_iter()
+                .enumerate()
+                .take(12)
+                .map(|(idx, sym)| {
+                    let is_sel = idx == selected_idx;
+                    let icon_col = sym.kind.icon_color();
+                    let target_line = sym.line;
+                    let target_col = sym.column;
+                    div()
+                        .h(px(22.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .rounded(px(3.0))
+                        .bg(if is_sel {
+                            rgb(0x04395E)
+                        } else {
+                            quick_bg
+                        })
+                        .text_color(if is_sel {
+                            rgb(0xFFFFFF)
+                        } else {
+                            rgb(0xCCCCCC)
+                        })
+                        .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(13.0))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.quick_input_open = false;
+                                this.input_focus = InputFocus::Editor;
+                                if let Some(tab) = this.active_tab_mut() {
+                                    tab.reveal_line_column(target_line, target_col);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_color(rgba(icon_col.to_u32()))
+                                        .child(codicon(sym.kind.codicon(), 16.0)),
+                                )
+                                .child(SharedString::from(sym.name)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0x868686))
+                                .child(format!("Ln {}", sym.line + 1)),
+                        )
+                })
+                .collect()
+        } else {
+            self.filtered_quick_open_files()
+                .into_iter()
+                .enumerate()
+                .map(|(idx, fm)| {
+                    let is_sel = idx == selected_idx;
+                    let f_icon = seti.icon_for_file(&fm.entry.file_name, None);
+                    let path_to_open = fm.entry.path.clone();
+                    div()
+                        .h(px(22.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .rounded(px(3.0))
+                        .bg(if is_sel {
+                            rgb(0x04395E)
+                        } else {
+                            quick_bg
+                        })
+                        .text_color(if is_sel {
+                            rgb(0xFFFFFF)
+                        } else {
+                            rgb(0xCCCCCC)
+                        })
+                        .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(13.0))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.quick_input_open = false;
+                                this.input_focus = InputFocus::Editor;
+                                this.open_or_focus_file(&path_to_open);
+                                cx.notify();
+                            }),
+                        )
+                        .child(seti_glyph(f_icon.glyph, f_icon.color, 18.0))
+                        .child(SharedString::from(fm.entry.file_name))
+                        .children((!fm.entry.dir_display.is_empty()).then(|| {
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0x868686))
+                                .child(SharedString::from(fm.entry.dir_display))
+                        }))
+                })
+                .collect()
+        };
+
+        // Top-centered `.quick-input-widget` (`width: 600px`, `top: 35px`, `#222222` bg, `1px solid #313131` border)
+        div()
+            .absolute()
+            .top(px(vscode_layout::QUICK_INPUT_TOP_PX))
+            .left(px(0.0))
+            .right(px(0.0))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(vscode_layout::QUICK_INPUT_WIDTH_PX))
+                    .bg(quick_bg)
+                    .border_1()
+                    .border_color(widget_border)
+                    .rounded(px(6.0))
+                    .p(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    // `.quick-input-header` Input Box
+                    .child(
+                        div()
+                            .h(px(26.0))
+                            .w_full()
+                            .px(px(8.0))
+                            .bg(rgb(0x313131))
+                            .border_1()
+                            .border_color(act_border)
+                            .rounded(px(2.0))
+                            .flex()
+                            .items_center()
+                            .text_size(px(13.0))
+                            .text_color(if query_str.is_empty() {
+                                rgb(0x868686)
+                            } else {
+                                rgb(0xFFFFFF)
+                            })
+                            .child(if query_str.is_empty() {
+                                SharedString::from(
+                                    "Search files by name (append '>' for commands)",
+                                )
+                            } else {
+                                SharedString::from(query_str)
+                            }),
+                    )
+                    // `.quick-input-list`
+                    .child(div().w_full().flex().flex_col().children(list_rows)),
+            )
+    }
+
+    /// Renders the Source Control Viewlet (`reference/vscode/src/vs/workbench/contrib/scm/browser/media/scm.css`
+    /// and `reference/vscode/extensions/git/src/repository.ts`).
+    fn render_scm_viewlet(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let act_border = self.c("activityBar.activeBorder", 0x0078D4);
+        let input_bg = self.c("input.background", 0x313131);
+        let input_border = self.c("input.border", 0x3C3C3C);
+        let commit_focused = self.input_focus == InputFocus::ScmCommitMessage;
+        let commit_msg = self.git_commit_message.clone();
+        let staged = self.git_state.staged_changes.clone();
+        let changes = self.git_state.working_tree_changes.clone();
+        let staged_exp = self.git_state.staged_expanded;
+        let changes_exp = self.git_state.changes_expanded;
+        let seti = self.seti_icons.clone();
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // `.scm-input` & `.button-container` (`padding: 0 12px 8px 12px`)
+            .child(
+                div()
+                    .px(px(12.0))
+                    .pb(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    // `.scm-editor` Commit Message Input Box (`28px` height, `4px` border radius)
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .w_full()
+                            .px(px(8.0))
+                            .bg(input_bg)
+                            .border_1()
+                            .border_color(if commit_focused {
+                                act_border
+                            } else {
+                                input_border
+                            })
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .text_size(px(13.0))
+                            .text_color(if commit_msg.is_empty() {
+                                rgb(0x868686)
+                            } else {
+                                rgb(0xCCCCCC)
+                            })
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.input_focus = InputFocus::ScmCommitMessage;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if commit_msg.is_empty() {
+                                SharedString::from("Message (Ctrl+Enter to commit)")
+                            } else {
+                                SharedString::from(commit_msg)
+                            }),
+                    )
+                    // `.button-container` Primary `#0078D4` Commit Action Button
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .w_full()
+                            .bg(rgb(0x0078D4))
+                            .hover(|s| s.bg(rgb(0x026EC1)).cursor_pointer())
+                            .rounded(px(4.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .text_size(px(13.0))
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.commit_staged_git_changes();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(codicon(codicons::CHECK, 16.0))
+                            .child("Commit"),
+                    ),
+            )
+            // Resource Groups (`STAGED CHANGES` + `CHANGES`)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    // 1. STAGED CHANGES Group (shown when staged changes exist)
+                    .children((!staged.is_empty()).then(|| {
+                        let staged_count = staged.len();
+                        div()
+                            .flex()
+                            .flex_col()
+                            // `.resource-group` Header Row (`22px` height)
+                            .child(
+                                div()
+                                    .h(px(22.0))
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xCCCCCC))
+                                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.git_state.staged_expanded =
+                                                !this.git_state.staged_expanded;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(codicon(
+                                                if staged_exp {
+                                                    codicons::CHEVRON_DOWN
+                                                } else {
+                                                    codicons::CHEVRON_RIGHT
+                                                },
+                                                16.0,
+                                            ))
+                                            .child("STAGED CHANGES"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            // Unstage All (`-`) button
+                                            .child(
+                                                div()
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .rounded(px(3.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                                    .child(codicon(codicons::REMOVE, 14.0))
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            let res =
+                                                                git_unstage_all(&this.workspace_root);
+                                                            this.report_git("unstage", res);
+                                                            this.refresh_git_state();
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            // Circular Count Badge (`#4D4D4D`)
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .h(px(16.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(rgb(0x4D4D4D))
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .text_size(px(10.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(format!("{staged_count}")),
+                                            ),
+                                    ),
+                            )
+                            // Staged File Rows
+                            .children(staged_exp.then(|| {
+                                div().flex().flex_col().children(
+                                    staged.into_iter().take(10).map(|item| {
+                                        let f_icon = seti.icon_for_file(&item.file_name, None);
+                                        let st_col = item.status.color();
+                                        let st_letter = item.status.status_letter();
+                                        let open_path = item.path.clone();
+                                        let rel_for_unstage = item.relative_path.clone();
+
+                                        div()
+                                            .h(px(22.0))
+                                            .w_full()
+                                            .pl(px(22.0))
+                                            .pr(px(10.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.open_or_focus_file(&open_path);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .overflow_hidden()
+                                                    .child(seti_glyph(
+                                                        f_icon.glyph,
+                                                        f_icon.color,
+                                                        18.0,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .text_color(rgba(st_col.to_u32()))
+                                                            .child(SharedString::from(
+                                                                item.file_name,
+                                                            )),
+                                                    )
+                                                    .children(
+                                                        (!item.dir_display.is_empty()).then(|| {
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(rgb(0x868686))
+                                                                .child(SharedString::from(
+                                                                    item.dir_display,
+                                                                ))
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    // Unstage (`-`) button
+                                                    .child(
+                                                        div()
+                                                            .w(px(18.0))
+                                                            .h(px(18.0))
+                                                            .rounded(px(3.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| {
+                                                                s.bg(rgba(0xFFFFFF18))
+                                                                    .cursor_pointer()
+                                                            })
+                                                            .child(codicon(codicons::REMOVE, 14.0))
+                                                            .on_mouse_up(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        let res = git_unstage_file(
+                                                                            &this.workspace_root,
+                                                                            &rel_for_unstage,
+                                                                        );
+                                                                        this.report_git("unstage", res);
+                                                                        this.refresh_git_state();
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                    // Status Letter (`M`, `A`, `D`, `R`)
+                                                    .child(
+                                                        div()
+                                                            .w(px(14.0))
+                                                            .text_size(px(12.0))
+                                                            .text_color(rgba(st_col.to_u32()))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .child(st_letter),
+                                                    ),
+                                            )
+                                    }),
+                                )
+                            }))
+                    }))
+                    // 2. CHANGES Working Tree Group
+                    .child({
+                        let changes_count = changes.len();
+                        div()
+                            .flex()
+                            .flex_col()
+                            // `.resource-group` Header Row (`22px` height)
+                            .child(
+                                div()
+                                    .h(px(22.0))
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xCCCCCC))
+                                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.git_state.changes_expanded =
+                                                !this.git_state.changes_expanded;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(codicon(
+                                                if changes_exp {
+                                                    codicons::CHEVRON_DOWN
+                                                } else {
+                                                    codicons::CHEVRON_RIGHT
+                                                },
+                                                16.0,
+                                            ))
+                                            .child("CHANGES"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            // Stage All (`+`) button
+                                            .child(
+                                                div()
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .rounded(px(3.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                                    .child(codicon(codicons::ADD, 14.0))
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            let res =
+                                                                git_stage_all(&this.workspace_root);
+                                                            this.report_git("stage", res);
+                                                            this.refresh_git_state();
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            // Circular Count Badge (`#4D4D4D`)
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .h(px(16.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(rgb(0x4D4D4D))
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .text_size(px(10.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(format!("{changes_count}")),
+                                            ),
+                                    ),
+                            )
+                            // Working Tree Change Rows
+                            .children(changes_exp.then(|| {
+                                div().flex().flex_col().children(
+                                    changes.into_iter().take(18).map(|item| {
+                                        let f_icon = seti.icon_for_file(&item.file_name, None);
+                                        let st_col = item.status.color();
+                                        let st_letter = item.status.status_letter();
+                                        let st_kind = item.status;
+                                        let open_path = item.path.clone();
+                                        let rel_for_stage = item.relative_path.clone();
+                                        let rel_for_discard = item.relative_path.clone();
+                                        let full_for_discard = item.path.clone();
+
+                                        div()
+                                            .h(px(22.0))
+                                            .w_full()
+                                            .pl(px(22.0))
+                                            .pr(px(10.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.open_or_focus_file(&open_path);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .overflow_hidden()
+                                                    .child(seti_glyph(
+                                                        f_icon.glyph,
+                                                        f_icon.color,
+                                                        18.0,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .text_color(rgba(st_col.to_u32()))
+                                                            .child(SharedString::from(
+                                                                item.file_name,
+                                                            )),
+                                                    )
+                                                    .children(
+                                                        (!item.dir_display.is_empty()).then(|| {
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(rgb(0x868686))
+                                                                .child(SharedString::from(
+                                                                    item.dir_display,
+                                                                ))
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    // Discard Changes (`\u{eae2}`) button
+                                                    .child(
+                                                        div()
+                                                            .w(px(18.0))
+                                                            .h(px(18.0))
+                                                            .rounded(px(3.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| {
+                                                                s.bg(rgba(0xFFFFFF18))
+                                                                    .cursor_pointer()
+                                                            })
+                                                            .child(codicon(
+                                                                codicons::DISCARD,
+                                                                14.0,
+                                                            ))
+                                                            .on_mouse_up(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.request_discard(
+                                                                            rel_for_discard.clone(),
+                                                                            st_kind,
+                                                                            full_for_discard.clone(),
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                    // Stage File (`+`) button
+                                                    .child(
+                                                        div()
+                                                            .w(px(18.0))
+                                                            .h(px(18.0))
+                                                            .rounded(px(3.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| {
+                                                                s.bg(rgba(0xFFFFFF18))
+                                                                    .cursor_pointer()
+                                                            })
+                                                            .child(codicon(codicons::ADD, 14.0))
+                                                            .on_mouse_up(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        let res = git_stage_file(
+                                                                            &this.workspace_root,
+                                                                            &rel_for_stage,
+                                                                        );
+                                                                        this.report_git("stage", res);
+                                                                        this.refresh_git_state();
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                    // Status Letter (`M` #E2C08D, `U` #73C991, `D` #C74E39)
+                                                    .child(
+                                                        div()
+                                                            .w(px(14.0))
+                                                            .text_size(px(12.0))
+                                                            .text_color(rgba(st_col.to_u32()))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .child(st_letter),
+                                                    ),
+                                            )
+                                    }),
+                                )
+                            }))
+                    }),
+            )
+    }
+
+    /// Renders the Interactive Integrated Terminal Panel (`reference/vscode/src/vs/workbench/contrib/terminal/browser/media/terminal.css`).
+    fn render_terminal_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let border_col = self.c("sideBar.border", 0x2B2B2B);
+        let act_border = self.c("activityBar.activeBorder", 0x0078D4);
+        let term_focused = self.input_focus == InputFocus::Terminal;
+        let active_session_idx = self.terminal_service.active_idx;
+        let session_tabs: Vec<(usize, String, bool)> = self
+            .terminal_service
+            .sessions
+            .iter()
+            .map(|s| (s.id, s.title.clone(), s.is_running()))
+            .collect();
+        let rows = self
+            .terminal_service
+            .active_session()
+            .map(|s| s.render_lines())
+            .unwrap_or_default();
+
+        div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_terminal();
+                    cx.notify();
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                let dy = ev.delta.pixel_delta(px(TERMINAL_ROW_HEIGHT_PX)).y;
+                let lines = if dy > px(0.0) { 3 } else { -3 };
+                if let Some(s) = this.terminal_service.active_session_mut() {
+                    s.scroll(lines);
+                    cx.notify();
+                }
+            }))
+            // xterm.js-style screen: one row per terminal line, styled cells ("Consolas" 13px).
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .pl(px(TERMINAL_PADDING_LEFT_PX))
+                    .pr(px(12.0))
+                    .py(px(4.0))
+                    .font_family("Consolas")
+                    .text_size(px(13.0))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .children(rows.into_iter().map(move |tline| {
+                        let segments = terminal_row_segments(&tline, term_focused);
+                        div()
+                            .h(px(TERMINAL_ROW_HEIGHT_PX))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .children(segments.into_iter().map(|seg| {
+                                div()
+                                    .text_color(rgba(seg.fg.to_u32()))
+                                    .when_some(seg.bg, |d, bg| d.bg(rgba(bg.to_u32())))
+                                    .when(seg.bold, |d| d.font_weight(gpui::FontWeight::BOLD))
+                                    .when(seg.italic, |d| d.italic())
+                                    .when(seg.underline, |d| d.underline())
+                                    .when(seg.cursor_outline, |d| d.border_1().border_color(rgb(0xAEAFAD)))
+                                    .child(SharedString::from(seg.text))
+                            }))
+                    })),
+            )
+            // Right-hand terminal tabs list (`.tabs-container` in `terminal.css`, shown with >1 terminal).
+            .children((session_tabs.len() > 1).then(|| {
+                div()
+                    .w(px(TERMINAL_TABS_WIDTH_PX))
+                    .h_full()
+                    .border_l_1()
+                    .border_color(border_col)
+                    .flex()
+                    .flex_col()
+                    .py(px(2.0))
+                    .children(session_tabs.into_iter().enumerate().map(|(s_idx, (id, title, running))| {
+                        let is_sel = s_idx == active_session_idx;
+                        div()
+                            .h(px(22.0))
+                            .w_full()
+                            .px(px(8.0))
+                            .border_l_2()
+                            .border_color(if is_sel { act_border } else { rgba(0x00000000) })
+                            .bg(if is_sel { rgb(0x2A2D2E) } else { rgba(0x00000000) })
+                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(if is_sel { rgb(0xFFFFFF) } else { rgb(0xCCCCCC) })
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.terminal_service.active_idx = s_idx;
+                                    this.input_focus = InputFocus::Terminal;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(codicon(codicons::TERMINAL, 14.0))
+                            .child(format!("{id}: {title}{}", if running { "" } else { " (exited)" }))
+                    }))
+            }))
+    }
+
+    /// Renders the Problems Panel (`reference/vscode/src/vs/workbench/contrib/markers/browser/media/markers.css`).
+    fn render_problems_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let diagnostics = self.lsp_engine.diagnostics.clone();
+        if diagnostics.is_empty() {
+            return div()
+                .flex_1()
+                .w_full()
+                .px(px(20.0))
+                .py(px(10.0))
+                .text_size(px(13.0))
+                .text_color(rgb(0x9D9D9D))
+                .child("No problems have been detected in the workspace.");
+        }
+
+        div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .py(px(4.0))
+            .children(diagnostics.into_iter().take(12).map(|diag| {
+                let sev_col = diag.severity.color();
+                let sev_icon = diag.severity.codicon();
+                let target_path = diag.file_path.clone();
+                let target_line = diag.line;
+                let target_col = diag.column;
+                // VS Code's default single-line mode: a multi-line message (rustc's "...\nnot found in this
+                // scope") is joined on one row instead of overflowing into the next one.
+                let message = diag.message.split_whitespace().collect::<Vec<_>>().join(" ");
+
+                div()
+                    .h(px(22.0))
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(16.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(13.0))
+                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_file_at_location(&target_path, target_line, target_col);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(rgba(sev_col.to_u32()))
+                                    .child(codicon(sev_icon, 14.0)),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_color(rgb(0xCCCCCC))
+                                    .child(SharedString::from(message)),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x868686))
+                                    .child(format!("{} [Ln {}, Col {}]", diag.source, diag.line + 1, diag.column + 1)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0x9D9D9D))
+                            .child(SharedString::from(diag.relative_path)),
+                    )
+            }))
+    }
+}
+
+impl Render for SabiWorkbench {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.panel_visible && self.active_panel_tab == PanelTab::Terminal {
+            self.terminal_service.ensure_terminal(&self.workspace_root);
+            let viewport = window.viewport_size();
+            let mut width = f32::from(viewport.width) - vscode_layout::ACTIVITY_BAR_WIDTH_PX - TERMINAL_PADDING_LEFT_PX - 12.0;
+            if self.sidebar_visible {
+                width -= vscode_layout::DEFAULT_SIDEBAR_WIDTH_PX;
+            }
+            if self.terminal_service.sessions.len() > 1 {
+                width -= TERMINAL_TABS_WIDTH_PX;
+            }
+            // Panel minus its 35px title row and vertical padding.
+            let height = vscode_layout::DEFAULT_PANEL_HEIGHT_PX - 35.0 - 8.0;
+            let cols = (width / TERMINAL_CELL_WIDTH_PX).floor().max(20.0) as u16;
+            let rows = (height / TERMINAL_ROW_HEIGHT_PX).floor().max(2.0) as u16;
+            if (rows, cols) != (self.terminal_service.rows, self.terminal_service.cols) {
+                self.terminal_service.resize_all(rows, cols);
+            }
+        }
+        let title_bg = self.c("titleBar.activeBackground", 0x181818);
+        let title_fg = self.c("titleBar.activeForeground", 0xCCCCCC);
+        let border_col = self.c("sideBar.border", 0x2B2B2B);
+        let act_bg = self.c("activityBar.background", 0x181818);
+        let act_fg = self.c("activityBar.foreground", 0xD7D7D7);
+        let act_inactive_fg = self.c("activityBar.inactiveForeground", 0x868686);
+        let act_border = self.c("activityBar.activeBorder", 0x0078D4);
+        let side_bg = self.c("sideBar.background", 0x181818);
+        let side_fg = self.c("sideBar.foreground", 0xCCCCCC);
+        let ed_bg = self.c("editor.background", 0x1F1F1F);
+        let ed_fg = self.c("editor.foreground", 0xCCCCCC);
+        let panel_bg = self.c("panel.background", 0x181818);
+        let status_bg = self.c("statusBar.background", 0x181818);
+        let status_fg = self.c("statusBar.foreground", 0xCCCCCC);
+        let remote_bg = self.c("statusBarItem.remoteBackground", 0x0078D4);
+        let remote_fg = self.c("statusBarItem.remoteForeground", 0xFFFFFF);
+
+        let ws_name = self
+            .workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("SabiCode")
+            .to_owned();
+
+        let active_file_path = self.active_tab().and_then(|t| t.file_path.clone());
+
+        let (ln, col, lang_name, encoding_label, eol_label, cursor_count) =
+            if let Some(tab) = self.active_tab() {
+                let (l, c) = tab.primary_position_1based();
+                (
+                    l,
+                    c,
+                    tab.language.name.clone(),
+                    tab.encoding.label(),
+                    match tab.buffer.line_ending() {
+                        sabicode_buffer::LineEnding::Lf => "LF",
+                        sabicode_buffer::LineEnding::CrLf => "CRLF",
+                    },
+                    tab.cursors.len(),
+                )
+            } else {
+                (1, 1, "Plain Text".into(), "UTF-8", "LF", 1)
+            };
+
+        let activities = [
+            ActivityView::Explorer,
+            ActivityView::Search,
+            ActivityView::SourceControl,
+            ActivityView::RunAndDebug,
+            ActivityView::Extensions,
+        ];
+
+        let panel_tabs = [
+            PanelTab::Problems,
+            PanelTab::Output,
+            PanelTab::DebugConsole,
+            PanelTab::Terminal,
+            PanelTab::Ports,
+        ];
+
+        let sidebar_toggle_icon = if self.sidebar_visible {
+            codicons::LAYOUT_SIDEBAR_LEFT
+        } else {
+            codicons::LAYOUT_SIDEBAR_LEFT_OFF
+        };
+        let panel_toggle_icon = if self.panel_visible {
+            codicons::LAYOUT_PANEL
+        } else {
+            codicons::LAYOUT_PANEL_OFF
+        };
+
+        let primary_group = self.render_editor_group(0, cx);
+        let split_group = self
+            .split_editor_active
+            .then(|| self.render_editor_group(1, cx));
+        let quick_input_modal = self
+            .quick_input_open
+            .then(|| self.render_quick_input_modal(cx));
+
+        div()
+            .track_focus(&self.focus_handle(cx))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family("Segoe UI")
+            .text_size(px(13.0))
+            .bg(ed_bg)
+            .text_color(ed_fg)
+            .border_1()
+            .border_color(border_col)
+            // ====================================================================
+            // 1. VS CODE 35px CUSTOM TITLEBAR (titlebarpart.css + menubarControl.css)
+            // ====================================================================
+            .child(
+                div()
+                    .h(px(vscode_layout::TITLE_BAR_HEIGHT_PX))
+                    .w_full()
+                    .bg(title_bg)
+                    .text_color(title_fg)
+                    .border_b_1()
+                    .border_color(border_col)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    // Left: 35x35 VS Code App Icon + Menubar
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .h_full()
+                            .child(
+                                div()
+                                    .w(px(35.0))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(svg().path("icons/vscode-icon.svg").size(px(16.0))),
+                            )
+                            .children(
+                                [
+                                    "File",
+                                    "Edit",
+                                    "Selection",
+                                    "View",
+                                    "Go",
+                                    "Run",
+                                    "Terminal",
+                                    "Help",
+                                ]
+                                .into_iter()
+                                .map(|label| {
+                                    div()
+                                        .h(px(22.0))
+                                        .px(px(8.0))
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(13.0))
+                                        .text_color(title_fg)
+                                        .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                        .child(label)
+                                }),
+                            ),
+                    )
+                    // Center: Navigation Arrows + 38vw Command Center Search Pill (clicking opens Quick Input!)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(title_fg)
+                                    .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                    .child(codicon(codicons::ARROW_LEFT, 16.0)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(0x6E6E6E))
+                                    .child(codicon(codicons::ARROW_RIGHT, 16.0)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(420.0))
+                                    .h(px(22.0))
+                                    .bg(rgb(0x242424))
+                                    .border_1()
+                                    .border_color(rgb(0x3C3C3C))
+                                    .rounded(px(6.0))
+                                    .hover(|s| {
+                                        s.bg(rgb(0x2A2A2A))
+                                            .border_color(rgb(0x4B4B4B))
+                                            .cursor_pointer()
+                                    })
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .text_color(title_fg)
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0x9D9D9D))
+                                            .child(codicon(codicons::SEARCH, 14.0)),
+                                    )
+                                    .child(SharedString::from(ws_name.clone()))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_quick_input(false);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    // Right: Layout Toggle Toolbar + 138px Windows Caption Controls (3 x 46px)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .h_full()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .pr(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(26.0))
+                                            .h(px(22.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                            .child(codicon(sidebar_toggle_icon, 16.0))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.sidebar_visible = !this.sidebar_visible;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(26.0))
+                                            .h(px(22.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                            .child(codicon(panel_toggle_icon, 16.0))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.panel_visible = !this.panel_visible;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(26.0))
+                                            .h(px(22.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                            .child(codicon(codicons::LAYOUT_SIDEBAR_RIGHT_OFF, 16.0)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(26.0))
+                                            .h(px(22.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                            .child(codicon(codicons::LAYOUT, 16.0)),
+                                    ),
+                            )
+                            // Windows 46px x 35px Minimize / Maximize / Close controls
+                            .child(
+                                div()
+                                    .w(px(vscode_layout::WINDOW_CONTROL_WIDTH_PX))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+                                    .child(codicon(codicons::CHROME_MINIMIZE, 16.0))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, window, _| {
+                                            window.minimize_window();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(vscode_layout::WINDOW_CONTROL_WIDTH_PX))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+                                    .child(codicon(codicons::CHROME_MAXIMIZE, 16.0))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, window, _| {
+                                            window.zoom_window();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(vscode_layout::WINDOW_CONTROL_WIDTH_PX))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgb(0xE81123)).text_color(rgb(0xFFFFFF)))
+                                    .child(codicon(codicons::CHROME_CLOSE, 16.0))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.quit();
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+            // ====================================================================
+            // 2. MAIN WORKBENCH BODY (Activity Bar + Sidebar + Editor Groups & Panel)
+            // ====================================================================
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    // ------------------------------------------------------------
+                    // 2a. 48px Activity Bar (activitybarpart.css + activityaction.css)
+                    // ------------------------------------------------------------
+                    .child(
+                        div()
+                            .w(px(vscode_layout::ACTIVITY_BAR_WIDTH_PX))
+                            .h_full()
+                            .bg(act_bg)
+                            .border_r_1()
+                            .border_color(border_col)
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child({
+                                let scm_badge_count = self.git_state.total_changes_count();
+                                div().flex().flex_col().children(activities.into_iter().map(
+                                    |act| {
+                                        let is_active =
+                                            self.active_activity == act && self.sidebar_visible;
+                                        let show_badge = act == ActivityView::SourceControl
+                                            && scm_badge_count > 0;
+                                        div()
+                                            .relative()
+                                            .w(px(vscode_layout::ACTIVITY_BAR_WIDTH_PX))
+                                            .h(px(48.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .border_l_2()
+                                            .border_color(if is_active {
+                                                act_border
+                                            } else {
+                                                act_bg
+                                            })
+                                            .text_color(if is_active {
+                                                act_fg
+                                            } else {
+                                                act_inactive_fg
+                                            })
+                                            .hover(|s| s.text_color(act_fg).cursor_pointer())
+                                            .child(codicon(act.codicon(), 24.0))
+                                            .children(show_badge.then(|| {
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(6.0))
+                                                    .right(px(6.0))
+                                                    .px(px(4.0))
+                                                    .h(px(15.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(rgb(0x0078D4))
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .text_size(px(9.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(format!("{scm_badge_count}"))
+                                            }))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if this.active_activity == act {
+                                                        this.sidebar_visible =
+                                                            !this.sidebar_visible;
+                                                    } else {
+                                                        this.active_activity = act;
+                                                        this.sidebar_visible = true;
+                                                        if act == ActivityView::Search {
+                                                            this.input_focus =
+                                                                InputFocus::SearchQuery;
+                                                        } else if act == ActivityView::SourceControl
+                                                        {
+                                                            this.refresh_git_state();
+                                                            this.input_focus =
+                                                                InputFocus::ScmCommitMessage;
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                    },
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .w(px(vscode_layout::ACTIVITY_BAR_WIDTH_PX))
+                                            .h(px(48.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(act_inactive_fg)
+                                            .hover(|s| s.text_color(act_fg).cursor_pointer())
+                                            .child(codicon(codicons::ACCOUNT, 24.0)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(vscode_layout::ACTIVITY_BAR_WIDTH_PX))
+                                            .h(px(48.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(act_inactive_fg)
+                                            .hover(|s| s.text_color(act_fg).cursor_pointer())
+                                            .child(codicon(codicons::SETTINGS_GEAR, 24.0))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.open_quick_input(true);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // ------------------------------------------------------------
+                    // 2b. 260px Primary Sidebar (Explorer / Search / Source Control / Extensions)
+                    // ------------------------------------------------------------
+                    .children(self.sidebar_visible.then(|| {
+                        let rows = self.tree_rows.clone();
+                        let active_view = self.active_activity;
+                        let seti = self.seti_icons.clone();
+                        let cur_file = active_file_path.clone();
+                        let search_viewlet = (active_view == ActivityView::Search)
+                            .then(|| self.render_search_viewlet(cx));
+                        let scm_viewlet = (active_view == ActivityView::SourceControl)
+                            .then(|| self.render_scm_viewlet(cx));
+
+                        div()
+                            .w(px(vscode_layout::DEFAULT_SIDEBAR_WIDTH_PX))
+                            .h_full()
+                            .bg(side_bg)
+                            .text_color(side_fg)
+                            .border_r_1()
+                            .border_color(border_col)
+                            .flex()
+                            .flex_col()
+                            // 35px Viewlet Title Header
+                            .child(
+                                div()
+                                    .h(px(35.0))
+                                    .pl(px(20.0))
+                                    .pr(px(12.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xCCCCCC))
+                                    .child(active_view.title())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .children(
+                                                (active_view == ActivityView::Search
+                                                    || active_view == ActivityView::SourceControl)
+                                                    .then(|| {
+                                                        div()
+                                                            .w(px(22.0))
+                                                            .h(px(22.0))
+                                                            .rounded(px(4.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| {
+                                                                s.bg(rgba(0xFFFFFF14))
+                                                                    .cursor_pointer()
+                                                            })
+                                                            .child(codicon(codicons::REFRESH, 16.0))
+                                                            .on_mouse_up(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if active_view
+                                                                            == ActivityView::Search
+                                                                        {
+                                                                            this.run_workspace_search();
+                                                                        } else {
+                                                                            this.refresh_git_state();
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded(px(4.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| {
+                                                        s.bg(rgba(0xFFFFFF14)).cursor_pointer()
+                                                    })
+                                                    .child(codicon(codicons::ELLIPSIS, 16.0)),
+                                            ),
+                                    ),
+                            )
+                            .child(if let Some(sv) = search_viewlet {
+                                sv
+                            } else if let Some(scmv) = scm_viewlet {
+                                scmv
+                            } else if active_view == ActivityView::Extensions {
+                                div()
+                                    .flex_1()
+                                    .p(px(10.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .text_size(px(12.0))
+                                    .child(
+                                        div()
+                                            .h(px(26.0))
+                                            .px(px(8.0))
+                                            .bg(rgb(0x313131))
+                                            .border_1()
+                                            .border_color(act_border)
+                                            .rounded(px(2.0))
+                                            .flex()
+                                            .items_center()
+                                            .text_color(rgb(0x989898))
+                                            .child("Search Extensions in Marketplace"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_color(rgb(0x4EC9B0))
+                                            .child(codicon(codicons::CHECK, 14.0))
+                                            .child("OpenVSX + MS Marketplace Active"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0x9D9D9D))
+                                            .child("77 Built-in Extensions Installed"),
+                                    )
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    // 22px Workspace Section Header with Explorer Action Icons
+                                    .child(
+                                        div()
+                                            .h(px(22.0))
+                                            .px(px(4.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0xCCCCCC))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(codicon(codicons::CHEVRON_DOWN, 16.0))
+                                                    .child(ws_name.to_uppercase()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(codicon(codicons::NEW_FILE, 15.0))
+                                                    .child(codicon(codicons::NEW_FOLDER, 15.0))
+                                                    .child(
+                                                        div()
+                                                            .hover(|s| s.cursor_pointer())
+                                                            .child(codicon(codicons::REFRESH, 15.0))
+                                                            .on_mouse_up(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.refresh_tree();
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    )
+                                                    .child(codicon(codicons::COLLAPSE_ALL, 15.0)),
+                                            ),
+                                    )
+                                    // Explorer 22px File Tree Rows with Authentic Seti Icons
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .overflow_hidden()
+                                            .children(rows.into_iter().take(28).map(|row| {
+                                                let is_selected = cur_file.as_deref()
+                                                    == Some(row.path.as_path());
+                                                let indent_px = 10.0 + (row.depth as f32 * 12.0);
+                                                let row_path = row.path.clone();
+                                                let is_dir = row.is_dir;
+                                                let seti_icon =
+                                                    seti.icon_for_file(&row.name, None);
+
+                                                div()
+                                                    .h(px(22.0))
+                                                    .w_full()
+                                                    .pl(px(indent_px))
+                                                    .pr(px(8.0))
+                                                    .bg(if is_selected {
+                                                        rgb(0x04395E)
+                                                    } else {
+                                                        side_bg
+                                                    })
+                                                    .text_color(if is_selected {
+                                                        rgb(0xFFFFFF)
+                                                    } else {
+                                                        side_fg
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(if is_selected {
+                                                            rgb(0x04395E)
+                                                        } else {
+                                                            rgb(0x2A2D2E)
+                                                        })
+                                                        .cursor_pointer()
+                                                    })
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .text_size(px(13.0))
+                                                    .child(if is_dir {
+                                                        codicon(
+                                                            if row.is_expanded {
+                                                                codicons::CHEVRON_DOWN
+                                                            } else {
+                                                                codicons::CHEVRON_RIGHT
+                                                            },
+                                                            16.0,
+                                                        )
+                                                    } else {
+                                                        seti_glyph(
+                                                            seti_icon.glyph,
+                                                            seti_icon.color,
+                                                            18.0,
+                                                        )
+                                                    })
+                                                    .child(SharedString::from(row.name))
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            if is_dir {
+                                                                this.toggle_dir(&row_path);
+                                                            } else {
+                                                                this.input_focus =
+                                                                    InputFocus::Editor;
+                                                                this.open_or_focus_file(&row_path);
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                            })),
+                                    )
+                                    // Bottom Explorer Panes (Interactive OUTLINE + TIMELINE)
+                                    .child({
+                                        let outline_exp = self.outline_expanded;
+                                        let doc_symbols = if outline_exp {
+                                            self.active_document_symbols()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .h(px(22.0))
+                                                    .px(px(4.0))
+                                                    .border_t_1()
+                                                    .border_color(border_col)
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(0xCCCCCC))
+                                                    .hover(|s| {
+                                                        s.bg(rgb(0x2A2D2E)).cursor_pointer()
+                                                    })
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.outline_expanded =
+                                                                !this.outline_expanded;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(codicon(
+                                                        if outline_exp {
+                                                            codicons::CHEVRON_DOWN
+                                                        } else {
+                                                            codicons::CHEVRON_RIGHT
+                                                        },
+                                                        16.0,
+                                                    ))
+                                                    .child("OUTLINE"),
+                                            )
+                                            .children(outline_exp.then(|| {
+                                                div()
+                                                    .max_h(px(132.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .overflow_hidden()
+                                                    .children(doc_symbols.into_iter().take(6).map(
+                                                        |sym| {
+                                                            let icon_col = sym.kind.icon_color();
+                                                            let target_line = sym.line;
+                                                            let target_col = sym.column;
+                                                            div()
+                                                                .h(px(22.0))
+                                                                .w_full()
+                                                                .pl(px(18.0))
+                                                                .pr(px(8.0))
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .text_size(px(12.0))
+                                                                .text_color(rgb(0xCCCCCC))
+                                                                .hover(|s| {
+                                                                    s.bg(rgb(0x2A2D2E))
+                                                                        .cursor_pointer()
+                                                                })
+                                                                .on_mouse_up(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(tab) = this
+                                                                                .active_tab_mut()
+                                                                            {
+                                                                                tab.reveal_line_column(
+                                                                                    target_line,
+                                                                                    target_col,
+                                                                                );
+                                                                            }
+                                                                            this.input_focus =
+                                                                                InputFocus::Editor;
+                                                                            cx.notify();
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(rgba(
+                                                                            icon_col.to_u32(),
+                                                                        ))
+                                                                        .child(codicon(
+                                                                            sym.kind.codicon(),
+                                                                            14.0,
+                                                                        )),
+                                                                )
+                                                                .child(SharedString::from(sym.name))
+                                                        },
+                                                    ))
+                                            }))
+                                    })
+                                    .child(
+                                        div()
+                                            .h(px(22.0))
+                                            .px(px(4.0))
+                                            .border_t_1()
+                                            .border_color(border_col)
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0xCCCCCC))
+                                            .child(codicon(codicons::CHEVRON_RIGHT, 16.0))
+                                            .child("TIMELINE"),
+                                    )
+                            })
+                    }))
+                    // ------------------------------------------------------------
+                    // 2c. Editor Group(s) + Collapsible Bottom Panel
+                    // ------------------------------------------------------------
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .bg(ed_bg)
+                            .overflow_hidden()
+                            // Side-by-Side Editor Groups Row
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .overflow_hidden()
+                                    .child(primary_group)
+                                    .children(split_group.map(|sg| {
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .border_l_1()
+                                            .border_color(border_col)
+                                            .flex()
+                                            .flex_col()
+                                            .overflow_hidden()
+                                            .child(sg)
+                                    })),
+                            )
+                            // Collapsible Bottom Panel (PROBLEMS / OUTPUT / DEBUG CONSOLE / TERMINAL / PORTS)
+                            .children(self.panel_visible.then(|| {
+                                let cur_panel = self.active_panel_tab;
+                                let panel_body = match cur_panel {
+                                    PanelTab::Problems => self.render_problems_panel(cx),
+                                    PanelTab::Terminal => self.render_terminal_panel(cx),
+                                    PanelTab::Output => div()
+                                        .flex_1()
+                                        .px(px(20.0))
+                                        .py(px(8.0))
+                                        .font_family("Consolas")
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(0x9D9D9D))
+                                        .child(format!(
+                                            "[sabicode-lsp] Indexed {} workspace symbols across {} files.",
+                                            self.lsp_engine.workspace_symbols.len(),
+                                            self.indexed_files.len()
+                                        )),
+                                    PanelTab::DebugConsole => div()
+                                        .flex_1()
+                                        .px(px(20.0))
+                                        .py(px(8.0))
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(0x9D9D9D))
+                                        .child("Start a debug session to evaluate expressions in the Debug Console."),
+                                    PanelTab::Ports => div()
+                                        .flex_1()
+                                        .px(px(20.0))
+                                        .py(px(8.0))
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(0x9D9D9D))
+                                        .child("No forwarded ports."),
+                                };
+                                let active_shell_title = self
+                                    .terminal_service
+                                    .active_session()
+                                    .map(|s| s.title.clone())
+                                    .unwrap_or_else(|| "pwsh".to_string());
+                                div()
+                                    .h(px(vscode_layout::DEFAULT_PANEL_HEIGHT_PX))
+                                    .w_full()
+                                    .bg(panel_bg)
+                                    .border_t_1()
+                                    .border_color(border_col)
+                                    .flex()
+                                    .flex_col()
+                                    // 35px Panel Header Bar
+                                    .child(
+                                        div()
+                                            .h(px(35.0))
+                                            .w_full()
+                                            .px(px(16.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(20.0))
+                                                    .text_size(px(11.0))
+                                                    .children(panel_tabs.into_iter().map(|pt| {
+                                                        let active = pt == cur_panel;
+                                                        div()
+                                                            .h_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .border_b_1()
+                                                            .border_color(if active {
+                                                                act_border
+                                                            } else {
+                                                                panel_bg
+                                                            })
+                                                            .text_color(if active {
+                                                                rgb(0xFFFFFF)
+                                                            } else {
+                                                                rgb(0x9D9D9D)
+                                                            })
+                                                            .hover(|s| {
+                                                                s.text_color(rgb(0xFFFFFF))
+                                                                    .cursor_pointer()
+                                                            })
+                                                            .child(pt.label())
+                                                            .on_mouse_up(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.active_panel_tab = pt;
+                                                                        if pt == PanelTab::Terminal
+                                                                        {
+                                                                            this.input_focus =
+                                                                                InputFocus::Terminal;
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            )
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(0xCCCCCC))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .child(codicon(
+                                                                codicons::TERMINAL,
+                                                                14.0,
+                                                            ))
+                                                            .child(SharedString::from(
+                                                                active_shell_title,
+                                                            )),
+                                                    )
+                                                    // `+` Create New Terminal button
+                                                    .child(
+                                                        div()
+                                                            .w(px(20.0))
+                                                            .h(px(20.0))
+                                                            .rounded(px(3.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| {
+                                                                s.bg(rgba(0xFFFFFF18))
+                                                                    .cursor_pointer()
+                                                            })
+                                                            .child(codicon(codicons::ADD, 16.0))
+                                                            .on_mouse_up(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.terminal_service
+                                                                        .create_terminal(
+                                                                            ShellProfile::default_for_os(),
+                                                                            this.workspace_root
+                                                                                .clone(),
+                                                                        );
+                                                                    this.input_focus =
+                                                                        InputFocus::Terminal;
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    )
+                                                    .child(codicon(
+                                                        codicons::SPLIT_HORIZONTAL,
+                                                        16.0,
+                                                    ))
+                                                    // Trash Kill Active Terminal button
+                                                    .child(
+                                                        div()
+                                                            .w(px(20.0))
+                                                            .h(px(20.0))
+                                                            .rounded(px(3.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| {
+                                                                s.bg(rgba(0xFFFFFF18))
+                                                                    .cursor_pointer()
+                                                            })
+                                                            .child(codicon(codicons::TRASH, 16.0))
+                                                            .on_mouse_up(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.terminal_service.kill_active_terminal();
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    )
+                                                    .child(codicon(codicons::ELLIPSIS, 16.0))
+                                                    .child(
+                                                        div()
+                                                            .hover(|s| s.cursor_pointer())
+                                                            .child(codicon(codicons::CLOSE, 16.0))
+                                                            .on_mouse_up(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.panel_visible = false;
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    // Interactive Terminal / Problems / Output Panel Body
+                                    .child(panel_body)
+                            })),
+                    ),
+            )
+            // ====================================================================
+            // 3. VS CODE 22px STATUS BAR (statusbarpart.css)
+            // ====================================================================
+            .child(
+                div()
+                    .h(px(vscode_layout::STATUS_BAR_HEIGHT_PX))
+                    .w_full()
+                    .bg(status_bg)
+                    .text_color(status_fg)
+                    .border_t_1()
+                    .border_color(border_col)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.0))
+                    // Left Status Bar Items (34px blue Remote indicator + Branch + Sync + Errors/Warnings)
+                    .child(
+                        div()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(34.0))
+                                    .h_full()
+                                    .bg(remote_bg)
+                                    .text_color(remote_fg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(codicon(codicons::REMOTE, 14.0)),
+                            )
+                            .child(
+                                div()
+                                    .h_full()
+                                    .px(px(8.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_activity = ActivityView::SourceControl;
+                                            this.sidebar_visible = true;
+                                            this.refresh_git_state();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(codicon(codicons::SOURCE_CONTROL, 14.0))
+                                    .child(if self.git_state.branch_name.is_empty() {
+                                        SharedString::from("main")
+                                    } else if self.git_state.total_changes_count() > 0 {
+                                        SharedString::from(format!(
+                                            "{}*",
+                                            self.git_state.branch_name
+                                        ))
+                                    } else {
+                                        SharedString::from(self.git_state.branch_name.clone())
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .h_full()
+                                    .px(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .child(codicon(codicons::SYNC, 14.0)),
+                            )
+                            .child({
+                                let (err_cnt, warn_cnt) =
+                                    self.lsp_engine.error_and_warning_counts();
+                                div()
+                                    .h_full()
+                                    .px(px(8.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.panel_visible = true;
+                                            this.active_panel_tab = PanelTab::Problems;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(codicon(codicons::ERROR, 14.0))
+                                    .child(format!("{err_cnt}"))
+                                    .child(codicon(codicons::WARNING, 14.0))
+                                    .child(format!("{warn_cnt}"))
+                            })
+                            .children(self.lsp.status_summary().map(|s| {
+                                div()
+                                    .px(px(8.0))
+                                    .text_color(rgb(0xCCCCCC))
+                                    .child(SharedString::from(s))
+                            }))
+                            .children((!self.status_message.is_empty()).then(|| {
+                                div()
+                                    .px(px(8.0))
+                                    .text_color(rgb(0x4EC9B0))
+                                    .child(SharedString::from(self.status_message.clone()))
+                            })),
+                    )
+                    // Right Status Bar Items (Ln/Col, Spaces, Encoding, Line Ending, Language, Bell)
+                    .child(
+                        div()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .pr(px(8.0))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .child(if cursor_count > 1 {
+                                        format!("Ln {ln}, Col {col} ({cursor_count} cursors)")
+                                    } else {
+                                        format!("Ln {ln}, Col {col}")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .h_full()
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .child("Spaces: 4"),
+                            )
+                            .child(
+                                div()
+                                    .h_full()
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .child(encoding_label),
+                            )
+                            .child(
+                                div()
+                                    .h_full()
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .child(eol_label),
+                            )
+                            .child(
+                                div()
+                                    .h_full()
+                                    .px(px(8.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .child(codicon(codicons::CODE, 14.0))
+                                    .child(SharedString::from(lang_name)),
+                            )
+                            .child(
+                                div()
+                                    .h_full()
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .child(codicon(codicons::BELL, 14.0)),
+                            ),
+                    ),
+            )
+            // ====================================================================
+            // 4. FLOATING QUICK INPUT MODAL (`Ctrl+P` / `Ctrl+Shift+P` / Command Center)
+            // ====================================================================
+            .children(quick_input_modal)
+    }
+}
+
+/// Launches the borderless native GPUI SabiCode Desktop Workbench window with official VS Code Codicon & Seti fonts.
+pub fn run_workbench_app(
+    workspace_root: PathBuf,
+    theme: VsCodeTheme,
+    seti_icons: SetiIconTheme,
+    syntax_registry: Arc<SyntaxRegistry>,
+    config: Arc<ConfigurationService>,
+) {
+    // Assets ship with SabiCode, not with the opened workspace: look next to the executable first
+    // (packaged builds), then fall back to the source tree (`cargo run`).
+    let assets_base = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("assets")))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets")));
+    Application::new()
+        .with_assets(SabiAssets {
+            base_dir: assets_base,
+        })
+        .run(move |cx: &mut App| {
+            // Register official VS Code `codicon.ttf` and `seti.ttf` fonts in DirectWrite
+            let _ = cx.text_system().add_fonts(vec![
+                Cow::Borrowed(CODICON_TTF),
+                Cow::Borrowed(SETI_TTF),
+            ]);
+
+            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+            let ws = workspace_root.clone();
+            let th = theme.clone();
+            let si = seti_icons.clone();
+            let sr = Arc::clone(&syntax_registry);
+            let cfg = Arc::clone(&config);
+
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        // Borderless custom VS Code titlebar (no duplicate OS titlebar!)
+                        titlebar: None,
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| cx.new(|cx| SabiWorkbench::new(ws, th, si, sr, cfg, cx)),
+                )
+                .expect("open SabiCode GPUI window");
+
+            let view = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+            cx.observe_keystrokes(move |ev, _, cx| {
+                view.update(cx, |workbench, cx| {
+                    workbench.handle_keystroke(&ev.keystroke, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+
+            window
+                .update(cx, |view, window, cx| {
+                    window.focus(&view.focus_handle(cx));
+                    cx.activate(true);
+                })
+                .ok();
+        });
+}

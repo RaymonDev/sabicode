@@ -1,0 +1,872 @@
+//! Integrated Terminal (`crates/sabicode-terminal`).
+//!
+//! Rust counterpart of `reference/vscode/src/vs/platform/terminal` (pty host) and
+//! `src/vs/workbench/contrib/terminal` (xterm.js front-end):
+//! - Real pseudo-terminals via `portable-pty` (ConPTY on Windows, `openpty` on Unix): the shell runs
+//!   interactively, so prompts, `python`, `vim`, `htop`, `git commit` editors, Ctrl+C etc. all work.
+//! - Full VT100/xterm screen emulation via `vt100` (cursor movement, alternate screen, scrollback,
+//!   16/256/truecolor, bold/italic/inverse), rendered as styled rows.
+//! - xterm-compatible key encoding (`encode_key`), including application-cursor mode and Ctrl/Alt combos.
+//! - VS Code's Dark Modern ANSI palette (`terminalColorRegistry.ts`).
+
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use sabicode_theme::Rgba;
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::Mutex;
+use std::thread;
+
+/// Port of `ansiColorMap` dark defaults from `reference/vscode/src/vs/workbench/contrib/terminal/common/terminalColorRegistry.ts`.
+pub const VSCODE_DARK_ANSI_PALETTE: [Rgba; 16] = [
+    Rgba::new(0x00, 0x00, 0x00, 0xFF), // 0: terminal.ansiBlack (#000000)
+    Rgba::new(0xCD, 0x31, 0x31, 0xFF), // 1: terminal.ansiRed (#cd3131)
+    Rgba::new(0x0D, 0xBC, 0x79, 0xFF), // 2: terminal.ansiGreen (#0DBC79)
+    Rgba::new(0xE5, 0xE5, 0x10, 0xFF), // 3: terminal.ansiYellow (#e5e510)
+    Rgba::new(0x24, 0x72, 0xC8, 0xFF), // 4: terminal.ansiBlue (#2472c8)
+    Rgba::new(0xBC, 0x3F, 0xBC, 0xFF), // 5: terminal.ansiMagenta (#bc3fbc)
+    Rgba::new(0x11, 0xA8, 0xCD, 0xFF), // 6: terminal.ansiCyan (#11a8cd)
+    Rgba::new(0xE5, 0xE5, 0xE5, 0xFF), // 7: terminal.ansiWhite (#e5e5e5)
+    Rgba::new(0x66, 0x66, 0x66, 0xFF), // 8: terminal.ansiBrightBlack (#666666)
+    Rgba::new(0xF1, 0x4C, 0x4C, 0xFF), // 9: terminal.ansiBrightRed (#f14c4c)
+    Rgba::new(0x23, 0xD1, 0x8B, 0xFF), // 10: terminal.ansiBrightGreen (#23d18b)
+    Rgba::new(0xF5, 0xF5, 0x43, 0xFF), // 11: terminal.ansiBrightYellow (#f5f543)
+    Rgba::new(0x3B, 0x8E, 0xEA, 0xFF), // 12: terminal.ansiBrightBlue (#3b8eea)
+    Rgba::new(0xD6, 0x70, 0xD6, 0xFF), // 13: terminal.ansiBrightMagenta (#d670d6)
+    Rgba::new(0x29, 0xB8, 0xDB, 0xFF), // 14: terminal.ansiBrightCyan (#29b8db)
+    Rgba::new(0xE5, 0xE5, 0xE5, 0xFF), // 15: terminal.ansiBrightWhite (#e5e5e5)
+];
+
+pub const DEFAULT_TERMINAL_FG: Rgba = Rgba::new(0xCC, 0xCC, 0xCC, 0xFF);
+pub const DEFAULT_TERMINAL_BG: Rgba = Rgba::new(0x18, 0x18, 0x18, 0xFF);
+
+/// Scrollback rows kept per terminal (VS Code's `terminal.integrated.scrollback` default is 1000).
+pub const SCROLLBACK_LINES: usize = 5000;
+
+/// xterm 256-color palette: 0–15 theme colors, 16–231 the 6×6×6 cube, 232–255 the grayscale ramp
+/// (same table as xterm.js, which VS Code's terminal uses).
+pub fn xterm_256_color(n: u16) -> Rgba {
+    match n {
+        0..=15 => VSCODE_DARK_ANSI_PALETTE[n as usize],
+        16..=231 => {
+            let i = n - 16;
+            let level = |v: u16| if v == 0 { 0 } else { (v * 40 + 55) as u8 };
+            Rgba::new(level(i / 36), level((i / 6) % 6), level(i % 6), 0xFF)
+        }
+        232..=255 => {
+            let g = (8 + (n - 232) * 10) as u8;
+            Rgba::new(g, g, g, 0xFF)
+        }
+        _ => DEFAULT_TERMINAL_FG,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellProfile {
+    PowerShell,
+    CommandPrompt,
+    PosixSh,
+}
+
+impl ShellProfile {
+    pub fn default_for_os() -> Self {
+        if cfg!(windows) {
+            Self::PowerShell
+        } else {
+            Self::PosixSh
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::PowerShell => "pwsh",
+            Self::CommandPrompt => "cmd",
+            Self::PosixSh => "bash",
+        }
+    }
+
+    pub const fn display_title(self) -> &'static str {
+        match self {
+            Self::PowerShell => "Windows PowerShell",
+            Self::CommandPrompt => "Command Prompt",
+            Self::PosixSh => "bash",
+        }
+    }
+
+    /// Shell executable + arguments (VS Code's default terminal profiles).
+    fn command(self) -> CommandBuilder {
+        match self {
+            Self::PowerShell => {
+                let mut c = CommandBuilder::new("powershell.exe");
+                c.arg("-NoLogo");
+                c
+            }
+            Self::CommandPrompt => CommandBuilder::new("cmd.exe"),
+            Self::PosixSh => {
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+                let mut c = CommandBuilder::new(shell);
+                c.arg("-l");
+                c
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSpan {
+    pub text: String,
+    pub fg: Rgba,
+    /// `None` = default terminal background.
+    pub bg: Option<Rgba>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLine {
+    pub spans: Vec<TerminalSpan>,
+    /// Column of the cursor if it is on this row and visible (for drawing the caret).
+    pub cursor_col: Option<usize>,
+}
+
+impl TerminalLine {
+    pub fn plain(text: impl Into<String>, fg: Rgba) -> Self {
+        Self {
+            spans: vec![TerminalSpan {
+                text: text.into(),
+                fg,
+                bg: None,
+                bold: false,
+                italic: false,
+                underline: false,
+            }],
+            cursor_col: None,
+        }
+    }
+
+    pub fn from_ansi(raw: &str) -> Self {
+        Self {
+            spans: parse_ansi_line(raw),
+            cursor_col: None,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+}
+
+/// Parses a single line containing ANSI SGR escapes (`\x1b[...m`) into styled spans.
+/// Used for non-PTY output such as the Output panel / task logs.
+pub fn parse_ansi_line(raw: &str) -> Vec<TerminalSpan> {
+    let mut parser = vt100::Parser::new(
+        NonZeroU16::new(1).expect("1 > 0"),
+        NonZeroU16::new(raw.chars().count().clamp(1, u16::MAX as usize) as u16).expect("> 0"),
+        0,
+    );
+    parser.process(raw.replace(['\r', '\n'], "").as_bytes());
+    let line = row_spans(parser.screen(), 0, None);
+    if line.spans.is_empty() {
+        TerminalLine::plain("", DEFAULT_TERMINAL_FG).spans
+    } else {
+        line.spans
+    }
+}
+
+fn vt_color(c: vt100::Color, default: Option<Rgba>) -> Option<Rgba> {
+    match c {
+        vt100::Color::Default => default,
+        vt100::Color::Idx(i) => Some(xterm_256_color(u16::from(i))),
+        vt100::Color::Rgb(r, g, b) => Some(Rgba::new(r, g, b, 0xFF)),
+    }
+}
+
+/// Converts one screen row into styled spans (trailing blank cells trimmed, cursor column reported).
+fn row_spans(screen: &vt100::Screen, row: u16, cursor: Option<(u16, u16)>) -> TerminalLine {
+    let (_, cols) = screen.size();
+    let cols = cols.get();
+    let mut spans: Vec<TerminalSpan> = Vec::new();
+    // Last column with visible content or a non-default background, so trailing padding isn't rendered.
+    let mut last_used = 0;
+    for col in 0..cols {
+        if let Some(cell) = screen.cell(row, col)
+            && (cell.has_contents() || cell.bgcolor() != vt100::Color::Default || cell.inverse())
+        {
+            last_used = col + 1;
+        }
+    }
+    let cursor_col = cursor.and_then(|(r, c)| (r == row).then_some(c));
+    let limit = last_used.max(cursor_col.map_or(0, |c| c + 1)).min(cols);
+    let mut col = 0;
+    while col < limit {
+        let Some(cell) = screen.cell(row, col) else { break };
+        col += 1;
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let mut fg = vt_color(cell.fgcolor(), Some(DEFAULT_TERMINAL_FG)).unwrap_or(DEFAULT_TERMINAL_FG);
+        let mut bg = vt_color(cell.bgcolor(), None);
+        // xterm.js `drawBoldTextInBrightColors` (VS Code default): bold + ANSI 0-7 -> bright variant.
+        if cell.bold()
+            && let vt100::Color::Idx(i) = cell.fgcolor()
+            && i < 8
+        {
+            fg = VSCODE_DARK_ANSI_PALETTE[usize::from(i) + 8];
+        }
+        if cell.inverse() {
+            let new_bg = Some(fg);
+            fg = bg.unwrap_or(DEFAULT_TERMINAL_BG);
+            bg = new_bg;
+        }
+        let text = if cell.has_contents() { cell.contents() } else { " " };
+        let (bold, italic, underline) = (cell.bold(), cell.italic(), cell.underline());
+        if let Some(last) = spans.last_mut()
+            && last.fg == fg
+            && last.bg == bg
+            && last.bold == bold
+            && last.italic == italic
+            && last.underline == underline
+        {
+            last.text.push_str(text);
+            continue;
+        }
+        spans.push(TerminalSpan {
+            text: text.to_string(),
+            fg,
+            bg,
+            bold,
+            italic,
+            underline,
+        });
+    }
+    TerminalLine {
+        spans,
+        cursor_col: cursor_col.map(usize::from),
+    }
+}
+
+/// Encodes a key press the way xterm does, for writing to the PTY. `key` uses GPUI/VS Code key names
+/// (`enter`, `up`, `f5`, `a`, ...); `key_char` is the produced text (with Shift applied), if any.
+/// Returns `None` for keys that produce no input (bare modifiers).
+pub fn encode_key(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    application_cursor: bool,
+) -> Option<Vec<u8>> {
+    // xterm modifier parameter: 1 + shift(1) + alt(2) + ctrl(4)
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let csi_letter = |letter: char| -> Vec<u8> {
+        if modifier > 1 {
+            format!("\x1b[1;{modifier}{letter}").into_bytes()
+        } else if application_cursor {
+            format!("\x1bO{letter}").into_bytes()
+        } else {
+            format!("\x1b[{letter}").into_bytes()
+        }
+    };
+    let csi_tilde = |code: u8| -> Vec<u8> {
+        if modifier > 1 {
+            format!("\x1b[{code};{modifier}~").into_bytes()
+        } else {
+            format!("\x1b[{code}~").into_bytes()
+        }
+    };
+    let bytes = match key {
+        "enter" => {
+            if alt {
+                b"\x1b\r".to_vec()
+            } else {
+                b"\r".to_vec()
+            }
+        }
+        "backspace" => {
+            let b = if ctrl { 0x08 } else { 0x7f };
+            if alt { vec![0x1b, b] } else { vec![b] }
+        }
+        "tab" => {
+            if shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                b"\t".to_vec()
+            }
+        }
+        "escape" => b"\x1b".to_vec(),
+        "space" if ctrl => vec![0x00],
+        "up" => csi_letter('A'),
+        "down" => csi_letter('B'),
+        "right" => csi_letter('C'),
+        "left" => csi_letter('D'),
+        "home" => csi_letter('H'),
+        "end" => csi_letter('F'),
+        "insert" => csi_tilde(2),
+        "delete" => csi_tilde(3),
+        "pageup" => csi_tilde(5),
+        "pagedown" => csi_tilde(6),
+        "f1" | "f2" | "f3" | "f4" => {
+            let letter = ['P', 'Q', 'R', 'S'][usize::from(key.as_bytes()[1] - b'1')];
+            if modifier > 1 {
+                format!("\x1b[1;{modifier}{letter}").into_bytes()
+            } else {
+                format!("\x1bO{letter}").into_bytes()
+            }
+        }
+        k if k.len() >= 2 && k.starts_with('f') && k[1..].parse::<u8>().is_ok() => {
+            let n: u8 = k[1..].parse().ok()?;
+            let code = match n {
+                5 => 15,
+                6 => 17,
+                7 => 18,
+                8 => 19,
+                9 => 20,
+                10 => 21,
+                11 => 23,
+                12 => 24,
+                _ => return None,
+            };
+            csi_tilde(code)
+        }
+        _ => {
+            if ctrl {
+                // Ctrl+letter -> C0 control code; a few punctuation keys map like xterm.
+                let k = key.chars().next()?;
+                let code = match k.to_ascii_lowercase() {
+                    c @ 'a'..='z' => c as u8 - b'a' + 1,
+                    '@' | '2' | ' ' => 0x00,
+                    '[' | '3' => 0x1b,
+                    '\\' | '4' => 0x1c,
+                    ']' | '5' => 0x1d,
+                    '^' | '6' => 0x1e,
+                    '_' | '-' | '7' | '/' => 0x1f,
+                    '8' => 0x7f,
+                    _ => return None,
+                };
+                if alt { vec![0x1b, code] } else { vec![code] }
+            } else {
+                let text = key_char.filter(|t| !t.is_empty())?;
+                let mut v = Vec::with_capacity(text.len() + 1);
+                if alt {
+                    v.push(0x1b);
+                }
+                v.extend_from_slice(text.as_bytes());
+                v
+            }
+        }
+    };
+    Some(bytes)
+}
+
+/// Answers terminal queries the way xterm does. ConPTY in particular sends a Device Status Report
+/// (`ESC[6n`) at startup and blocks until the terminal replies with the cursor position.
+#[derive(Default)]
+struct TermCallbacks {
+    replies: Vec<u8>,
+    title: Option<String>,
+}
+
+impl vt100::Callbacks for TermCallbacks {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        _i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+        match (i1, c, first) {
+            // DSR: cursor position report.
+            (None, 'n', 6) => {
+                let (row, col) = screen.cursor_position();
+                self.replies
+                    .extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
+            }
+            // DSR: operating status -> OK.
+            (None, 'n', 5) => self.replies.extend_from_slice(b"\x1b[0n"),
+            // Primary device attributes: VT100 with advanced video option.
+            (None, 'c', 0) => self.replies.extend_from_slice(b"\x1b[?1;2c"),
+            // Secondary device attributes.
+            (Some(b'>'), 'c', 0) => self.replies.extend_from_slice(b"\x1b[>0;276;0c"),
+            _ => {}
+        }
+    }
+
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.title = Some(String::from_utf8_lossy(title).into_owned());
+    }
+}
+
+/// The running pseudo-terminal behind a session.
+struct Pty {
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
+    output: Mutex<Receiver<Vec<u8>>>,
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+        }
+    }
+}
+
+pub struct TerminalSession {
+    pub id: usize,
+    pub profile: ShellProfile,
+    pub title: String,
+    pub cwd: PathBuf,
+    parser: vt100::Parser<TermCallbacks>,
+    pty: Option<Pty>,
+    rows: u16,
+    cols: u16,
+    /// Exit code once the shell process has exited.
+    pub exit_code: Option<u32>,
+    /// Error shown instead of a terminal when the shell could not be started.
+    pub spawn_error: Option<String>,
+}
+
+impl TerminalSession {
+    pub fn new(id: usize, profile: ShellProfile, cwd: PathBuf) -> Self {
+        Self::with_size(id, profile, cwd, 24, 100)
+    }
+
+    pub fn with_size(id: usize, profile: ShellProfile, cwd: PathBuf, rows: u16, cols: u16) -> Self {
+        let rows = rows.max(2);
+        let cols = cols.max(10);
+        let mut session = Self {
+            id,
+            profile,
+            title: profile.short_name().to_string(),
+            cwd,
+            parser: vt100::Parser::new_with_callbacks(
+                NonZeroU16::new(rows).expect("rows > 0"),
+                NonZeroU16::new(cols).expect("cols > 0"),
+                SCROLLBACK_LINES,
+                TermCallbacks::default(),
+            ),
+            pty: None,
+            rows,
+            cols,
+            exit_code: None,
+            spawn_error: None,
+        };
+        if let Err(e) = session.spawn() {
+            session.spawn_error = Some(e.to_string());
+            let msg = format!("\x1b[31mThe terminal process failed to launch: {e}\x1b[0m\r\n");
+            session.parser.process(msg.as_bytes());
+        }
+        session
+    }
+
+    fn spawn(&mut self) -> anyhow_like::Result<()> {
+        // Child processes inherit the "ignore Ctrl+C" console flag. If whoever launched SabiCode set it
+        // (shells, IDEs and cargo often do), Ctrl+C would never reach programs in the terminal.
+        #[cfg(windows)]
+        // SAFETY: plain Win32 call with a null handler; it only toggles this process's Ctrl+C flag.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+        }
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: self.rows,
+                cols: self.cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(anyhow_like::err)?;
+        let mut cmd = self.profile.command();
+        cmd.cwd(&self.cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "sabicode");
+        let child = pair.slave.spawn_command(cmd).map_err(anyhow_like::err)?;
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().map_err(anyhow_like::err)?;
+        let writer = pair.master.take_writer().map_err(anyhow_like::err)?;
+
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        self.pty = Some(Pty {
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            child: Mutex::new(child),
+            output: Mutex::new(rx),
+        });
+        Ok(())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.pty.is_some() && self.exit_code.is_none()
+    }
+
+    /// Sends raw bytes (encoded keys, pasted text) to the shell.
+    pub fn write(&mut self, bytes: &[u8]) {
+        // Typing jumps back to the live screen, like xterm.js.
+        if self.parser.screen().scrollback() != 0 {
+            self.parser.screen_mut().set_scrollback(0);
+        }
+        self.write_raw(bytes);
+    }
+
+    fn write_raw(&mut self, bytes: &[u8]) {
+        if let Some(pty) = &self.pty
+            && let Ok(mut w) = pty.writer.lock()
+        {
+            let _ = w.write_all(bytes);
+            let _ = w.flush();
+        }
+    }
+
+    /// Pastes text, honouring bracketed-paste mode (so shells don't execute multi-line pastes line by line).
+    pub fn paste(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        if self.parser.screen().bracketed_paste() {
+            let mut v = b"\x1b[200~".to_vec();
+            v.extend_from_slice(normalized.as_bytes());
+            v.extend_from_slice(b"\x1b[201~");
+            self.write(&v);
+        } else {
+            self.write(normalized.as_bytes());
+        }
+    }
+
+    /// Encodes and sends a key press. Returns false if the key produces no input.
+    pub fn send_key(&mut self, key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bool) -> bool {
+        let app_cursor = self.parser.screen().application_cursor();
+        match encode_key(key, key_char, ctrl, alt, shift, app_cursor) {
+            Some(bytes) => {
+                self.write(&bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sends Ctrl+C (SIGINT / console control event) to the foreground program.
+    pub fn interrupt(&mut self) {
+        self.write(&[0x03]);
+    }
+
+    /// Resizes the PTY and the emulated screen (called when the panel size changes).
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        let rows = rows.max(2);
+        let cols = cols.max(10);
+        if rows == self.rows && cols == self.cols {
+            return;
+        }
+        self.rows = rows;
+        self.cols = cols;
+        self.parser.set_size(
+            NonZeroU16::new(rows).expect("rows > 0"),
+            NonZeroU16::new(cols).expect("cols > 0"),
+        );
+        if let Some(pty) = &self.pty
+            && let Ok(m) = pty.master.lock()
+        {
+            let _ = m.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (self.rows, self.cols)
+    }
+
+    /// Scrolls the view into the scrollback (`delta > 0` = towards older output).
+    pub fn scroll(&mut self, delta: isize) {
+        let current = self.parser.screen().scrollback() as isize;
+        let next = (current + delta).max(0) as usize;
+        self.parser.screen_mut().set_scrollback(next);
+    }
+
+    pub fn scrollback_offset(&self) -> usize {
+        self.parser.screen().scrollback()
+    }
+
+    /// Drains PTY output into the emulator. Returns `(changed, exited_now)`.
+    pub fn poll_output(&mut self) -> (bool, bool) {
+        let Some(pty) = &self.pty else {
+            return (false, false);
+        };
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut disconnected = false;
+        if let Ok(rx) = pty.output.lock() {
+            loop {
+                match rx.try_recv() {
+                    Ok(bytes) => chunks.push(bytes),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut exited_now = false;
+        if self.exit_code.is_none()
+            && let Ok(mut child) = pty.child.lock()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            self.exit_code = Some(status.exit_code());
+            exited_now = true;
+        }
+        let changed = !chunks.is_empty() || exited_now;
+        let keep_scroll = self.parser.screen().scrollback();
+        for c in chunks {
+            self.parser.process(&c);
+        }
+        let replies = std::mem::take(&mut self.parser.callbacks_mut().replies);
+        if !replies.is_empty() {
+            self.write_raw(&replies);
+        }
+        if let Some(t) = self.parser.callbacks_mut().title.take()
+            && !t.trim().is_empty()
+        {
+            self.title = t;
+        }
+        if keep_scroll != 0 {
+            self.parser.screen_mut().set_scrollback(keep_scroll);
+        }
+        if exited_now || (disconnected && self.exit_code.is_none()) {
+            let code = self.exit_code.unwrap_or(0);
+            self.exit_code.get_or_insert(code);
+            let msg = format!(
+                "\r\n\x1b[90mThe terminal process terminated with exit code: {code}.\x1b[0m\r\n"
+            );
+            self.parser.process(msg.as_bytes());
+            return (true, true);
+        }
+        (changed, exited_now)
+    }
+
+    /// Current visible rows (taking the scrollback offset into account), styled, with the caret position.
+    pub fn render_lines(&self) -> Vec<TerminalLine> {
+        let screen = self.parser.screen();
+        let (rows, _) = screen.size();
+        let cursor = (!screen.hide_cursor() && screen.scrollback() == 0 && self.is_running())
+            .then(|| screen.cursor_position());
+        (0..rows.get()).map(|r| row_spans(screen, r, cursor)).collect()
+    }
+
+    /// Whole screen as plain text (for tests and "copy all").
+    pub fn screen_text(&self) -> String {
+        self.parser.screen().contents()
+    }
+
+    /// Kills the shell process.
+    pub fn kill(&mut self) {
+        if let Some(pty) = &self.pty
+            && let Ok(mut c) = pty.child.lock()
+        {
+            let _ = c.kill();
+        }
+    }
+}
+
+/// Tiny error helper so `portable-pty`'s `anyhow` errors convert without depending on `anyhow`.
+mod anyhow_like {
+    pub type Result<T> = std::result::Result<T, String>;
+    pub fn err(e: impl std::fmt::Display) -> String {
+        e.to_string()
+    }
+}
+
+pub struct TerminalService {
+    pub sessions: Vec<TerminalSession>,
+    pub active_idx: usize,
+    next_id: usize,
+    /// Size used for new terminals (kept in sync with the panel by the UI).
+    pub rows: u16,
+    pub cols: u16,
+}
+
+impl TerminalService {
+    /// Creates the service. The first terminal is spawned lazily (when the panel is first shown or a
+    /// terminal is requested), so startup never waits on launching a shell.
+    pub fn new(_workspace_root: &Path) -> Self {
+        Self {
+            sessions: Vec::new(),
+            active_idx: 0,
+            next_id: 1,
+            rows: 10,
+            cols: 120,
+        }
+    }
+
+    pub fn create_terminal(&mut self, profile: ShellProfile, cwd: PathBuf) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sessions
+            .push(TerminalSession::with_size(id, profile, cwd, self.rows, self.cols));
+        self.active_idx = self.sessions.len() - 1;
+        self.active_idx
+    }
+
+    /// Makes sure at least one terminal exists (VS Code creates one when the terminal panel opens).
+    pub fn ensure_terminal(&mut self, cwd: &Path) {
+        if self.sessions.is_empty() {
+            self.create_terminal(ShellProfile::default_for_os(), cwd.to_path_buf());
+        }
+    }
+
+    pub fn kill_active_terminal(&mut self) {
+        if self.active_idx < self.sessions.len() {
+            let mut s = self.sessions.remove(self.active_idx);
+            s.kill();
+        }
+        if self.active_idx >= self.sessions.len() {
+            self.active_idx = self.sessions.len().saturating_sub(1);
+        }
+    }
+
+    pub fn active_session(&self) -> Option<&TerminalSession> {
+        self.sessions.get(self.active_idx)
+    }
+
+    pub fn active_session_mut(&mut self) -> Option<&mut TerminalSession> {
+        self.sessions.get_mut(self.active_idx)
+    }
+
+    /// Resizes every terminal to the panel's character grid.
+    pub fn resize_all(&mut self, rows: u16, cols: u16) {
+        self.rows = rows;
+        self.cols = cols;
+        for s in &mut self.sessions {
+            s.resize(rows, cols);
+        }
+    }
+
+    /// Pumps PTY output for every session. Returns `(changed, any_process_exited)`.
+    pub fn poll_all(&mut self) -> (bool, bool) {
+        let mut changed = false;
+        let mut finished = false;
+        for s in &mut self.sessions {
+            let (c, f) = s.poll_output();
+            changed |= c;
+            finished |= f;
+        }
+        (changed, finished)
+    }
+}
+
+impl Drop for TerminalService {
+    fn drop(&mut self) {
+        for s in &mut self.sessions {
+            s.kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait_for(session: &mut TerminalSession, needle: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            session.poll_output();
+            if session.screen_text().contains(needle) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn test_parse_ansi_sgr_colors_and_bold() {
+        let spans = parse_ansi_line("\x1b[1;32mFinished\x1b[0m `dev` profile in 1.20s");
+        assert_eq!(spans[0].text, "Finished");
+        assert!(spans[0].bold);
+        assert_eq!(spans[0].fg, VSCODE_DARK_ANSI_PALETTE[10]); // bold green -> bright green (#23d18b)
+        assert_eq!(spans[1].text, " `dev` profile in 1.20s");
+        assert!(!spans[1].bold);
+        assert_eq!(spans[1].fg, DEFAULT_TERMINAL_FG);
+    }
+
+    #[test]
+    fn test_xterm_256_palette() {
+        assert_eq!(xterm_256_color(1), VSCODE_DARK_ANSI_PALETTE[1]);
+        assert_eq!(xterm_256_color(196), Rgba::new(0xFF, 0x00, 0x00, 0xFF));
+        assert_eq!(xterm_256_color(244), Rgba::new(0x80, 0x80, 0x80, 0xFF));
+        let spans = parse_ansi_line("\x1b[38;5;208mwarn");
+        assert_eq!(spans[0].fg, Rgba::new(0xFF, 0x87, 0x00, 0xFF));
+    }
+
+    #[test]
+    fn test_key_encoding_matches_xterm() {
+        assert_eq!(encode_key("enter", None, false, false, false, false).unwrap(), b"\r");
+        assert_eq!(encode_key("c", Some("c"), true, false, false, false).unwrap(), vec![0x03]);
+        assert_eq!(encode_key("up", None, false, false, false, false).unwrap(), b"\x1b[A");
+        assert_eq!(encode_key("up", None, false, false, false, true).unwrap(), b"\x1bOA");
+        assert_eq!(encode_key("right", None, true, false, false, false).unwrap(), b"\x1b[1;5C");
+        assert_eq!(encode_key("delete", None, false, false, false, false).unwrap(), b"\x1b[3~");
+        assert_eq!(encode_key("f5", None, false, false, false, false).unwrap(), b"\x1b[15~");
+        assert_eq!(encode_key("a", Some("A"), false, false, true, false).unwrap(), b"A");
+        assert_eq!(encode_key("x", Some("x"), false, true, false, false).unwrap(), b"\x1bx");
+        assert!(encode_key("shift", None, false, false, true, false).is_none());
+    }
+
+    #[test]
+    fn test_vt_screen_handles_cursor_movement_and_colors() {
+        let mut p = vt100::Parser::new(NonZeroU16::new(3).unwrap(), NonZeroU16::new(20).unwrap(), 0);
+        // Write, move the cursor back, overwrite (what progress bars / prompts do).
+        p.process(b"hello world\r\x1b[31mHELLO\x1b[0m");
+        let line = row_spans(p.screen(), 0, None);
+        assert_eq!(line.text(), "HELLO world");
+        assert_eq!(line.spans[0].fg, VSCODE_DARK_ANSI_PALETTE[1]);
+    }
+
+    #[test]
+    fn test_interactive_pty_shell_round_trip_and_ctrl_c() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut s = TerminalSession::with_size(1, ShellProfile::default_for_os(), cwd, 24, 120);
+        assert!(s.spawn_error.is_none(), "{:?}", s.spawn_error);
+        // Type a command character by character, like a user.
+        for ch in "echo sabicode_pty_ok".chars() {
+            let t = ch.to_string();
+            s.send_key(&t, Some(&t), false, false, false);
+        }
+        s.send_key("enter", None, false, false, false);
+        assert!(wait_for(&mut s, "sabicode_pty_ok", Duration::from_secs(30)), "{}", s.screen_text());
+
+        // An interactive program that waits for input is interruptible with Ctrl+C.
+        let sleeper = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
+        s.write(sleeper.as_bytes());
+        s.send_key("enter", None, false, false, false);
+        thread::sleep(Duration::from_millis(1500));
+        s.poll_output();
+        s.send_key("c", Some("c"), true, false, false);
+        // Ctrl+C flushes type-ahead input (normal console behaviour), so wait for the prompt to return.
+        thread::sleep(Duration::from_millis(1500));
+        s.poll_output();
+        s.write(b"echo after_interrupt\r");
+        assert!(wait_for(&mut s, "after_interrupt", Duration::from_secs(30)), "{}", s.screen_text());
+        assert!(s.is_running());
+        s.kill();
+    }
+}

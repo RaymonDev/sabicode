@@ -1,0 +1,234 @@
+# SabiCode Codebase Map (`map.md`)
+
+> **Purpose of this file:** This is the living master reference map of **SabiCode**—a native Rust + GPUI rewrite of Visual Studio Code (`1.148.0`). It is updated at the completion of every phase so that whenever you need to locate, modify, debug, or extend any subsystem, algorithm, UI widget, theme token, font, or keyboard shortcut, you can read this file and know immediately where it lives and which `reference/vscode/src/vs/...` file it rewrites.
+
+---
+
+## 1. Workspace & Repository Layout (Updated through Phase 4)
+
+```text
+SabiCode/
+├── Cargo.toml                          # Rust workspace root (11 crates; default-members = ["crates/sabicode"])
+├── .gitignore                          # Excludes /target/, *.rs.bk, *.sabicode-tmp
+├── map.md                              # THIS FILE: Complete architectural & source code map of SabiCode
+├── README.md                           # Project overview, crate inventory, build & run instructions
+├── assets/                             # Extracted official VS Code fonts & SVG icons loaded by GPUI
+│   ├── fonts/
+│   │   ├── codicon.ttf                 # Official @vscode/codicons TrueType font (family: "codicon", 154,520 B)
+│   │   └── seti.ttf                    # Official VS Code Seti File Icon TrueType font (family: "seti", 56,592 B)
+│   └── icons/
+│       ├── vscode-icon.svg             # Official VS Code ribbon logo rendered in the 35px Titlebar (4,164 B)
+│       └── letterpress-dark.svg        # Official VS Code empty editor watermark logo (1,122 B)
+├── crates/
+│   ├── sabicode/                       # Main binary crate (`cargo run` / `cargo run -- --check`)
+│   │   ├── Cargo.toml
+│   │   └── src/main.rs
+│   ├── sabicode-core/                  # Core services: JSONC, Commands, ContextKeys, Config, Keybindings, FuzzyScorer
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── jsonc.rs                # Zero-dep JSON with Comments & trailing-comma stripper/parser
+│   │       ├── command.rs              # CommandRegistry & CommandDescriptor
+│   │       ├── context_key.rs          # ContextKeyService & recursive VS Code `when`-clause parser/evaluator
+│   │       ├── config.rs               # Layered ConfigurationService (Default -> User -> Workspace)
+│   │       ├── keybinding.rs           # KeybindingService with multi-chord support (e.g. Ctrl+K Ctrl+S)
+│   │       └── fuzzy.rs                # Direct port of VS Code's `fuzzyScorer.ts` (`score_fuzzy`, `score_item_fuzzy`)
+│   ├── sabicode-theme/                 # Color themes, Seti icon theme, Codicon codepoints, layout constants
+│   │   ├── Cargo.toml
+│   │   └── src/lib.rs
+│   ├── sabicode-buffer/                # Rope-backed TextBuffer, UTF-8 <-> UTF-16 Position, transactions, undo/redo
+│   │   ├── Cargo.toml
+│   │   └── src/lib.rs
+│   ├── sabicode-fs/                    # BOM/encoding detection, atomic file save, sorted tree & flattener
+│   │   ├── Cargo.toml
+│   │   └── src/lib.rs
+│   ├── sabicode-syntax/                # VS Code extension grammar scanner (70 languages), TextMate highlighting, folding
+│   │   ├── Cargo.toml
+│   │   └── src/lib.rs
+│   ├── sabicode-editor/                # EditorTab ViewModel: multi-cursor, Ctrl+D, auto-indent, comments, folding, find, gutter diff, completion/word helpers
+│   │   ├── Cargo.toml
+│   │   └── src/lib.rs
+│   ├── sabicode-search/                # Workspace file indexer, Quick Open fuzzy file search, regex search & replace
+│   │   ├── Cargo.toml
+│   │   └── src/lib.rs
+│   ├── sabicode-terminal/              # [Phase 3] Integrated Terminal Service, Shell profiles, ANSI VT100/SGR color parser
+│   │   ├── Cargo.toml
+│   │   └── src/lib.rs
+│   ├── sabicode-git/                   # [Phase 3] Native Git & Source Control Service, `GitStatusParser`, stage/unstage/commit, Quick Diff
+│   │   ├── Cargo.toml
+│   │   └── src/lib.rs
+│   ├── sabicode-lsp/                   # [Phase 4] LSP JSON-RPC 2.0 Framing, Symbol Indexing, Completions, Hover, Go-to-Definition, Diagnostics
+│   │   ├── Cargo.toml
+│   │   └── src/lib.rs
+│   └── sabicode-ui/                    # GPUI 1:1 VS Code Desktop Workbench UI
+│       ├── Cargo.toml
+│       └── src/lib.rs
+├── docs/
+│   ├── rust-rewrite-map.md             # 7-phase Rust rewrite blueprint
+│   └── strip-map.md                    # Reference VS Code stripping report (-71.1% files, -76.8% size, 2.69x faster)
+└── reference/vscode/                   # Stripped VS Code 1.148.0 reference baseline (branch `oxicode-stripped`)
+    ├── product.json                    # Configured with Dual Marketplace (`extensionsGallery` OpenVSX + `extensionsGalleryAlt` MS)
+    ├── extensions/                     # 77 built-in language, grammar, theme (`theme-defaults`, `theme-seti`), and git extensions
+    └── src/vs/                         # 3,506 TypeScript/CSS reference files (0 telemetry, 0 AI/chat bloat)
+```
+
+---
+
+## 2. Crate-by-Crate & Module-by-Module Reference
+
+### 2.1 `crates/sabicode` (Main Binary Crate)
+- **File:** `crates/sabicode/src/main.rs`
+- **VS Code Origin:** `reference/vscode/src/main.ts` & `src/vs/code/electron-main/app.ts`
+- **Responsibilities:**
+  1. Parses CLI arguments (`--check` / `--version` for headless verification, or optional `<workspace_path>`).
+  2. Initializes `ConfigurationService::new()`, `SyntaxRegistry::new()` (`70` grammars linked), `VsCodeTheme::load_from_file` (`dark_modern.json`: `152` colors, `65` TextMate rules), and `SetiIconTheme::load_from_file` (`vs-seti-icon-theme.json`).
+  3. Initializes `sabicode_search::index_workspace_files`, `sabicode_git::query_repository_state`, `sabicode_terminal::TerminalService`, `sabicode_lsp::LspIntelligenceEngine`, and launches the GPUI window via `sabicode_ui::run_workbench_app`.
+
+---
+
+### 2.2 `crates/sabicode-core` (Core Platform Services & Algorithms)
+- **`src/jsonc.rs`** (`src/vs/base/common/json.ts`): `strip_jsonc`, `parse_jsonc`
+- **`src/command.rs`** (`src/vs/platform/commands/common/commands.ts`): `CommandDescriptor`, `CommandRegistry`
+- **`src/context_key.rs`** (`src/vs/platform/contextkey/common/contextkey.ts`): `ContextValue`, `ContextKeyService`, recursive `when`-clause evaluator
+- **`src/config.rs`** (`src/vs/platform/configuration/common/configurationModels.ts`): `ConfigTarget`, `ConfigurationService` (`Workspace -> User -> Default`)
+- **`src/keybinding.rs`** (`src/vs/platform/keybinding/common/abstractKeybindingService.ts`): `Keystroke`, `KeyChord`, `KeybindingRule`, `KeymatchResult`, `KeybindingService`
+- **`src/fuzzy.rs`** (`src/vs/base/common/fuzzyScorer.ts`): `FuzzyMatchSpan`, `FuzzyScore`, `ItemFuzzyScore`, `score_fuzzy`, `score_item_fuzzy`, `positions_to_spans`
+
+---
+
+### 2.3 `crates/sabicode-theme` (Color Themes, Seti File Icons, Codicons & Layout Geometry)
+- **File:** `crates/sabicode-theme/src/lib.rs`
+- **VS Code Origins:** `colorThemeData.ts`, `dark_modern.json`, `vs-seti-icon-theme.json`, `codiconsLibrary.ts`, `layout.ts`
+- **Modules & Structs:**
+  - `vscode_layout`: Exact pixel constants (`TITLE_BAR_HEIGHT_PX = 35.0`, `WINDOW_CONTROL_WIDTH_PX = 46.0`, `ACTIVITY_BAR_WIDTH_PX = 48.0`, `DEFAULT_SIDEBAR_WIDTH_PX = 260.0`, `EDITOR_TAB_HEIGHT_PX = 35.0`, `BREADCRUMBS_HEIGHT_PX = 22.0`, `DEFAULT_PANEL_HEIGHT_PX = 185.0`, `STATUS_BAR_HEIGHT_PX = 22.0`, `LINE_NUMBER_GUTTER_WIDTH_PX = 64.0`, `MINIMAP_WIDTH_PX = 96.0`, `QUICK_INPUT_WIDTH_PX = 600.0`, `QUICK_INPUT_TOP_PX = 35.0`).
+  - `codicons`: Official Codicon codepoints from `codiconsLibrary.ts`, including symbol icons (`SYMBOL_FUNCTION` `\u{ea8c}`, `SYMBOL_STRUCT` `\u{ea91}`, `SYMBOL_ENUM` `\u{ea95}`, `SYMBOL_INTERFACE` `\u{eb61}`, `SYMBOL_FIELD` `\u{eb5f}`, `SYMBOL_VARIABLE` `\u{ea88}`, `SYMBOL_CONSTANT` `\u{eb5d}`, `SYMBOL_MODULE` `\u{ea8b}`, `SYMBOL_KEYWORD` `\u{eb62}`, `SYMBOL_SNIPPET` `\u{eb66}`, `INFO` `\u{ea74}`, `LIGHTBULB` `\u{ea61}`).
+  - `Rgba`, `VsCodeTheme`, `SetiIconTheme`, `FileIconGlyph`.
+
+---
+
+### 2.4 `crates/sabicode-buffer` (Rope Text Buffer & Transactions)
+- **File:** `crates/sabicode-buffer/src/lib.rs`
+- **VS Code Origin:** `src/vs/editor/common/model/pieceTreeTextBuffer/`
+- **Public API:** `LineEnding`, `Position`, `TextEdit`, `TextBuffer` (`from_text`, `position_to_char`, `char_to_position`, `apply_edits`, `undo`, `redo`).
+
+---
+
+### 2.5 `crates/sabicode-fs` (Filesystem, Encoding Detection & Explorer Tree)
+- **File:** `crates/sabicode-fs/src/lib.rs`
+- **VS Code Origin:** `diskFileSystemProvider.ts` & `explorerViewer.ts`
+- **Public API:** `TextEncoding`, `DecodedFile`, `read_text_file`, `write_text_file_atomic`, `FileEntry`, `list_directory_sorted`, `TreeRow`, `build_visible_tree_rows`.
+
+---
+
+### 2.6 `crates/sabicode-syntax` (Grammar Discovery, TextMate Highlighting & Folding)
+- **File:** `crates/sabicode-syntax/src/lib.rs`
+- **VS Code Origin:** `TMGrammarFactory.ts` & `indentRangeProvider.ts`
+- **Public API:** `LanguageInfo`, `SyntaxRegistry`, `HighlightSpan`, `highlight_line`, `FoldRegion`, `compute_fold_regions`.
+
+---
+
+### 2.7 `crates/sabicode-editor` (Headless Editor ViewModel, Multi-Cursor, Quick Diff & Completion Helpers)
+- **File:** `crates/sabicode-editor/src/lib.rs`
+- **VS Code Origin:** `viewModelImpl.ts`, `multicursor.ts`, `dirtydiffDecorator.ts`, `suggestController.ts`
+- **Key `EditorTab` Methods:**
+  - Editing & navigation: `insert_text`, `backspace`, `insert_newline_auto_indent`, `move_{left,right,up,down}`, `reveal_line_column`, `add_cursor_next_occurrence` (`Ctrl+D`), `toggle_line_comment` (`Ctrl+/`), `toggle_fold_at_line`, `find_next`.
+  - Phase 3 Quick Diff: `git_head_text: Option<String>` -> `VisibleLine.gutter_diff: Option<GutterDiffKind>`.
+  - Phase 4 LSP Helpers: `word_at_primary_cursor(&self)`, `prefix_at_primary_cursor(&self)`, `accept_completion(&mut self, insert_text: &str)`.
+
+---
+
+### 2.8 `crates/sabicode-search` (Workspace File Indexer, Quick Open & Multi-File Search/Replace)
+- **File:** `crates/sabicode-search/src/lib.rs`
+- **VS Code Origins:** `src/vs/workbench/services/search/common/{search.ts,replace.ts}`
+- **Public API:** `PatternInfo`, `TextSearchQuery`, `LineSearchMatch`, `FileSearchMatch`, `WorkspaceSearchResult`, `WorkspaceFileEntry`, `QuickOpenFileMatch`, `index_workspace_files`, `quick_open_files`, `search_workspace`, `replace_in_file`, `replace_all_in_workspace`.
+
+---
+
+### 2.9 `crates/sabicode-terminal` (Integrated Terminal Service & ANSI VT100/SGR Parser — Phase 3)
+- **File:** `crates/sabicode-terminal/src/lib.rs`
+- **VS Code Origins:** `src/vs/platform/terminal/common/terminal.ts` & `terminalColorRegistry.ts`
+- **Public API:** `VSCODE_DARK_ANSI_PALETTE`, `ShellProfile`, `TerminalSpan`, `TerminalLine`, `parse_ansi_line`, `TerminalSession`, `TerminalService`.
+
+---
+
+### 2.10 `crates/sabicode-git` (Native Git & Source Control Service — Phase 3)
+- **File:** `crates/sabicode-git/src/lib.rs`
+- **VS Code Origins:** `extensions/git/src/{git.ts,repository.ts,quickDiffProvider.ts}` & `dirtydiffDecorator.ts`
+- **Public API:** `GitFileStatus`, `RawGitStatusEntry`, `parse_git_status_z`, `GitResourceItem`, `GitRepositoryState`, `GutterDiffKind`, `query_repository_state`, `git_stage_file`, `git_stage_all`, `git_unstage_file`, `git_unstage_all`, `git_discard_file`, `git_commit`, `git_show_head_file`, `compute_gutter_diff_markers`.
+
+---
+
+### 2.11 `crates/sabicode-lsp` (Native LSP Framing & Code Intelligence Engine — Phase 4)
+- **File:** `crates/sabicode-lsp/src/lib.rs`
+- **VS Code Origins:**
+  - `reference/vscode/src/vs/editor/common/languages.ts` (`CompletionItemKind`, `CompletionItemKinds.toIcon`, `SymbolKind`)
+  - `reference/vscode/src/vs/editor/contrib/symbolIcons/browser/symbolIcons.ts` (`SYMBOL_ICON_*_FOREGROUND` Dark Modern colors: `#B180D7` fn/method, `#EE9D28` struct/enum, `#75BEFF` trait/field/variable, `#CCCCCC` const/mod/keyword)
+  - `reference/vscode/src/vs/platform/markers/common/markers.ts` (`MarkerSeverity`, `IMarkerData`)
+- **Public API:**
+  - **JSON-RPC 2.0 LSP Framing:** `encode_lsp_message`, `decode_lsp_messages`, `build_lsp_initialize_request` (`Content-Length: <N>\r\n\r\n<JSON>`).
+  - **Symbols, Completions, Hover & Diagnostics Types:** `SymbolKind`, `DiagnosticSeverity`, `DiagnosticMarker`, `WorkspaceSymbol`, `CompletionItem`, `HoverInfo`.
+  - **Intelligence Engine (`LspIntelligenceEngine`):**
+    - `extract_document_symbols(file_path, relative_path, text)` (parses `fn`, `struct`, `enum`, `trait`, `const`, `mod`, `function`, `class`, `interface` + leading `///` / `//!` doc comments).
+    - `compute_completions(prefix, current_file_text, limit)` (fuzzy-ranked workspace symbols + local identifiers + language keywords).
+    - `find_definition(symbol_name)` (`F12` Go-to-Definition).
+    - `compute_hover(symbol_name)` (`Alt+H` Hover Documentation card).
+    - `analyze_file_diagnostics(file_path, relative_path, text)` & `error_and_warning_counts()`.
+
+---
+
+### 2.12 `crates/sabicode-ui` (1:1 GPUI VS Code Desktop Workbench UI)
+- **File:** `crates/sabicode-ui/src/lib.rs`
+- **Central Struct:** `pub struct SabiWorkbench`
+- **Entry Point:** `pub fn run_workbench_app(workspace_root, theme, seti_icons, syntax_registry)`
+
+#### Complete Map of UI Regions in `crates/sabicode-ui/src/lib.rs`:
+
+| Workbench Region | Method in `crates/sabicode-ui/src/lib.rs` | VS Code CSS & TS Origin in `reference/vscode/src/vs/` | Key Dimensions, Colors & Behavior |
+| :--- | :--- | :--- | :--- |
+| **1. Custom 35px Titlebar** | `Render::render` section 1 | `titlebarpart.css`, `menubarControl.css`, `commandCenterControl.ts` | `35px` height, `#181818` bg. Left: `vscode-icon.svg` + Menubar. Center: nav arrows + `420x22px` Command Center pill. Right: layout toggles + `3 x 46px` Windows caption controls. |
+| **2a. 48px Activity Bar + SCM Badge** | `Render::render` section 2a | `activitybarpart.css`, `activityaction.css` | `48px` width, `24px` `"codicon"` icons, `2px solid #0078D4` active left border, live `#0078D4` changes count badge on Source Control icon. |
+| **2b. 260px Sidebar — Explorer + Interactive `OUTLINE` (Phase 4)** | `Render::render` section 2b | `explorerviewlet.css`, `outlinePane.ts` | File tree (`22px` rows, Seti file icons) + interactive collapsible **`OUTLINE`** pane at the bottom displaying live document symbols (`fn`, `struct`, `enum`, `trait`, `const`) with authentic Dark Modern symbol icon colors; clicking any symbol jumps to its line. |
+| **2b. 260px Sidebar — Search & Replace Viewlet** | `SabiWorkbench::render_search_viewlet` | `searchview.css`, `searchView.ts` | `18px` toggle-replace button, `26px` Search input with `Aa`/`ab`/`.*` toggles, Replace input + Replace All button, expandable `FileSearchMatch` & clickable `LineSearchMatch` rows. |
+| **2b. 260px Sidebar — Source Control Viewlet** | `SabiWorkbench::render_scm_viewlet` | `scm.css`, `extensions/git/src/repository.ts` | `28px` Commit Message box, `#0078D4` Commit button, **STAGED CHANGES** & **CHANGES** groups with Stage (`+`), Unstage (`-`), Discard (`\u{eae2}`), and colored status letters (`M`/`U`/`A`/`D`). |
+| **2b. 260px Sidebar — Extensions Viewlet** | `Render::render` section 2b | `extensionsViewlet.css` | Marketplace search box, dual OpenVSX + Microsoft Marketplace status, 77 built-in extensions summary. |
+| **2c. Editor Group(s), Gutter Quick Diff, Suggest Widget & Hover Card (Phase 4)** | `SabiWorkbench::render_editor_group` | `editorgroupview.css`, `findWidget.css`, `suggest.css`, `hover.css`, `dirtydiffDecorator.ts` | Side-by-side Split Editor Groups, `35px` Tabs, `22px` Breadcrumbs, `Ctrl+F` Find Widget, `64px` Gutter with fold chevrons + `3px` Quick Diff bars, `96px` Minimap, Empty Editor Watermark (`letterpress-dark.svg`), **Floating `430px` Suggest/Autocomplete Widget (`Ctrl+Space`)**, and **Floating `460px` Hover Documentation Card (`Alt+H`)** with clickable `"Go to Definition (F12)"`. |
+| **Bottom 185px Panel — Interactive Terminal & `PROBLEMS` Panel (Phase 4)** | `render_terminal_panel` + `render_problems_panel` | `panelpart.css`, `terminal.css`, `markers.css` | `35px` panel header (`PROBLEMS`, `OUTPUT`, `DEBUG CONSOLE`, `TERMINAL`, `PORTS`). `TERMINAL` renders ANSI-colored scrollback, live shell prompt, and multi-session tab list. `PROBLEMS` renders `DiagnosticMarker` rows with severity Codicons (`\u{ea87}` `#F14C4C`, `\u{ea6c}` `#CCA700`, `\u{ea74}` `#3794FF`) that jump to file/line on click. |
+| **3. 22px Status Bar** | `Render::render` section 3 | `statusbarpart.css` | Left: `34px` `#0078D4` Remote indicator, live Git branch (`main*`), Sync, live **Error & Warning counters** from `sabicode-lsp` (click opens `PROBLEMS`), status notifications. Right: `Ln/Col`, `Spaces: 4`, encoding, EOL, language, Bell. |
+| **4. Floating 600px Quick Input Modal (`Ctrl+P` / `>` / `@`)** | `SabiWorkbench::render_quick_input_modal` | `quickInput.css`, `quickInputController.ts` | Supports **File Quick Open (`Ctrl+P`)**, **Command Palette (`>` / `Ctrl+Shift+P` / `F1`)**, and **Go to Symbol in Editor (`@` / `Ctrl+Shift+O`)** with colored symbol Codicons! |
+
+---
+
+## 3. Keyboard Shortcuts & Command Routing Map
+
+| Shortcut | VS Code Command ID | Handler Method in `SabiWorkbench` / `EditorTab` | Action |
+| :--- | :--- | :--- | :--- |
+| `Ctrl+P` | `workbench.action.quickOpen` | `SabiWorkbench::open_quick_input(false)` | Opens Quick Input in File Quick Open mode. |
+| `Ctrl+Shift+P` / `F1` | `workbench.action.showCommands` | `SabiWorkbench::open_quick_input(true)` | Opens Quick Input in Command Palette (`>`) mode. |
+| `Ctrl+Shift+O` | `workbench.action.gotoSymbol` | `execute_palette_command("workbench.action.gotoSymbol")` | Opens Quick Input in Document Symbol (`@`) mode. |
+| `F12` | `editor.action.revealDefinition` | `SabiWorkbench::trigger_go_to_definition()` | Jumps to the workspace definition of the symbol under the primary cursor. |
+| `Ctrl+Space` | `editor.action.triggerSuggest` | `SabiWorkbench::trigger_suggest()` | Opens the floating 430px Suggest / Autocomplete widget (`Up`/`Down` navigate, `Tab`/`Enter` accept). |
+| `Alt+H` | `editor.action.showHover` | `SabiWorkbench::trigger_hover()` | Toggles the floating 460px Hover Documentation card for the symbol under the primary cursor. |
+| `Ctrl+Shift+M` | `workbench.actions.view.problems` | `active_panel_tab = PanelTab::Problems` | Opens and focuses the bottom **PROBLEMS** panel. |
+| `Ctrl+Shift+F` / `Ctrl+Shift+H` | `workbench.action.{find,replace}InFiles` | `active_activity = ActivityView::Search` | Opens Search / Replace sidebar viewlet. |
+| `Ctrl+Shift+G` / `Ctrl+Enter` | `workbench.view.scm` / `git.commit` | `active_activity = ActivityView::SourceControl` / `commit_staged_git_changes()` | Opens Source Control viewlet or commits staged changes. |
+| `Ctrl+Shift+\`` | `workbench.action.terminal.new` | `TerminalService::create_terminal` | Spawns a new Integrated Terminal tab. |
+| `Ctrl+\` | `workbench.action.splitEditor` | `SabiWorkbench::split_editor_right()` | Splits the active tab into a side-by-side right Editor Group. |
+| `Ctrl+B` / `Ctrl+J` / `Ctrl+\`` | `toggleSidebarVisibility` / `togglePanel` | `sidebar_visible` / `panel_visible` | Toggles Primary Sidebar or Bottom Panel. |
+| `Ctrl+F` / `Ctrl+S` / `Ctrl+Z` / `Ctrl+Y` / `Ctrl+D` / `Ctrl+/` | Editor commands | `EditorTab::*` | Find, Save (+ Git refresh), Undo, Redo, Multi-Cursor Next Occurrence, Toggle Line Comment. |
+| `Escape` | Close overlays | `SabiWorkbench::handle_keystroke` | Dismisses Suggest Widget, Hover Card, Quick Input, or Find Widget in priority order. |
+
+---
+
+## 4. Reference VS Code Baseline Map (`reference/vscode`)
+
+| Subsystem | Reference Path in `reference/vscode/` | SabiCode Target Crate | Status |
+| :--- | :--- | :--- | :--- |
+| **DI, Commands, ContextKeys, Config, Keybindings, FuzzyScorer** | `src/vs/platform/...`, `src/vs/base/common/fuzzyScorer.ts` | `crates/sabicode-core` | **Completed (Phase 0 & 2)** |
+| **Color Themes, Seti File Icons, Codicons & Layout Geometry** | `extensions/theme-defaults`, `extensions/theme-seti`, `codiconsLibrary.ts`, `layout.ts` | `crates/sabicode-theme` | **Completed (Phase 0 & 1)** |
+| **TextBuffer, Filesystem, TextMate Grammars & Code Editor** | `src/vs/editor/...`, `src/vs/platform/files/` | `crates/sabicode-{buffer,fs,syntax,editor}` | **Completed (Phase 1 & 2)** |
+| **Workspace Search, Replace & Quick Open** | `src/vs/workbench/services/search/`, `src/vs/platform/quickinput/` | `crates/sabicode-search` + `crates/sabicode-ui` | **Completed (Phase 2)** |
+| **Integrated Terminal & Native Git / Source Control** | `src/vs/platform/terminal/`, `extensions/git/src/`, `src/vs/workbench/contrib/scm/` | `crates/sabicode-{terminal,git}` + `crates/sabicode-ui` | **Completed (Phase 3)** |
+| **Native LSP & Code Intelligence (Suggest, Hover, F12, Outline, Problems)** | `src/vs/editor/common/languages.ts`, `src/vs/editor/contrib/{suggest,hover,symbolIcons}/`, `src/vs/platform/markers/` | `crates/sabicode-lsp` + `crates/sabicode-editor` + `crates/sabicode-ui` | **Completed (Phase 4)** |
+| **Dual Extension Store (OpenVSX + MS Marketplace)** | `src/vs/platform/extensionManagement/common/{extensionGalleryService.ts,extensionGalleryManifestService.ts}`, `product.json` | `crates/sabicode-marketplace` | **Next (Phase 5)** |
+| **VS Code Extension Host Sidecar (`vscode.*` API)** | `src/vs/workbench/api/{common,node}/`, `src/vs/workbench/services/extensions/` | `crates/sabicode-exthost` | **Planned (Phase 6)** |
+| **Debug Adapter Protocol (DAP) & Task Runner** | `src/vs/workbench/contrib/{debug,tasks}/` | `crates/sabicode-dap`, `crates/sabicode-tasks` | **Planned (Phase 7)** |

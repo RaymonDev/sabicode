@@ -29,11 +29,7 @@
 
 ---
 
-## Why SabiCode
-
-錆 *sabi* is Japanese for rust, the language SabiCode is written in. It is also half of *wabi-sabi*, the
-aesthetic that finds beauty in simple, honest things and in the patina that use leaves on them. A *sabi*
-object is not old: it has been used, and it is better for it.
+## About SabiCode
 
 SabiCode is a port of VS Code (Code - OSS 1.148.0) to Rust: its subsystems are translated from the VS Code
 sources into a native application built on
@@ -47,33 +43,6 @@ already know. What changes is what runs underneath:
 - **Your extensions still work.** Themes, grammars, snippets and keybindings are read natively; extensions
   with code run in a small Node.js host that speaks the `vscode` API.
 
-## Principles
-
-Four ideas from Japanese aesthetics decide every design, product and engineering question.
-
-| | Principle | In SabiCode |
-| :-: | --- | --- |
-| 簡素 | **Kanso** · keep only what is essential | The interface steps back so the code can lead. No decorative badges, counters that ask for nothing, or color that means nothing. |
-| 渋い | **Shibui** · quiet beauty | Muted mineral pigments, never neon. One-pixel borders instead of shadows. No gradients, no celebration animations. |
-| 錆 | **Sabi** · patina as proof of use | Memory safety and no garbage collector, so the editor starts as fast in five years as it does today. Reliability is the aesthetic. |
-| 円相 | **Ensō** · the open circle | Open source and extensible. What is left open is completed by the community, through the same extensions VS Code uses. |
-
-The palette has no invented colors: every tone is a traditional Japanese pigment born from oxidation.
-Two themes ship with the editor, **Sumi** (墨, ink, the default) and **Washi** (和紙, paper).
-
-| Token | Pigment | Use |
-| --- | --- | --- |
-| ![](https://img.shields.io/badge/-%20%20%20%20-E07445?style=flat-square) `sabi` | Iron rust | Cursor, focus, the primary action. Used sparingly. |
-| ![](https://img.shields.io/badge/-%20%20%20%20-72B8A6?style=flat-square) `rokusho` | Copper verdigris | Strings, success, added lines |
-| ![](https://img.shields.io/badge/-%20%20%20%20-D9A848?style=flat-square) `odo` | Yellow ochre | Numbers, constants, warnings |
-| ![](https://img.shields.io/badge/-%20%20%20%20-8FA8D6?style=flat-square) `konjo` | Prussian blue | Functions, links |
-| ![](https://img.shields.io/badge/-%20%20%20%20-F08C7C?style=flat-square) `bengara` | Red iron oxide | Errors, deleted lines |
-| ![](https://img.shields.io/badge/-%20%20%20%20-D492AE?style=flat-square) `ebicha` | Maroon | Types, lifetimes |
-
-Type is set in [IBM Plex Sans](https://fonts.google.com/specimen/IBM+Plex+Sans) for the interface,
-[IBM Plex Mono](https://fonts.google.com/specimen/IBM+Plex+Mono) for code and
-[Shippori Mincho](https://fonts.google.com/specimen/Shippori+Mincho) for display.
-
 ## Benchmarks
 
 Startup and memory against the VS Code it is derived from, on the same machine, the same workspace and
@@ -86,42 +55,6 @@ fresh, empty profiles for both.
 | Working set, whole process tree | **202 MB** | 2,190 MB | 10.8× less |
 | Processes | **3** | 11 | |
 | Installed size | **33 MB** | 1,165 MB | 35× smaller |
-| Download | **10.8 MB** zip | | |
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#E07445"}}}}%%
-xychart-beta
-    title "Private memory after startup (MB, lower is better)"
-    x-axis ["SabiCode", "VS Code"]
-    y-axis "MB" 0 --> 1700
-    bar [204, 1603]
-```
-
-<details>
-<summary><b>Method</b></summary>
-
-- Intel Core i7-13620H, 32 GB RAM, Windows 11 Pro, on AC power. Release build of SabiCode; VS Code
-  1.147.0 (user setup).
-- Each editor is launched 7 times with fresh user-data and extensions folders, on the same workspace.
-  Reported values are medians.
-- Both editors are started the way a shortcut starts them (through the shell). *Time to window* is
-  measured from outside, from the moment Windows creates the process until it has a visible top-level
-  window. Memory is summed over the whole process tree 5 seconds later (VS Code: main, GPU, renderer,
-  extension host and utility processes; SabiCode: the editor and its integrated terminal's shell).
-- Inside SabiCode the window appears about 150 ms after `main` starts and the first frame is drawn about
-  20 ms later. Most of that time is the GPU device, the window and the system font collection; settings,
-  grammars and themes are read on another thread meanwhile. An idle editor sleeps until something
-  happens instead of polling.
-
-Run it yourself on Windows (VS Code must be installed):
-
-```powershell
-pwsh scripts/bench.ps1 -Runs 7
-```
-
-`SABICODE_BENCH=1` makes SabiCode print its own startup phases and exit, and
-`SABICODE_PERF_TRACE=1` prints frame and background-work timings every 5 seconds.
-</details>
 
 ## Features
 
@@ -298,13 +231,9 @@ packages; `.dmg` and `.AppImage` installers.
 
 Issues and pull requests are welcome. A few rules keep the project what it is:
 
-- **Port, don't guess.** Behavior is translated from the VS Code sources it replaces, not rewritten from
-  memory. Cite the file you ported.
 - **Rust first.** JavaScript is only for what must run inside the extension host.
 - **Measure.** Changes on the startup or typing path come with numbers (`SABICODE_BENCH`,
   `SABICODE_PERF_TRACE`), memory included.
-- **Follow the brand.** Colors come from theme keys, never literals; copy is calm, direct and free of
-  exclamation marks.
 
 ## License
 

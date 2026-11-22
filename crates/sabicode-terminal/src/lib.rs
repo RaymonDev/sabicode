@@ -596,9 +596,12 @@ impl TerminalSession {
                         if tx.send(buf[..n].to_vec()).is_err() {
                             break;
                         }
+                        sabicode_core::wake::wake();
                     }
                 }
             }
+            // The shell exited: let the workbench notice now, not on its next idle tick.
+            sabicode_core::wake::wake();
         });
 
         self.pty = Some(Pty {

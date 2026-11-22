@@ -17,6 +17,7 @@ sabicode-terminal.workspace = true
 sabicode-git.workspace = true
 sabicode-lsp.workspace = true
 serde_json.workspace = true
+futures.workspace = true
 sabicode-marketplace.workspace = true
 sabicode-exthost.workspace = true
 globset.workspace = true

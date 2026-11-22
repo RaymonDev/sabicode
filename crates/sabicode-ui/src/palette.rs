@@ -69,22 +69,38 @@ const KEYS: &[(u32, &str)] = &[
     (0x9E6A0366, "editor.findMatchHighlightBackground"),
 ];
 
-static COLORS: LazyLock<RwLock<Arc<HashMap<String, Rgba>>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct Palette {
+    /// Theme colors by key (`tk`).
+    by_key: HashMap<String, Rgba>,
+    /// Dark Modern literal -> theme color, resolved once per theme (`tc` / `tca` run hundreds of times a frame).
+    by_literal: HashMap<u32, Rgba>,
+}
+
+static COLORS: LazyLock<RwLock<Arc<Palette>>> = LazyLock::new(Default::default);
 
 /// Installs `theme` as the palette `tc` / `tk` resolve against. Called whenever the color theme changes.
 pub fn set_theme(theme: &VsCodeTheme) {
-    let map = theme
+    let by_key: HashMap<String, Rgba> = theme
         .colors
         .iter()
         .map(|(k, c)| (k.clone(), rgba(c.to_u32())))
         .collect();
+    let by_literal = KEYS
+        .iter()
+        .filter_map(|(hex, key)| by_key.get(*key).map(|c| (*hex, *c)))
+        .collect();
     if let Ok(mut w) = COLORS.write() {
-        *w = Arc::new(map);
+        *w = Arc::new(Palette { by_key, by_literal });
     }
 }
 
 fn lookup(key: &str) -> Option<Rgba> {
-    COLORS.read().ok()?.get(key).copied()
+    COLORS.read().ok()?.by_key.get(key).copied()
+}
+
+fn lookup_literal(hex: u32) -> Option<Rgba> {
+    COLORS.read().ok()?.by_literal.get(&hex).copied()
 }
 
 /// The theme color for `key`, or the `0xRRGGBB` fallback.
@@ -94,18 +110,12 @@ pub fn tk(key: &str, fallback: u32) -> Rgba {
 
 /// Theme color standing in for the Dark Modern literal `0xRRGGBB`.
 pub fn tc(hex: u32) -> Rgba {
-    KEYS.iter()
-        .find(|(h, _)| *h == hex)
-        .and_then(|(_, k)| lookup(k))
-        .unwrap_or_else(|| rgb(hex))
+    lookup_literal(hex).unwrap_or_else(|| rgb(hex))
 }
 
 /// Theme color standing in for the Dark Modern literal `0xRRGGBBAA`.
 pub fn tca(hex: u32) -> Rgba {
-    KEYS.iter()
-        .find(|(h, _)| *h == hex)
-        .and_then(|(_, k)| lookup(k))
-        .unwrap_or_else(|| rgba(hex))
+    lookup_literal(hex).unwrap_or_else(|| rgba(hex))
 }
 
 const ANSI_KEYS: [&str; 16] = [

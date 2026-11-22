@@ -15,9 +15,11 @@ use crate::{CompletionItem, DiagnosticMarker, DiagnosticSeverity, HoverInfo, Sym
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use sabicode_core::pipe::PipeWriter;
+use sabicode_core::wake::WakingSender;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -156,7 +158,7 @@ struct OpenDocument {
 pub struct LanguageClient {
     pub config: ServerConfig,
     child: Child,
-    writer: Arc<Mutex<ChildStdin>>,
+    writer: PipeWriter,
     next_id: Arc<AtomicU64>,
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
     initialized: Arc<AtomicBool>,
@@ -173,14 +175,14 @@ fn trace_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("SABICODE_LSP_TRACE").is_some())
 }
 
-fn write_message(writer: &Mutex<ChildStdin>, msg: &Value) -> std::io::Result<()> {
+/// Queues `msg` on the server's stdin (written by the pipe's own thread, so a busy server never blocks
+/// the caller).
+fn write_message(writer: &PipeWriter, msg: &Value) -> std::io::Result<()> {
     if trace_enabled() {
         eprintln!("[lsp ->] {msg}");
     }
-    let bytes = crate::encode_lsp_message(msg);
-    let mut w = writer.lock();
-    w.write_all(&bytes)?;
-    w.flush()
+    writer.write(crate::encode_lsp_message(msg));
+    Ok(())
 }
 
 /// Reads one `Content-Length` framed message.
@@ -694,7 +696,7 @@ impl LanguageClient {
         let client = Self {
             config,
             child,
-            writer: Arc::new(Mutex::new(stdin)),
+            writer: PipeWriter::new(stdin, "lsp"),
             next_id: Arc::new(AtomicU64::new(1)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             initialized: Arc::new(AtomicBool::new(false)),
@@ -805,7 +807,8 @@ impl LanguageClient {
     }
 
     fn spawn_reader(&self, stdout: std::process::ChildStdout, root: PathBuf, events: Sender<LspEvent>) {
-        let writer = Arc::clone(&self.writer);
+        let writer = self.writer.clone();
+        let events = WakingSender(events);
         let pending = Arc::clone(&self.pending);
         let initialized = Arc::clone(&self.initialized);
         let queued = Arc::clone(&self.queued);

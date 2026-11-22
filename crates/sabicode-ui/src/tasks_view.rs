@@ -30,8 +30,7 @@ impl SabiWorkbench {
     pub fn tasks_load_matchers(&mut self) {
         let mut reg = MatcherRegistry::with_defaults();
         for root in &self.ext.roots {
-            if let Ok(text) = fs::read_to_string(root.join("package.json"))
-                && let Ok(m) = sabicode_core::parse_jsonc::<serde_json::Value>(&text)
+            if let Some(m) = sabicode_core::manifest::read_manifest(root)
                 && m.pointer("/contributes/problemMatchers").is_some() | m.pointer("/contributes/problemPatterns").is_some()
             {
                 reg.add_contributions(&m);

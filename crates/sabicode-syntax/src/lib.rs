@@ -127,6 +127,53 @@ struct LanguageComments {
 
 /// Reads `comments.lineComment` from a `language-configuration.json`. VS Code accepts either a
 /// plain string or `{ "comment": "#", "noIndent": true }`.
+/// One extension's `contributes.grammars` (with the resolved path and whether it exists) and
+/// `contributes.languages` (with the line comment from its language configuration), read off-thread.
+struct PreparedExtension {
+    grammars: Vec<(ExtGrammar, PathBuf, bool)>,
+    languages: Vec<(ExtLanguage, Option<String>)>,
+}
+
+fn prepare_extension(root: &Path) -> Option<PreparedExtension> {
+    let manifest = sabicode_core::manifest::read_manifest(root)?;
+    let contrib = ExtPackageJson::deserialize(&*manifest).ok()?.contributes?;
+    let grammars = contrib
+        .grammars
+        .into_iter()
+        .filter_map(|g| {
+            let full = root.join(g.path.as_deref()?);
+            let exists = full.exists();
+            Some((g, full, exists))
+        })
+        .collect();
+    let languages = contrib
+        .languages
+        .into_iter()
+        .map(|l| {
+            let line_comment = l.configuration.as_deref().and_then(|rel| read_line_comment(&root.join(rel)));
+            (l, line_comment)
+        })
+        .collect();
+    Some(PreparedExtension { grammars, languages })
+}
+
+/// `items.iter().map(f)` on up to 8 scoped threads, results in input order.
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items.chunks(chunk).map(|c| s.spawn(move || c.iter().map(f).collect::<Vec<R>>())).collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
 fn read_line_comment(config_path: &Path) -> Option<String> {
     let raw = fs::read_to_string(config_path).ok()?;
     let cfg: LanguageConfiguration = parse_jsonc(&raw).ok()?;
@@ -165,6 +212,8 @@ struct ExtGrammar {
     inject_to: Vec<String>,
 }
 
+/// Cloning shares the compiled grammars until either copy registers new ones.
+#[derive(Clone)]
 pub struct SyntaxRegistry {
     by_ext: HashMap<String, LanguageInfo>,
     by_id: HashMap<String, LanguageInfo>,
@@ -250,25 +299,16 @@ impl SyntaxRegistry {
     /// (VS Code's `TMGrammarFactory` + `LanguagesRegistry`). With `override_existing` (user extensions,
     /// scanned after the built-ins) a grammar replaces an already registered one for the same scope.
     pub fn scan_extensions(&mut self, roots: impl IntoIterator<Item = PathBuf>, override_existing: bool) -> usize {
+        let roots: Vec<PathBuf> = roots.into_iter().collect();
+        // Reading each manifest and language configuration is file I/O plus JSON parsing: done on a few
+        // threads, then registered in the original order (so later extensions win exactly as before).
+        let prepared = parallel_map(&roots, |root| prepare_extension(root));
         let mut linked = 0;
 
-        for root in roots {
-            let pkg_path = root.join("package.json");
-            let Ok(raw) = fs::read_to_string(&pkg_path) else {
-                continue;
-            };
-            let Ok(pkg) = parse_jsonc::<ExtPackageJson>(&raw) else {
-                continue;
-            };
-            let Some(contrib) = pkg.contributes else {
-                continue;
-            };
-
+        for PreparedExtension { grammars, languages } in prepared.into_iter().flatten() {
             let mut grammar_for_lang: HashMap<String, (PathBuf, Option<String>)> = HashMap::new();
-            for g in contrib.grammars {
-                let Some(rel_path) = g.path else { continue };
-                let full = root.join(rel_path);
-                if !full.exists() {
+            for (g, full, exists) in grammars {
+                if !exists {
                     continue;
                 }
                 // Every grammar is registered by scope name, including embedded-only ones
@@ -289,16 +329,12 @@ impl SyntaxRegistry {
                 }
             }
 
-            for l in contrib.languages {
+            for (l, line_comment) in languages {
                 let Some(id) = l.id else { continue };
                 let (gpath, scope_name) = match grammar_for_lang.get(&id).cloned() {
                     Some((p, s)) => (Some(p), s),
                     None => (None, None),
                 };
-                let line_comment = l
-                    .configuration
-                    .as_deref()
-                    .and_then(|rel| read_line_comment(&root.join(rel)));
                 if let Some(existing) = self.by_id.get_mut(&id) {
                     if gpath.is_some() {
                         existing.grammar_path = gpath.clone();

@@ -87,6 +87,7 @@ fn main() {
     for e in load_settings(&config, &workspace_root) {
         eprintln!("settings: {e}");
     }
+    sabicode_ui::perf::phase("settings");
     let mut syntax_reg = SyntaxRegistry::new();
     let ext_dir = builtin_extensions_dir();
     let linked_grammars = ext_dir
@@ -94,11 +95,18 @@ fn main() {
         .map(|d| syntax_reg.scan_vscode_extensions_dir(d))
         .unwrap_or(0);
 
+    sabicode_ui::perf::phase("grammars");
     let wanted_theme = config
         .get_str("workbench.colorTheme")
         .unwrap_or_else(|| DEFAULT_COLOR_THEME.into());
-    let theme = load_color_theme(&wanted_theme);
+    // The default theme is compiled in (same file); others are looked up among the built-in extensions.
+    let theme = if wanted_theme == DEFAULT_COLOR_THEME {
+        sabicode_theme::VsCodeTheme::sabicode_sumi()
+    } else {
+        load_color_theme(&wanted_theme)
+    };
 
+    sabicode_ui::perf::phase("theme");
     let seti_icons = ext_dir
         .as_deref()
         .map(|d| d.join("theme-seti/icons/vs-seti-icon-theme.json"))
@@ -106,6 +114,7 @@ fn main() {
         .unwrap_or_default();
 
     if !headless_check {
+        sabicode_ui::perf::phase("icons");
         run_workbench_app(workspace_root, theme, seti_icons, Arc::new(syntax_reg), config);
         return;
     }

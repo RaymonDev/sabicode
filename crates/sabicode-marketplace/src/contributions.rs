@@ -13,9 +13,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-fn read_manifest(root: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(root.join("package.json")).ok()?;
-    sabicode_core::parse_jsonc(&raw).ok()
+fn read_manifest(root: &Path) -> Option<std::sync::Arc<Value>> {
+    sabicode_core::manifest::read_manifest(root)
 }
 
 /// `bindToCurrentPlatform`: the `win` / `mac` / `linux` key when present for this OS, else `key`.
@@ -90,10 +89,18 @@ pub struct Snippet {
     pub source: String,
 }
 
-/// Snippets per language id.
+/// Snippets per language id. Files are only located when extensions load; each language's files are
+/// parsed the first time snippets for it are requested (most languages are never edited in a session).
 #[derive(Debug, Clone, Default)]
 pub struct SnippetRegistry {
-    by_language: HashMap<String, Vec<Snippet>>,
+    by_language: HashMap<String, LanguageSnippets>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LanguageSnippets {
+    /// `(snippet file, extension folder)`; the folder gives the source name shown as completion detail.
+    files: Vec<(PathBuf, PathBuf)>,
+    parsed: std::sync::OnceLock<Vec<Snippet>>,
 }
 
 impl SnippetRegistry {
@@ -103,12 +110,6 @@ impl SnippetRegistry {
         for root in roots {
             let Some(pkg) = read_manifest(root) else { continue };
             let Some(list) = pkg.pointer("/contributes/snippets").and_then(Value::as_array) else { continue };
-            let nls = load_nls(root);
-            let name = pkg.get("displayName").and_then(Value::as_str).map(|d| localize(d, &nls));
-            let source = name
-                .filter(|n| !n.is_empty())
-                .or_else(|| pkg.get("name").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_default();
             for entry in list {
                 let (Some(path), langs) = (entry.get("path").and_then(Value::as_str), entry.get("language")) else {
                     continue;
@@ -118,9 +119,8 @@ impl SnippetRegistry {
                     Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
                     _ => continue,
                 };
-                let snippets = parse_snippet_file(&root.join(path), &source);
                 for l in langs {
-                    reg.by_language.entry(l).or_default().extend(snippets.iter().cloned());
+                    reg.by_language.entry(l).or_default().files.push((root.join(path), root.clone()));
                 }
             }
         }
@@ -128,16 +128,32 @@ impl SnippetRegistry {
     }
 
     pub fn for_language(&self, language_id: &str) -> &[Snippet] {
-        self.by_language.get(language_id).map_or(&[], Vec::as_slice)
+        self.by_language.get(language_id).map_or(&[], |l| {
+            l.parsed
+                .get_or_init(|| l.files.iter().flat_map(|(path, root)| parse_snippet_file(path, &snippet_source(root))).collect())
+                .as_slice()
+        })
     }
 
     pub fn len(&self) -> usize {
-        self.by_language.values().map(Vec::len).sum()
+        self.by_language.keys().map(|l| self.for_language(l).len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// The extension's display name (localized), or its `name`: the snippet's completion detail.
+fn snippet_source(root: &Path) -> String {
+    let Some(pkg) = read_manifest(root) else { return String::new() };
+    let nls = load_nls(root);
+    pkg.get("displayName")
+        .and_then(Value::as_str)
+        .map(|d| localize(d, &nls))
+        .filter(|n| !n.is_empty())
+        .or_else(|| pkg.get("name").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// Parses a `.json` / `.code-snippets` file: `{ name: { prefix, body, description } }`, also the nested

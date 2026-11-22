@@ -419,6 +419,7 @@ fn serve(shared: &Rc<RefCell<Shared>>, own: u64, req: &Request<Vec<u8>>) -> Resp
 
 fn on_ipc(shared: &Rc<RefCell<Shared>>, handle: u64, body: &str) {
     let Ok(v) = serde_json::from_str::<Value>(body) else { return };
+    sabicode_core::wake::wake();
     let data = v.get("data").cloned().unwrap_or(Value::Null);
     let mut s = shared.borrow_mut();
     match v.get("type").and_then(Value::as_str) {

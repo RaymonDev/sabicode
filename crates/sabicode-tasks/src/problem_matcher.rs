@@ -32,10 +32,29 @@ impl Severity {
     }
 }
 
+/// A pattern's regex, compiled on first use: every built-in and contributed matcher is registered when
+/// extensions load, but only the ones a task actually uses ever run. Clones share the compiled regex.
+#[derive(Debug, Clone)]
+pub struct LazyRegex {
+    source: String,
+    compiled: std::sync::Arc<std::sync::OnceLock<Option<Regex>>>,
+}
+
+impl LazyRegex {
+    fn new(js_source: &str) -> Self {
+        Self { source: js_to_rust_regex(js_source), compiled: Default::default() }
+    }
+
+    /// The compiled regex (`None` if the source is not a valid regex).
+    pub fn get(&self) -> Option<&Regex> {
+        self.compiled.get_or_init(|| Regex::new(&self.source).ok()).as_ref()
+    }
+}
+
 /// One `IProblemPattern` (group indexes are 1-based capture groups; 0 = unused).
 #[derive(Debug, Clone)]
 pub struct ProblemPattern {
-    pub regexp: Regex,
+    pub regexp: LazyRegex,
     pub file: usize,
     pub location: usize,
     pub line: usize,
@@ -127,16 +146,12 @@ fn js_to_rust_regex(src: &str) -> String {
     out
 }
 
-fn compile(src: &str) -> Option<Regex> {
-    Regex::new(&js_to_rust_regex(src)).ok()
-}
-
 fn idx(v: &Value, k: &str) -> usize {
     v.get(k).and_then(Value::as_u64).unwrap_or(0) as usize
 }
 
 fn parse_pattern(v: &Value) -> Option<ProblemPattern> {
-    let regexp = compile(v.get("regexp")?.as_str()?)?;
+    let regexp = LazyRegex::new(v.get("regexp")?.as_str()?);
     let has_location = v.get("location").is_some();
     let kind_file = v.get("kind").and_then(Value::as_str) == Some("file");
     Some(ProblemPattern {
@@ -377,7 +392,7 @@ impl ProblemMatcher {
             let mut data = Data::default();
             let mut ok = true;
             for k in 0..fixed {
-                match lines.get(i + k).and_then(|l| self.patterns[k].regexp.captures(l).ok().flatten()) {
+                match lines.get(i + k).and_then(|l| self.patterns[k].regexp.get().and_then(|r| r.captures(l).ok().flatten())) {
                     Some(c) => fill(&mut data, &self.patterns[k], &c),
                     None => {
                         ok = false;
@@ -397,7 +412,7 @@ impl ProblemMatcher {
             // `loop`: every following line matching the last pattern is one problem.
             let mut j = i + fixed;
             let last = &self.patterns[n - 1];
-            while let Some(c) = lines.get(j).and_then(|l| last.regexp.captures(l).ok().flatten()) {
+            while let Some(c) = lines.get(j).and_then(|l| last.regexp.get().and_then(|r| r.captures(l).ok().flatten())) {
                 let mut d = data.clone();
                 fill(&mut d, last, &c);
                 out.extend(self.problem(&d, workspace));

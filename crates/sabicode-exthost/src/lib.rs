@@ -7,12 +7,13 @@
 //! `localProcessExtensionHost.ts`).
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use sabicode_core::pipe::PipeWriter;
+use sabicode_core::wake::WakingSender;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, channel};
 
 /// An extension to load in the host (`IExtensionDescription` subset).
 #[derive(Debug, Clone)]
@@ -93,7 +94,7 @@ pub struct HostInit {
 
 pub struct ExtensionHost {
     child: Child,
-    writer: Arc<Mutex<ChildStdin>>,
+    writer: PipeWriter,
     rx: Receiver<HostMessage>,
     next_id: AtomicU64,
 }
@@ -132,8 +133,9 @@ impl ExtensionHost {
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr = child.stderr.take().ok_or("no stderr")?;
         let (tx, rx) = channel();
+        let tx = WakingSender(tx);
         spawn_reader(stdout, tx.clone());
-        let err_tx: Sender<HostMessage> = tx;
+        let err_tx = tx;
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 let _ = err_tx.send(HostMessage::Notify {
@@ -144,7 +146,7 @@ impl ExtensionHost {
         });
         let host = Self {
             child,
-            writer: Arc::new(Mutex::new(stdin)),
+            writer: PipeWriter::new(stdin, "exthost"),
             rx,
             next_id: AtomicU64::new(1),
         };
@@ -170,10 +172,10 @@ impl ExtensionHost {
         if trace_enabled() {
             eprintln!("[exthost ->] {msg}");
         }
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = writeln!(w, "{msg}");
-            let _ = w.flush();
-        }
+        // Node reads stdin only between JS tasks; the pipe thread keeps a busy host from blocking the UI.
+        let mut line = msg.to_string();
+        line.push('\n');
+        self.writer.write(line.into_bytes());
     }
 
     pub fn notify(&self, method: &str, params: Value) {
@@ -237,7 +239,7 @@ fn fxhash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
-fn spawn_reader(stdout: std::process::ChildStdout, tx: Sender<HostMessage>) {
+fn spawn_reader(stdout: std::process::ChildStdout, tx: WakingSender<HostMessage>) {
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if trace_enabled() {

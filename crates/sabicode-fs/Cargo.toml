@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+sabicode-core.workspace = true
 encoding_rs.workspace = true
 serde.workspace = true
 thiserror.workspace = true

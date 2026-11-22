@@ -306,6 +306,8 @@ pub struct SabiWorkbench {
     pub tree_rows: Vec<TreeRow>,
     pub indexed_files: Vec<WorkspaceFileEntry>,
     pub syntax_registry: Arc<SyntaxRegistry>,
+    /// Built-in languages and grammars as scanned at startup; extension reloads start from a copy.
+    builtin_syntax: Arc<SyntaxRegistry>,
     pub theme: VsCodeTheme,
     /// Extension Store state (Phase 5): gallery search, installed extensions, details editor.
     pub ext: extensions_view::ExtensionsState,
@@ -640,14 +642,34 @@ impl SabiWorkbench {
         let context_keys = ContextKeyService::new();
         let lsp = LspManager::new(&workspace_root);
 
-        // Pump background terminal output into the view (~30 fps) so commands never block the UI thread.
+        // Pump background work (terminal output, language servers, extension host, debug adapter, tasks, file
+        // watcher, webviews) into the view so it never blocks the UI thread. It ticks at ~30 fps while anything
+        // is happening and for `PUMP_LINGER` after the last frame (debounces such as hover / inlay requests are
+        // shorter than that); an idle editor sleeps until a worker thread signals new output
+        // (`sabicode_core::wake`) or `PUMP_IDLE_TICK` passes, instead of waking 30 times a second.
+        const PUMP_TICK: std::time::Duration = std::time::Duration::from_millis(33);
+        const PUMP_LINGER: std::time::Duration = std::time::Duration::from_secs(3);
+        const PUMP_IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+        let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded::<()>();
+        sabicode_core::wake::set_waker(move || {
+            let _ = wake_tx.unbounded_send(());
+        });
         cx.spawn(async move |this, cx| {
+            let mut busy_until = std::time::Instant::now() + PUMP_LINGER;
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(33))
-                    .await;
+                let now = std::time::Instant::now();
+                if now < busy_until || perf::since_render() < PUMP_LINGER {
+                    cx.background_executor().timer(PUMP_TICK).await;
+                } else {
+                    let timer = std::pin::pin!(cx.background_executor().timer(PUMP_IDLE_TICK));
+                    let woken = std::pin::pin!(futures::StreamExt::next(&mut wake_rx));
+                    futures::future::select(woken, timer).await;
+                }
+                sabicode_core::wake::take();
+                while wake_rx.try_recv().is_ok() {}
                 // Webviews are created between updates: creating a WebView2 runs a nested message loop.
                 if let Ok(Some((parent, pending))) = this.update(cx, |wb: &mut SabiWorkbench, _| wb.webview_take_pending()) {
+                    busy_until = std::time::Instant::now() + PUMP_LINGER;
                     for p in pending {
                         match sabicode_webview::build(p, &parent) {
                             Ok((handle, webview)) => {
@@ -665,6 +687,7 @@ impl SabiWorkbench {
                     }
                 }
                 let alive = this.update(cx, |wb: &mut SabiWorkbench, cx| {
+                    let _span = perf::span(false);
                     wb.wv.host.borrow_mut().end_frame();
                     let (changed, _) = wb.terminal_service.poll_all();
                     // Commands run in the terminal may create/delete/modify files (`cargo new`, `git checkout`):
@@ -696,9 +719,23 @@ impl SabiWorkbench {
                     if changed || tokenizing || lsp_changed {
                         cx.notify();
                     }
+                    // Work in flight that is timed rather than signalled keeps the pump at full rate.
+                    changed
+                        || tokenizing
+                        || lsp_changed
+                        || wb.terminal_dirty_since.is_some()
+                        || wb.fs_dirty_since.is_some()
+                        || wb.refresh_requested
+                        || wb.git_refresh_requested
+                        || !wb.tasks.running.is_empty()
+                        || wb.dbg.session.is_some()
+                        || !wb.wv.pending_custom.is_empty()
+                        || wb.lang.x.inline_due.is_some()
                 });
-                if alive.is_err() {
-                    break;
+                match alive {
+                    Err(_) => break,
+                    Ok(true) => busy_until = std::time::Instant::now() + PUMP_LINGER,
+                    Ok(false) => {}
                 }
             }
         })
@@ -706,12 +743,14 @@ impl SabiWorkbench {
 
         let workspace_root_for_watch = workspace_root.clone();
         palette::set_theme(&theme);
+        perf::phase("workbench_init");
         let mut wb = Self {
             focus_handle: cx.focus_handle(),
             workspace_root,
             expanded_dirs,
             tree_rows,
             indexed_files,
+            builtin_syntax: Arc::clone(&syntax_registry),
             syntax_registry,
             color_theme_setting: config.get_str("workbench.colorTheme").unwrap_or_else(|| sabicode_theme::DEFAULT_COLOR_THEME.into()),
             theme,
@@ -781,7 +820,9 @@ impl SabiWorkbench {
             wv: Default::default(),
         };
         // Installed extensions: themes, grammars, snippets, keybindings and setting defaults.
+        perf::phase("workbench_fields");
         wb.reload_extension_contributions();
+        perf::phase("contributions");
         wb.debug_init();
         wb
     }
@@ -4929,6 +4970,9 @@ impl SabiWorkbench {
 
 impl Render for SabiWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _span = perf::span(true);
+        let _first = perf::first_render();
+        perf::note_render();
         self.webview_begin_frame(window);
         if perf::first_frame().is_none() {
             perf::mark_frame();
@@ -6242,7 +6286,9 @@ pub fn run_workbench_app(
             // Register official VS Code `codicon.ttf` and `seti.ttf` fonts in DirectWrite
             let mut fonts = vec![Cow::Borrowed(CODICON_TTF), Cow::Borrowed(SETI_TTF)];
             fonts.extend(BRAND_FONTS.iter().map(|f| Cow::Borrowed(*f)));
+            perf::phase("app");
             let _ = cx.text_system().add_fonts(fonts);
+            perf::phase("fonts");
 
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             let ws = workspace_root.clone();
@@ -6262,6 +6308,7 @@ pub fn run_workbench_app(
                     move |_, cx| cx.new(|cx| SabiWorkbench::new(ws, th, si, sr, cfg, cx)),
                 )
                 .expect("open SabiCode GPUI window");
+            perf::phase("window");
 
             let view = window.update(cx, |_, _, cx| cx.entity()).unwrap();
             cx.observe_keystrokes(move |ev, _, cx| {

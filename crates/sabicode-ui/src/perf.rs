@@ -3,11 +3,38 @@
 //! rendered frame and the process working set. `SABICODE_BENCH=1` prints them and exits after 3 seconds
 //! (used by `scripts/bench.ps1` and `cargo run -p xtask -- bench`).
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 static FIRST_FRAME: OnceLock<Duration> = OnceLock::new();
+static FIRST_RENDER: OnceLock<Duration> = OnceLock::new();
+
+/// Measures the first `render` call (building the first frame's element tree).
+pub struct FirstRender(Option<Instant>);
+
+pub fn first_render() -> FirstRender {
+    FirstRender(FIRST_RENDER.get().is_none().then(Instant::now))
+}
+
+impl Drop for FirstRender {
+    fn drop(&mut self) {
+        if let Some(start) = self.0 {
+            let _ = FIRST_RENDER.set(start.elapsed());
+        }
+    }
+}
+static PHASES: Mutex<Vec<(&'static str, Duration)>> = Mutex::new(Vec::new());
+
+/// Records that startup phase `name` ended now (VS Code's `perf.mark`), reported as `name=<ms since start>`.
+pub fn phase(name: &'static str) {
+    if FIRST_FRAME.get().is_some() {
+        return; // startup only
+    }
+    if let (Some(start), Ok(mut p)) = (PROCESS_START.get(), PHASES.lock()) {
+        p.push((name, start.elapsed()));
+    }
+}
 
 /// Call first thing in `main`.
 pub fn mark_process_start() {
@@ -25,6 +52,82 @@ pub fn mark_frame() {
 
 pub fn first_frame() -> Option<Duration> {
     FIRST_FRAME.get().copied()
+}
+
+/// Runtime counters for `SABICODE_PERF_TRACE=1`: renders and background-pump ticks with their time,
+/// printed to stderr every 5 s (idle CPU and frame cost investigations).
+pub struct Trace {
+    renders: u32,
+    render_time: Duration,
+    max_render: Duration,
+    ticks: u32,
+    tick_time: Duration,
+    since: Option<Instant>,
+}
+
+static TRACE: Mutex<Trace> = Mutex::new(Trace {
+    renders: 0,
+    render_time: Duration::ZERO,
+    max_render: Duration::ZERO,
+    ticks: 0,
+    tick_time: Duration::ZERO,
+    since: None,
+});
+static TRACE_ON: OnceLock<bool> = OnceLock::new();
+
+pub fn trace_on() -> bool {
+    *TRACE_ON.get_or_init(|| std::env::var_os("SABICODE_PERF_TRACE").is_some())
+}
+
+/// Measures the scope it lives in as one render (`render`) or one pump tick (`tick`).
+pub struct Span {
+    start: Instant,
+    render: bool,
+}
+
+pub fn span(render: bool) -> Option<Span> {
+    trace_on().then(|| Span { start: Instant::now(), render })
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        let d = self.start.elapsed();
+        let Ok(mut t) = TRACE.lock() else { return };
+        if self.render {
+            t.renders += 1;
+            t.render_time += d;
+            t.max_render = t.max_render.max(d);
+        } else {
+            t.ticks += 1;
+            t.tick_time += d;
+        }
+        let since = *t.since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= Duration::from_secs(5) {
+            eprintln!(
+                "[perf] 5s: {} renders ({:.2} ms avg, {:.2} ms max), {} ticks ({:.3} ms avg)",
+                t.renders,
+                t.render_time.as_secs_f64() * 1000.0 / f64::from(t.renders.max(1)),
+                t.max_render.as_secs_f64() * 1000.0,
+                t.ticks,
+                t.tick_time.as_secs_f64() * 1000.0 / f64::from(t.ticks.max(1)),
+            );
+            *t = Trace { renders: 0, render_time: Duration::ZERO, max_render: Duration::ZERO, ticks: 0, tick_time: Duration::ZERO, since: Some(Instant::now()) };
+        }
+    }
+}
+
+thread_local! {
+    static LAST_RENDER: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Called from `render`: the user (or a background result) just changed what is on screen.
+pub fn note_render() {
+    LAST_RENDER.with(|c| c.set(Some(Instant::now())));
+}
+
+/// Time since the last frame was rendered (`Duration::MAX` before the first one).
+pub fn since_render() -> Duration {
+    LAST_RENDER.with(|c| c.get().map_or(Duration::MAX, |t| t.elapsed()))
 }
 
 pub fn bench_mode() -> bool {
@@ -57,9 +160,14 @@ pub fn memory_bytes() -> Option<u64> {
 
 /// One-line report: `first_frame_ms=… working_set_mb=…`.
 pub fn report() -> String {
+    let phases: String = PHASES
+        .lock()
+        .map(|p| p.iter().map(|(n, d)| format!("{n}={} ", d.as_millis())).collect())
+        .unwrap_or_default();
     format!(
-        "first_frame_ms={} working_set_mb={}",
+        "{phases}first_frame_ms={} first_render_ms={} working_set_mb={}",
         first_frame().map(|d| d.as_millis().to_string()).unwrap_or_else(|| "?".into()),
+        FIRST_RENDER.get().map(|d| d.as_millis().to_string()).unwrap_or_else(|| "?".into()),
         memory_bytes().map(|b| format!("{:.1}", b as f64 / 1_048_576.0)).unwrap_or_else(|| "?".into())
     )
 }

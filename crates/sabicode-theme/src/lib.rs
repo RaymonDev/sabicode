@@ -845,19 +845,30 @@ pub fn sabicode_extensions_dir() -> Option<PathBuf> {
     candidates.into_iter().flatten().find(|p| p.join("theme-sabicode").is_dir())
 }
 
-/// Every built-in extension folder: SabiCode's own first, then VS Code's (deduplicated, sorted per base).
+/// Every built-in extension folder: SabiCode's own first, then VS Code's (sorted per base). In packaged
+/// builds both bases are `<exe>/extensions`, so a base is listed once; an extension folder name that appears
+/// in both keeps SabiCode's copy.
 pub fn builtin_extension_roots() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
+    let mut bases: Vec<PathBuf> = Vec::new();
+    let mut canonical: Vec<PathBuf> = Vec::new();
     for base in [sabicode_extensions_dir(), builtin_extensions_dir()].into_iter().flatten() {
-        let Ok(rd) = fs::read_dir(&base) else { continue };
-        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        dirs.sort();
-        for d in dirs {
-            let canon = d.canonicalize().unwrap_or_else(|_| d.clone());
-            if !out.iter().any(|o| o.canonicalize().unwrap_or_else(|_| o.clone()) == canon) {
-                out.push(d);
-            }
+        let canon = base.canonicalize().unwrap_or_else(|_| base.clone());
+        if !canonical.contains(&canon) {
+            canonical.push(canon);
+            bases.push(base);
         }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for base in bases {
+        let Ok(rd) = fs::read_dir(&base) else { continue };
+        let mut dirs: Vec<PathBuf> = rd
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        out.extend(dirs.into_iter().filter(|d| seen.insert(d.file_name().map(|n| n.to_os_string()))));
     }
     out
 }
@@ -887,10 +898,7 @@ pub fn list_color_themes(ext_dir: &Path) -> Vec<ColorThemeContribution> {
 pub fn list_color_themes_in(roots: &[PathBuf]) -> Vec<ColorThemeContribution> {
     let mut out = Vec::new();
     for dir in roots {
-        let Ok(raw) = fs::read_to_string(dir.join("package.json")) else {
-            continue;
-        };
-        let Ok(pkg) = parse_jsonc::<serde_json::Value>(&raw) else {
+        let Some(pkg) = sabicode_core::manifest::read_manifest(dir) else {
             continue;
         };
         let Some(themes) = pkg
@@ -900,10 +908,7 @@ pub fn list_color_themes_in(roots: &[PathBuf]) -> Vec<ColorThemeContribution> {
         else {
             continue;
         };
-        let nls: HashMap<String, serde_json::Value> = fs::read_to_string(dir.join("package.nls.json"))
-            .ok()
-            .and_then(|t| parse_jsonc(&t).ok())
-            .unwrap_or_default();
+        let nls = sabicode_core::manifest::read_nls(dir).unwrap_or_default();
         let localize = |v: &str| -> String {
             v.strip_prefix('%')
                 .and_then(|k| k.strip_suffix('%'))

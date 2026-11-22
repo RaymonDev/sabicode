@@ -127,16 +127,14 @@ impl SabiWorkbench {
             .filter(|e| e.enabled)
             .map(|e| e.location.clone())
             .collect();
-        let builtin = sabicode_theme::builtin_extensions_dir();
         let mut roots: Vec<PathBuf> = sabicode_theme::builtin_extension_roots();
         roots.extend(user_roots.iter().cloned());
         self.ext.roots = roots;
 
+        crate::perf::phase("ext_roots");
         // Grammars & languages: rebuild the registry and re-detect open editors' languages.
-        let mut reg = SyntaxRegistry::new();
-        if let Some(d) = &builtin {
-            reg.scan_vscode_extensions_dir(d);
-        }
+        // Built-ins never change at runtime: start from the startup scan instead of re-reading them.
+        let mut reg = SyntaxRegistry::clone(&self.builtin_syntax);
         reg.scan_extensions(user_roots.clone(), true);
         let reg = Arc::new(reg);
         for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
@@ -147,17 +145,21 @@ impl SabiWorkbench {
         }
         self.syntax_registry = reg;
 
+        crate::perf::phase("ext_grammars");
         // Snippets (built-ins too: VS Code ships snippets for many languages).
         self.ext.snippets = SnippetRegistry::load(&self.ext.roots);
 
+        crate::perf::phase("ext_snippets");
         // Setting defaults contributed by user extensions (before the host starts: it gets a snapshot).
         for (key, value) in configuration_defaults(&user_roots) {
             self.config.set(ConfigTarget::Default, key, value);
         }
 
+        crate::perf::phase("ext_config");
         // Extensions with code run in the Node.js extension host; this also registers their commands.
         self.restart_extension_host();
 
+        crate::perf::phase("ext_host");
         // Keybindings: defaults < extensions < user keybindings.json.
         self.keybindings.reset_to_defaults();
         // Only bindings to known commands: built-ins plus commands of extensions running in the host
@@ -173,14 +175,18 @@ impl SabiWorkbench {
             let _ = self.keybindings.load_jsonc(&raw);
         }
 
+        crate::perf::phase("ext_keybindings");
         // Problem matchers (`contributes.problemPatterns` / `problemMatchers`) for tasks.
         self.tasks_load_matchers();
 
+        crate::perf::phase("ext_matchers");
         // The configured color theme may come from an extension that just got (un)installed.
         let msg = std::mem::take(&mut self.status_message);
         self.color_theme_setting.clear();
         self.apply_color_theme_setting();
         self.status_message = msg;
+        // Manifests were parsed once for all readers above; don't keep them in memory.
+        sabicode_core::manifest::clear();
     }
 
     /// All color themes from built-in + enabled user extensions.

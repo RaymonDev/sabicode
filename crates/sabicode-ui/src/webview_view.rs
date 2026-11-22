@@ -30,7 +30,7 @@ pub struct WebviewState {
     /// Registered custom editor providers: view type -> text-based (`CustomTextEditorProvider`).
     pub custom_kinds: HashMap<String, bool>,
     /// Opens waiting for their extension to register the provider: `(view type, file, since)`.
-    pending_custom: Vec<(String, PathBuf, std::time::Instant)>,
+    pub(crate) pending_custom: Vec<(String, PathBuf, std::time::Instant)>,
     /// Custom editor tabs: webview handle -> (view type, file, text-based).
     pub custom_tabs: HashMap<u64, (String, PathBuf, bool)>,
     /// Files the user reopened with the text editor (`Reopen Editor With...`).

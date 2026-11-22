@@ -1269,7 +1269,9 @@ pub struct GrammarRegistry {
     paths: HashMap<String, PathBuf>,
     /// Target scope -> injection grammars (`injectTo` in `contributes.grammars`).
     injections: HashMap<String, Vec<String>>,
-    compiled: Mutex<HashMap<String, Option<Arc<CompiledGrammar>>>>,
+    /// One slot per scope: concurrent callers wait for the compile in progress instead of compiling the
+    /// grammar a second time.
+    compiled: Mutex<HashMap<String, Arc<OnceLock<Option<Arc<CompiledGrammar>>>>>>,
 }
 
 impl GrammarRegistry {
@@ -1326,16 +1328,12 @@ impl GrammarRegistry {
 
     /// Returns the compiled grammar for `scope_name`, compiling it (and its includes) on first use.
     pub fn grammar(&self, scope_name: &str) -> Option<Arc<CompiledGrammar>> {
-        if let Some(g) = self.compiled.lock().ok()?.get(scope_name) {
-            return g.clone();
-        }
-        let injectors = self.injections.get(scope_name).cloned().unwrap_or_default();
-        let built = CompiledGrammar::build_with_injections(scope_name, &|s| self.load_raw(s), &injectors).map(Arc::new);
-        self.compiled
-            .lock()
-            .ok()?
-            .insert(scope_name.to_string(), built.clone());
-        built
+        let slot = Arc::clone(self.compiled.lock().ok()?.entry(scope_name.to_string()).or_default());
+        slot.get_or_init(|| {
+            let injectors = self.injections.get(scope_name).cloned().unwrap_or_default();
+            CompiledGrammar::build_with_injections(scope_name, &|s| self.load_raw(s), &injectors).map(Arc::new)
+        })
+        .clone()
     }
 }
 

@@ -42,6 +42,9 @@ pub enum ExtQuickInput {
 #[derive(Default)]
 pub struct ExtHostState {
     pub host: Option<ExtensionHost>,
+    /// Host prepared by `restart_extension_host`, started by the next pump tick (spawning Node takes
+    /// ~10-30 ms; the window should not wait for it, VS Code also starts its host after the window shows).
+    pending_start: Option<HostInit>,
     /// Commands registered at runtime by extensions (`commands.registerCommand`).
     pub commands: HashMap<String, String>,
     /// Command ids declared in `contributes.commands` of extensions with code.
@@ -102,6 +105,7 @@ impl SabiWorkbench {
         if let Some(mut h) = self.xh.host.take() {
             h.shutdown();
         }
+        self.xh.pending_start = None;
         let extensions: Vec<ExtensionDescription> = self
             .ext
             .installed
@@ -160,6 +164,14 @@ impl SabiWorkbench {
             }),
             webview_origin: sabicode_webview::origin().to_string(),
         };
+        self.xh.pending_start = Some(init);
+    }
+
+    /// Starts the host prepared by `restart_extension_host`; returns whether it did.
+    fn xh_start_pending(&mut self) -> bool {
+        let Some(init) = self.xh.pending_start.take() else {
+            return false;
+        };
         match ExtensionHost::start(&init) {
             Ok(h) => {
                 self.xh.last_config = Some(init.configuration);
@@ -175,6 +187,7 @@ impl SabiWorkbench {
                 self.status_message = format!("Extensions with code cannot run: {e}");
             }
         }
+        true
     }
 
     /// Appends to the "Extension Host" output channel (`[level] text`).
@@ -233,8 +246,9 @@ impl SabiWorkbench {
     /// Called every UI tick: processes host messages and syncs documents / the active editor.
     /// Returns true when something visible changed.
     pub fn exthost_pump(&mut self, cx: &mut Context<Self>) -> bool {
+        let started = self.xh_start_pending();
         if self.xh.host.is_none() {
-            return false;
+            return started;
         }
         self.exthost_sync_documents();
         self.xh_check_terminals();

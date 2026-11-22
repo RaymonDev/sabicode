@@ -4,12 +4,13 @@
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use sabicode_core::pipe::PipeWriter;
+use sabicode_core::wake::WakingSender;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, channel};
 
 /// How to start a debug adapter (`IDebugAdapterExecutable`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -33,7 +34,7 @@ pub enum DapMessage {
 
 pub struct DapClient {
     child: Child,
-    writer: Arc<Mutex<ChildStdin>>,
+    writer: PipeWriter,
     rx: Receiver<DapMessage>,
     seq: AtomicI64,
 }
@@ -80,13 +81,14 @@ impl DapClient {
         let stderr = child.stderr.take().ok_or("no stderr")?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let (tx, rx) = channel();
+        let tx = WakingSender(tx);
         spawn_reader(stdout, tx.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 let _ = tx.send(DapMessage::Event { event: "output".into(), body: json!({ "category": "stderr", "output": format!("{line}\n") }) });
             }
         });
-        Ok(Self { child, writer: Arc::new(Mutex::new(stdin)), rx, seq: AtomicI64::new(1) })
+        Ok(Self { child, writer: PipeWriter::new(stdin, "dap"), rx, seq: AtomicI64::new(1) })
     }
 
     fn write(&self, msg: &Value) {
@@ -94,10 +96,7 @@ impl DapClient {
             eprintln!("[dap ->] {msg}");
         }
         let body = msg.to_string();
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = write!(w, "Content-Length: {}\r\n\r\n{}", body.len(), body);
-            let _ = w.flush();
-        }
+        self.writer.write(format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes());
     }
 
     /// Sends a request; returns its `seq` (matched by `request_seq` in the response).
@@ -132,7 +131,7 @@ impl Drop for DapClient {
     }
 }
 
-fn spawn_reader(stdout: std::process::ChildStdout, tx: Sender<DapMessage>) {
+fn spawn_reader(stdout: std::process::ChildStdout, tx: WakingSender<DapMessage>) {
     std::thread::spawn(move || {
         let mut r = BufReader::new(stdout);
         while let Some(msg) = read_message(&mut r) {

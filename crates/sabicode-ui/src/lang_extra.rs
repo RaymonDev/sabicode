@@ -38,7 +38,7 @@ pub struct ExtraState {
     pub linked: Option<(PathBuf, u64, Vec<Range<usize>>)>,
     linked_generation: u64,
     pub inline: Option<InlineState>,
-    inline_due: Option<Instant>,
+    pub(crate) inline_due: Option<Instant>,
     inline_request: Option<(u64, PathBuf, u64, usize)>,
 }
 

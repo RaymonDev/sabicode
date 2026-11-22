@@ -4,8 +4,11 @@ pub mod context_key;
 pub mod fuzzy;
 pub mod jsonc;
 pub mod keybinding;
+pub mod manifest;
+pub mod pipe;
 pub mod paths;
 pub mod variables;
+pub mod wake;
 
 pub use command::{CommandDescriptor, CommandError, CommandRegistry};
 pub use config::{ConfigTarget, ConfigurationService};

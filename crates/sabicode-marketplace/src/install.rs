@@ -175,8 +175,7 @@ fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
 
 /// Reads `package.json` from an extension folder into an [`InstalledExtension`].
 pub fn read_extension(location: &Path, enabled: bool, gallery: Option<String>) -> Option<InstalledExtension> {
-    let raw = std::fs::read_to_string(location.join("package.json")).ok()?;
-    let pkg: Value = sabicode_core::parse_jsonc(&raw).ok()?;
+    let pkg: Value = sabicode_core::manifest::read_manifest(location)?.as_ref().clone();
     let s = |k: &str| pkg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let (publisher, name) = (s("publisher"), s("name"));
     if name.is_empty() {
@@ -209,9 +208,8 @@ pub fn read_extension(location: &Path, enabled: bool, gallery: Option<String>) -
 
 /// `package.nls.json` of an extension folder (for `%placeholder%` strings).
 pub fn load_nls(location: &Path) -> serde_json::Map<String, Value> {
-    std::fs::read_to_string(location.join("package.nls.json"))
-        .ok()
-        .and_then(|t| sabicode_core::parse_jsonc::<serde_json::Map<String, Value>>(&t).ok())
+    sabicode_core::manifest::read_nls(location)
+        .and_then(|v| v.as_object().cloned())
         .unwrap_or_default()
 }
 

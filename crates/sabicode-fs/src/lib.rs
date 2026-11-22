@@ -260,10 +260,14 @@ impl WorkspaceWatcher {
                 if matches!(ev.kind, notify::EventKind::Access(_)) {
                     return;
                 }
+                let mut any = false;
                 for p in ev.paths {
                     if !is_watch_excluded(&root_owned, &p) {
-                        let _ = tx.send(p);
+                        any |= tx.send(p).is_ok();
                     }
+                }
+                if any {
+                    sabicode_core::wake::wake();
                 }
             }
         })

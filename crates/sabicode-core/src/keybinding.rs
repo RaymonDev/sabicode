@@ -239,6 +239,15 @@ impl KeybindingService {
         ("up", "selectPrevCodeAction", Some("codeActionMenuVisible")),
         ("enter", "acceptSelectedCodeAction", Some("codeActionMenuVisible")),
         ("escape", "hideCodeActionWidget", Some("codeActionMenuVisible")),
+        // Smart select, inline suggestions, call hierarchy (`smartSelect.ts`, `inlineCompletions`, `callHierarchy.contribution.ts`)
+        ("shift+alt+right", "editor.action.smartSelect.expand", Some("editorTextFocus")),
+        ("shift+alt+left", "editor.action.smartSelect.shrink", Some("editorTextFocus")),
+        ("tab", "editor.action.inlineSuggest.commit", Some("inlineSuggestionVisible && !suggestWidgetVisible")),
+        ("escape", "editor.action.inlineSuggest.hide", Some("inlineSuggestionVisible && !suggestWidgetVisible")),
+        ("alt+]", "editor.action.inlineSuggest.showNext", Some("inlineSuggestionVisible")),
+        ("alt+[", "editor.action.inlineSuggest.showPrevious", Some("inlineSuggestionVisible")),
+        ("alt+\\", "editor.action.inlineSuggest.trigger", Some("editorTextFocus")),
+        ("shift+alt+h", "editor.showCallHierarchy", Some("editorTextFocus")),
         // Suggest widget
         ("down", "selectNextSuggestion", Some("suggestWidgetVisible")),
         ("up", "selectPrevSuggestion", Some("suggestWidgetVisible")),

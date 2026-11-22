@@ -6,6 +6,7 @@
 //! Installed extensions are activated natively right away: color themes, grammars & languages,
 //! snippets, keybindings and setting defaults (no extension host needed for declarative contributions).
 
+use crate::palette::{tc, tca, tk};
 use super::*;
 use sabicode_marketplace::{
     ExtensionsStore, GalleryClient, GalleryExtension, InstalledExtension, ReadmeBlock, SnippetRegistry, SortBy,
@@ -127,12 +128,7 @@ impl SabiWorkbench {
             .map(|e| e.location.clone())
             .collect();
         let builtin = sabicode_theme::builtin_extensions_dir();
-        let mut roots: Vec<PathBuf> = builtin
-            .as_deref()
-            .and_then(|d| fs::read_dir(d).ok())
-            .map(|rd| rd.flatten().map(|e| e.path()).collect())
-            .unwrap_or_default();
-        roots.sort();
+        let mut roots: Vec<PathBuf> = sabicode_theme::builtin_extension_roots();
         roots.extend(user_roots.iter().cloned());
         self.ext.roots = roots;
 
@@ -534,7 +530,7 @@ impl SabiWorkbench {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(0x6E7681))
+                .text_color(tc(0x6E7681))
                 .child(codicon(codicons::EXTENSIONS, size_px * 0.8))
                 .into_any_element(),
         }
@@ -548,8 +544,8 @@ impl SabiWorkbench {
             .flex()
             .items_center()
             .text_size(px(11.0))
-            .when(prominent, |d| d.bg(rgb(0x0078D4)).text_color(rgb(0xFFFFFF)).hover(|s| s.bg(rgb(0x026EC1))))
-            .when(!prominent, |d| d.bg(rgb(0x313131)).text_color(rgb(0xCCCCCC)).hover(|s| s.bg(rgb(0x3C3C3C))))
+            .when(prominent, |d| d.bg(tk("button.background", 0x0078D4)).text_color(tk("button.foreground", 0xFFFFFF)).hover(|s| s.bg(tc(0x026EC1))))
+            .when(!prominent, |d| d.bg(tc(0x313131)).text_color(tc(0xCCCCCC)).hover(|s| s.bg(tc(0x3C3C3C))))
             .cursor_pointer()
             .child(label)
     }
@@ -575,11 +571,11 @@ impl SabiWorkbench {
         let open_gallery = gallery.clone();
 
         let action: gpui::AnyElement = if let Some(b) = busy {
-            div().text_size(px(11.0)).text_color(rgb(0x9D9D9D)).child(b).into_any_element()
+            div().text_size(px(11.0)).text_color(tc(0x9D9D9D)).child(b).into_any_element()
         } else if installed.is_some() {
             div()
-                .text_color(rgb(0x9D9D9D))
-                .hover(|s| s.text_color(rgb(0xFFFFFF)))
+                .text_color(tc(0x9D9D9D))
+                .hover(|s| s.text_color(tc(0xFFFFFF)))
                 .child(codicon(codicons::SETTINGS_GEAR, 14.0))
                 .into_any_element()
         } else if let Some(g) = gallery.clone() {
@@ -608,8 +604,8 @@ impl SabiWorkbench {
             .items_center()
             .gap(px(14.0))
             .overflow_hidden()
-            .when(selected, |d| d.bg(rgb(0x04395E)))
-            .when(!selected, |d| d.hover(|s| s.bg(rgb(0x2A2D2E))))
+            .when(selected, |d| d.bg(tc(0x04395E)))
+            .when(!selected, |d| d.hover(|s| s.bg(tc(0x2A2D2E))))
             .cursor_pointer()
             .on_mouse_up(
                 MouseButton::Left,
@@ -645,12 +641,12 @@ impl SabiWorkbench {
                                     .items_center()
                                     .gap(px(2.0))
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0x9D9D9D))
+                                    .text_color(tc(0x9D9D9D))
                                     .child(codicon(codicons::CLOUD_DOWNLOAD, 12.0))
                                     .child(format_count(n))
                             })),
                     )
-                    .child(div().overflow_hidden().text_ellipsis().text_size(px(13.0)).text_color(rgb(0xCCCCCC)).child(SharedString::from(description)))
+                    .child(div().overflow_hidden().text_ellipsis().text_size(px(13.0)).text_color(tc(0xCCCCCC)).child(SharedString::from(description)))
                     .child(
                         div()
                             .flex()
@@ -663,7 +659,7 @@ impl SabiWorkbench {
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .text_size(px(12.0))
-                                    .text_color(rgb(0x9D9D9D))
+                                    .text_color(tc(0x9D9D9D))
                                     .child(SharedString::from(if disabled { format!("{publisher} · Disabled") } else { publisher })),
                             )
                             .child(action),
@@ -683,17 +679,17 @@ impl SabiWorkbench {
             .gap(px(4.0))
             .text_size(px(11.0))
             .font_weight(gpui::FontWeight::BOLD)
-            .text_color(rgb(0xCCCCCC))
+            .text_color(tc(0xCCCCCC))
             .child(codicon(codicons::CHEVRON_DOWN, 16.0))
             .child(SharedString::from(title))
             .children(count.map(|c| {
                 div()
                     .ml(px(6.0))
                     .px(px(5.0))
-                    .rounded(px(9.0))
-                    .bg(rgb(0x616161))
+                    .rounded(px(2.0))
+                    .bg(tc(0x616161))
                     .text_size(px(10.0))
-                    .text_color(rgb(0xFFFFFF))
+                    .text_color(tk("badge.foreground", 0xFFFFFF))
                     .child(c.to_string())
             }))
     }
@@ -716,7 +712,7 @@ impl SabiWorkbench {
             let installed = self.ext.installed.clone();
             rows.push(Self::ext_section_header("INSTALLED".into(), Some(installed.len())).into_any_element());
             if installed.is_empty() {
-                rows.push(div().px(px(20.0)).py(px(6.0)).text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child("No extensions installed.").into_any_element());
+                rows.push(div().px(px(20.0)).py(px(6.0)).text_size(px(12.0)).text_color(tc(0x9D9D9D)).child("No extensions installed.").into_any_element());
             }
             for e in installed {
                 let gallery = self.ext.popular.iter().chain(self.ext.results.iter()).find(|g| g.id() == e.id).cloned();
@@ -726,7 +722,7 @@ impl SabiWorkbench {
             let popular = self.ext.popular.clone();
             rows.push(Self::ext_section_header("POPULAR".into(), None).into_any_element());
             if popular.is_empty() {
-                rows.push(div().px(px(20.0)).py(px(6.0)).text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child("Loading…").into_any_element());
+                rows.push(div().px(px(20.0)).py(px(6.0)).text_size(px(12.0)).text_color(tc(0x9D9D9D)).child("Loading…").into_any_element());
             }
             for g in popular {
                 let icon = self.ext_icon(g.icon_url.as_deref(), cx);
@@ -737,9 +733,9 @@ impl SabiWorkbench {
             let results = self.ext.results.clone();
             rows.push(Self::ext_section_header(format!("MARKETPLACE ({})", galleries.join(" + ")), Some(results.len())).into_any_element());
             if self.ext.searching && results.is_empty() {
-                rows.push(div().px(px(20.0)).py(px(6.0)).text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child("Searching…").into_any_element());
+                rows.push(div().px(px(20.0)).py(px(6.0)).text_size(px(12.0)).text_color(tc(0x9D9D9D)).child("Searching…").into_any_element());
             } else if results.is_empty() {
-                rows.push(div().px(px(20.0)).py(px(6.0)).text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child("No extensions found.").into_any_element());
+                rows.push(div().px(px(20.0)).py(px(6.0)).text_size(px(12.0)).text_color(tc(0x9D9D9D)).child("No extensions found.").into_any_element());
             }
             for g in results {
                 let local_icon = self.ext.installed.iter().find(|e| e.id == g.id()).and_then(|e| e.icon.clone());
@@ -786,7 +782,7 @@ impl SabiWorkbench {
                                     .flex_1()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .text_color(if query.is_empty() { rgb(0x868686) } else { rgb(0xCCCCCC) })
+                                    .text_color(if query.is_empty() { tc(0x868686) } else { tc(0xCCCCCC) })
                                     .child(if query.is_empty() {
                                         SharedString::from("Search Extensions in Marketplace")
                                     } else {
@@ -795,8 +791,8 @@ impl SabiWorkbench {
                             )
                             .children((!query.is_empty()).then(|| {
                                 div()
-                                    .text_color(rgb(0xCCCCCC))
-                                    .hover(|s| s.text_color(rgb(0xFFFFFF)))
+                                    .text_color(tc(0xCCCCCC))
+                                    .hover(|s| s.text_color(tc(0xFFFFFF)))
                                     .cursor_pointer()
                                     .child(codicon(codicons::CLEAR_ALL, 14.0))
                                     .on_mouse_up(
@@ -818,7 +814,7 @@ impl SabiWorkbench {
                     .flex_row()
                     .gap(px(6.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(0xCCA700))
+                    .text_color(tc(0xCCA700))
                     .child(codicon(codicons::WARNING, 12.0))
                     .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(SharedString::from(e)))
             }))
@@ -868,7 +864,7 @@ impl SabiWorkbench {
         // Action buttons (`extensionActions.css`).
         let mut actions: Vec<gpui::AnyElement> = Vec::new();
         if let Some(b) = busy {
-            actions.push(div().text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child(format!("{b}…")).into_any_element());
+            actions.push(div().text_size(px(12.0)).text_color(tc(0x9D9D9D)).child(format!("{b}…")).into_any_element());
         } else if let Some(i) = installed.clone() {
             if update && let Some(gx) = g.clone() {
                 actions.push(Self::ext_button("Update", true).on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| { this.ext_install(gx.clone(), cx); cx.notify(); })).into_any_element());
@@ -877,7 +873,7 @@ impl SabiWorkbench {
                 let id = t.id.clone();
                 let label: &'static str = if t.id.eq_ignore_ascii_case(&current_theme) { "Active Theme" } else { "Set Color Theme" };
                 let el = Self::ext_button(label, false)
-                    .child(div().ml(px(4.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(t.label.clone())))
+                    .child(div().ml(px(4.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(t.label.clone())))
                     .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| { this.set_color_theme(&id); cx.notify(); }));
                 actions.push(el.into_any_element());
             }
@@ -900,7 +896,7 @@ impl SabiWorkbench {
                 actions.push(Self::ext_button("Install", true).on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| { this.ext_install(gx.clone(), cx); cx.notify(); })).into_any_element());
             } else {
                 actions.push(
-                    div().text_size(px(12.0)).text_color(rgb(0xCCA700))
+                    div().text_size(px(12.0)).text_color(tc(0xCCA700))
                         .child(format!("Requires VS Code {} (SabiCode is compatible with {})", gx.engine, sabicode_marketplace::PRODUCT_VERSION))
                         .into_any_element(),
                 );
@@ -935,7 +931,7 @@ impl SabiWorkbench {
                     .h(px(vscode_layout::EDITOR_TAB_HEIGHT_PX))
                     .flex_shrink_0()
                     .w_full()
-                    .bg(rgb(0x181818))
+                    .bg(tc(0x181818))
                     .border_b_1()
                     .border_color(border_col)
                     .flex()
@@ -947,10 +943,10 @@ impl SabiWorkbench {
                             .flex()
                             .items_center()
                             .text_size(px(13.0))
-                            .text_color(rgb(0x9D9D9D))
+                            .text_color(tc(0x9D9D9D))
                             .border_r_1()
                             .border_color(border_col)
-                            .hover(|s| s.bg(rgb(0x1F1F1F)).cursor_pointer())
+                            .hover(|s| s.bg(tc(0x1F1F1F)).cursor_pointer())
                             .child(SharedString::from(title))
                             .on_mouse_up(
                                 MouseButton::Left,
@@ -973,9 +969,9 @@ impl SabiWorkbench {
                             .gap(px(6.0))
                             .bg(ed_bg)
                             .border_t_1()
-                            .border_color(rgb(0x0078D4))
+                            .border_color(tc(0x0078D4))
                             .text_size(px(13.0))
-                            .text_color(rgb(0xFFFFFF))
+                            .text_color(tk("button.foreground", 0xFFFFFF))
                             .child(codicon(codicons::EXTENSIONS, 14.0))
                             .child(SharedString::from(format!("Extension: {name}")))
                             .child(
@@ -986,7 +982,7 @@ impl SabiWorkbench {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
                                     .child(codicon(codicons::CLOSE, 14.0))
                                     .on_mouse_up(
                                         MouseButton::Left,
@@ -1031,11 +1027,11 @@ impl SabiWorkbench {
                                             .items_baseline()
                                             .gap(px(10.0))
                                             .child(div().text_size(px(26.0)).line_height(px(30.0)).font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(name)))
-                                            .child(div().text_size(px(13.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(format!("v{version}")))),
+                                            .child(div().text_size(px(13.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(format!("v{version}")))),
                                     )
-                                    .child(div().text_size(px(13.0)).text_color(rgb(0x3794FF)).child(SharedString::from(publisher)))
-                                    .children(stats.map(|s| div().text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(s))))
-                                    .child(div().text_size(px(13.0)).text_color(rgb(0xCCCCCC)).child(SharedString::from(description)))
+                                    .child(div().text_size(px(13.0)).text_color(tc(0x3794FF)).child(SharedString::from(publisher)))
+                                    .children(stats.map(|s| div().text_size(px(12.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(s))))
+                                    .child(div().text_size(px(13.0)).text_color(tc(0xCCCCCC)).child(SharedString::from(description)))
                                     .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).pt(px(4.0)).children(actions))
                                     .children(needs_host.then(|| {
                                         div()
@@ -1043,7 +1039,7 @@ impl SabiWorkbench {
                                             .flex_row()
                                             .gap(px(6.0))
                                             .text_size(px(12.0))
-                                            .text_color(rgb(0xCCA700))
+                                            .text_color(tc(0xCCA700))
                                             .child(div().flex_shrink_0().child(codicon(codicons::INFO, 14.0)))
                                             .child(div().flex_1().min_w(px(0.0)).child("This extension runs JavaScript code in the extension host (Node.js). APIs SabiCode does not implement yet are stubbed; see OUTPUT > Extension Host."))
                                     })),
@@ -1057,13 +1053,13 @@ impl SabiWorkbench {
                             .flex_wrap()
                             .gap(px(6.0))
                             .text_size(px(12.0))
-                            .children(labels.into_iter().map(|l| div().px(px(6.0)).py(px(2.0)).rounded(px(2.0)).bg(rgb(0x2B2B2B)).text_color(rgb(0xCCCCCC)).child(SharedString::from(l))))
+                            .children(labels.into_iter().map(|l| div().px(px(6.0)).py(px(2.0)).rounded(px(2.0)).bg(tc(0x2B2B2B)).text_color(tc(0xCCCCCC)).child(SharedString::from(l))))
                     }))
                     .child(div().h(px(1.0)).w_full().bg(border_col))
                     .children(match (readme, readme_error) {
                         (Some(blocks), _) => blocks.into_iter().map(render_readme_block).collect::<Vec<_>>(),
-                        (None, Some(e)) => vec![div().text_size(px(13.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(e)).into_any_element()],
-                        (None, None) => vec![div().text_size(px(13.0)).text_color(rgb(0x9D9D9D)).child("Loading README…").into_any_element()],
+                        (None, Some(e)) => vec![div().text_size(px(13.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(e)).into_any_element()],
+                        (None, None) => vec![div().text_size(px(13.0)).text_color(tc(0x9D9D9D)).child("Loading README…").into_any_element()],
                     }),
             )
             .into_any_element()
@@ -1083,18 +1079,18 @@ fn render_readme_block(b: ReadmeBlock) -> gpui::AnyElement {
                 .pt(px(if level <= 2 { 10.0 } else { 6.0 }))
                 .text_size(px(size))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(0xE0E0E0))
-                .when(level <= 2, |d| d.pb(px(4.0)).border_b_1().border_color(rgb(0x2B2B2B)))
+                .text_color(tc(0xE0E0E0))
+                .when(level <= 2, |d| d.pb(px(4.0)).border_b_1().border_color(tc(0x2B2B2B)))
                 .child(SharedString::from(t))
                 .into_any_element()
         }
-        ReadmeBlock::Paragraph(t) => div().text_size(px(14.0)).line_height(px(22.0)).text_color(rgb(0xCCCCCC)).child(SharedString::from(t)).into_any_element(),
+        ReadmeBlock::Paragraph(t) => div().text_size(px(14.0)).line_height(px(22.0)).text_color(tc(0xCCCCCC)).child(SharedString::from(t)).into_any_element(),
         ReadmeBlock::Quote(t) => div()
             .pl(px(12.0))
             .border_l_4()
-            .border_color(rgb(0x3C3C3C))
+            .border_color(tc(0x3C3C3C))
             .text_size(px(14.0))
-            .text_color(rgb(0x9D9D9D))
+            .text_color(tc(0x9D9D9D))
             .child(SharedString::from(t))
             .into_any_element(),
         ReadmeBlock::ListItem { depth, ordered, text } => div()
@@ -1104,7 +1100,7 @@ fn render_readme_block(b: ReadmeBlock) -> gpui::AnyElement {
             .gap(px(6.0))
             .text_size(px(14.0))
             .line_height(px(22.0))
-            .text_color(rgb(0xCCCCCC))
+            .text_color(tc(0xCCCCCC))
             .child(div().flex_shrink_0().child(match ordered {
                 Some(n) => format!("{n}."),
                 None => "•".to_string(),
@@ -1113,15 +1109,15 @@ fn render_readme_block(b: ReadmeBlock) -> gpui::AnyElement {
             .into_any_element(),
         ReadmeBlock::Code { text, .. } => div()
             .p(px(10.0))
-            .rounded(px(3.0))
-            .bg(rgb(0x2B2B2B))
-            .font_family("Consolas")
+            .rounded(px(2.0))
+            .bg(tc(0x2B2B2B))
+            .font_family(MONO_FONT)
             .text_size(px(13.0))
-            .text_color(rgb(0xD4D4D4))
+            .text_color(tc(0xD4D4D4))
             .flex()
             .flex_col()
             .children(text.lines().map(|l| div().whitespace_nowrap().child(SharedString::from(if l.is_empty() { " ".to_string() } else { l.to_string() }))).collect::<Vec<_>>())
             .into_any_element(),
-        ReadmeBlock::Rule => div().h(px(1.0)).w_full().bg(rgb(0x2B2B2B)).into_any_element(),
+        ReadmeBlock::Rule => div().h(px(1.0)).w_full().bg(tc(0x2B2B2B)).into_any_element(),
     }
 }

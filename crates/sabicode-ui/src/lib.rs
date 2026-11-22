@@ -7,8 +7,9 @@
 //! - Loads official `assets/fonts/codicon.ttf` (`"codicon"`) & `assets/fonts/seti.ttf` (`"seti"`) into GPUI's text system
 //! - Renders authentic Codicon vector glyphs (`codiconsLibrary.ts`) and Seti file icons (`vs-seti-icon-theme.json`)
 //! - Implements Phase 2 Search & Replace Viewlet (`searchview.css`), Quick Input (`Ctrl+P` / `Ctrl+Shift+P`, `quickInput.css`),
-//!   In-Editor Find Widget (`Ctrl+F`, `findWidget.css`), Side-by-Side Split Editor Groups (`Ctrl+\`), and Empty Editor Watermark (`letterpress-dark.svg`)
+//!   In-Editor Find Widget (`Ctrl+F`, `findWidget.css`), Side-by-Side Split Editor Groups (`Ctrl+\`), and Empty Editor Watermark (the SabiCode torii letterpress)
 
+use palette::{tc, tca, tk};
 use gpui::{
     App, Application, AssetSource, Bounds, Context, FocusHandle, Focusable,
     Keystroke as GpuiKeystroke, MouseButton, Result as GpuiResult, ScrollWheelEvent, SharedString,
@@ -44,17 +45,35 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod debug_view;
+mod palette;
 pub mod perf;
 mod tasks_view;
 mod editor_mouse;
 mod exthost_features;
 mod lang_features;
+mod lang_extra;
+mod hierarchy_view;
 mod webview_view;
 mod exthost_view;
 mod extensions_view;
 
 static CODICON_TTF: &[u8] = include_bytes!("../../../assets/fonts/codicon.ttf");
 static SETI_TTF: &[u8] = include_bytes!("../../../assets/fonts/seti.ttf");
+/// Brand typefaces (SIL OFL, `assets/fonts/OFL-*.txt`): IBM Plex Sans for the interface, IBM Plex Mono for code,
+/// Shippori Mincho (subset to Latin + the brand kanji) for display headlines.
+static BRAND_FONTS: &[&[u8]] = &[
+    include_bytes!("../../../assets/fonts/IBMPlexSans-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/IBMPlexSans-Medium.ttf"),
+    include_bytes!("../../../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+    include_bytes!("../../../assets/fonts/IBMPlexMono-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/IBMPlexMono-Medium.ttf"),
+    include_bytes!("../../../assets/fonts/IBMPlexMono-SemiBold.ttf"),
+    include_bytes!("../../../assets/fonts/ShipporiMincho-SemiBold.ttf"),
+];
+/// Brand type stacks (`sans`, `mono`, `display` in the brand manual).
+pub(crate) const UI_FONT: &str = "IBM Plex Sans";
+pub(crate) const MONO_FONT: &str = "IBM Plex Mono";
+pub(crate) const DISPLAY_FONT: &str = "Shippori Mincho";
 
 struct SabiAssets {
     base_dir: PathBuf,
@@ -90,6 +109,8 @@ pub enum ActivityView {
     Extensions,
     /// A view container contributed by an extension (`contributes.viewsContainers.activitybar`).
     Contributed(u16),
+    /// Call / type hierarchy (VS Code's References view), shown once used.
+    References,
 }
 
 impl ActivityView {
@@ -100,6 +121,7 @@ impl ActivityView {
             Self::SourceControl => "SOURCE CONTROL",
             Self::RunAndDebug => "RUN AND DEBUG",
             Self::Extensions => "EXTENSIONS: MARKETPLACE",
+            Self::References => "REFERENCES",
             Self::Contributed(_) => "EXTENSION",
         }
     }
@@ -111,6 +133,7 @@ impl ActivityView {
             Self::SourceControl => codicons::SOURCE_CONTROL,
             Self::RunAndDebug => codicons::DEBUG_ALT,
             Self::Extensions | Self::Contributed(_) => codicons::EXTENSIONS,
+            Self::References => codicons::REFERENCES,
         }
     }
 }
@@ -208,6 +231,16 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("editor.action.goToTypeDefinition", "Editor", "Go to Type Definition"),
     ("editor.action.goToImplementation", "Editor", "Go to Implementations"),
     ("editor.action.revealDeclaration", "Editor", "Go to Declaration"),
+    ("editor.action.smartSelect.expand", "Selection", "Expand Selection"),
+    ("editor.action.smartSelect.shrink", "Selection", "Shrink Selection"),
+    ("editor.action.inlineSuggest.trigger", "Editor", "Trigger Inline Suggestion"),
+    ("editor.showCallHierarchy", "Editor", "Peek Call Hierarchy"),
+    ("editor.showIncomingCalls", "Editor", "Show Incoming Calls"),
+    ("editor.showOutgoingCalls", "Editor", "Show Outgoing Calls"),
+    ("editor.showTypeHierarchy", "Editor", "Peek Type Hierarchy"),
+    ("editor.showSupertypes", "Editor", "Show Supertypes"),
+    ("editor.showSubtypes", "Editor", "Show Subtypes"),
+    ("workbench.action.reopenWithEditor", "View", "Reopen Editor With..."),
     ("git.commit", "Git", "Commit"),
     ("perfview.show", "Developer", "Startup Performance"),
     ("workbench.action.tasks.runTask", "Tasks", "Run Task"),
@@ -449,8 +482,8 @@ fn seti_glyph(glyph: String, color: Rgba, size_px: f32) -> gpui::Div {
 
 const TERMINAL_ROW_HEIGHT_PX: f32 = 17.0;
 /// Editor line height and Consolas 14px advance width (for positioning widgets at the caret).
-const EDITOR_LINE_HEIGHT_PX: f32 = 19.0;
-const EDITOR_CHAR_WIDTH_PX: f32 = 7.7;
+const EDITOR_LINE_HEIGHT_PX: f32 = 22.0;
+const EDITOR_CHAR_WIDTH_PX: f32 = 8.4;
 /// Advance width of a Consolas 13px cell (used to size the PTY to the panel).
 const TERMINAL_CELL_WIDTH_PX: f32 = 7.2;
 const TERMINAL_PADDING_LEFT_PX: f32 = 20.0;
@@ -482,9 +515,9 @@ fn terminal_row_segments(line: &sabicode_terminal::TerminalLine, focused: bool) 
                 return;
             }
             let (fg, bg) = if cursor_cell && focused {
-                (sabicode_terminal::DEFAULT_TERMINAL_BG, Some(Rgba::new(0xAE, 0xAF, 0xAD, 0xFF)))
+                (palette::terminal_color(sabicode_terminal::DEFAULT_TERMINAL_BG), Some(palette::terminal_cursor()))
             } else {
-                (span.fg, span.bg)
+                (palette::terminal_color(span.fg), span.bg.map(palette::terminal_color))
             };
             out.push(TerminalSegment {
                 text,
@@ -575,7 +608,7 @@ impl SabiWorkbench {
             let lang = syntax_registry.detect_language("main.rs");
             tabs.push(EditorTab::new_untitled(
                 "main.rs",
-                "fn main() {\n    println!(\"Welcome to SabiCode!\");\n}\n",
+                "fn main() {\n    println!(\"Open a folder to get started.\");\n}\n",
                 lang,
             ));
         }
@@ -672,6 +705,7 @@ impl SabiWorkbench {
         .detach();
 
         let workspace_root_for_watch = workspace_root.clone();
+        palette::set_theme(&theme);
         let mut wb = Self {
             focus_handle: cx.focus_handle(),
             workspace_root,
@@ -679,7 +713,7 @@ impl SabiWorkbench {
             tree_rows,
             indexed_files,
             syntax_registry,
-            color_theme_setting: config.get_str("workbench.colorTheme").unwrap_or_else(|| "Default Dark Modern".into()),
+            color_theme_setting: config.get_str("workbench.colorTheme").unwrap_or_else(|| sabicode_theme::DEFAULT_COLOR_THEME.into()),
             theme,
             seti_icons,
             active_activity: ActivityView::Explorer,
@@ -987,6 +1021,9 @@ impl SabiWorkbench {
 
     pub fn open_or_focus_file(&mut self, path: &Path) {
         self.ext.details_active = false;
+        if self.custom_editor_open(path) {
+            return;
+        }
         if self.focused_group == 1 && self.split_editor_active {
             if let Some(existing_idx) = self
                 .split_tabs
@@ -1623,6 +1660,9 @@ impl SabiWorkbench {
     // ------------------------------------------------------------------------------------------
 
     fn save_active_tab(&mut self) {
+        if self.custom_save_active() {
+            return;
+        }
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -1676,15 +1716,13 @@ impl SabiWorkbench {
         let wanted = self
             .config
             .get_str("workbench.colorTheme")
-            .unwrap_or_else(|| "Default Dark Modern".into());
+            .unwrap_or_else(|| sabicode_theme::DEFAULT_COLOR_THEME.into());
         if wanted == self.color_theme_setting {
             return;
         }
         self.color_theme_setting = wanted.clone();
         let themes = if self.ext.roots.is_empty() {
-            sabicode_theme::builtin_extensions_dir()
-                .map(|d| sabicode_theme::list_color_themes(&d))
-                .unwrap_or_default()
+            sabicode_theme::list_color_themes_in(&sabicode_theme::builtin_extension_roots())
         } else {
             self.available_color_themes()
         };
@@ -1692,18 +1730,16 @@ impl SabiWorkbench {
             Some(found) => match VsCodeTheme::load_from_file(&found.path) {
                 Ok(theme) => {
                     self.theme = theme;
+                    palette::set_theme(&self.theme);
                     self.status_message = format!("Color theme: {}", found.label);
                 }
                 Err(e) => self.status_message = format!("Could not load color theme '{wanted}': {e}"),
             },
             // Like VS Code: an unknown theme (e.g. its extension was disabled or uninstalled) falls back to the default.
             None => {
-                if let Some(default) = sabicode_theme::find_theme_in(&themes, "Dark Modern")
-                    && let Ok(theme) = VsCodeTheme::load_from_file(&default.path)
-                {
-                    self.theme = theme;
-                }
-                self.status_message = format!("Color theme '{wanted}' not found; using Dark Modern.");
+                self.theme = VsCodeTheme::sabicode_sumi();
+                palette::set_theme(&self.theme);
+                self.status_message = format!("Color theme '{wanted}' not found. Using SabiCode Sumi.");
             }
         }
     }
@@ -1934,6 +1970,22 @@ impl SabiWorkbench {
             "selectPrevCodeAction" => self.lang_menu_move(-1),
             "acceptSelectedCodeAction" => self.lang_apply_action(self.lang.menu_selected),
             "hideCodeActionWidget" => self.lang.menu_open = false,
+            "editor.action.smartSelect.expand" => self.extra_smart_select(true),
+            "editor.action.smartSelect.shrink" => self.extra_smart_select(false),
+            "editor.action.inlineSuggest.commit" => self.extra_inline_commit(),
+            "editor.action.inlineSuggest.hide" => self.extra_inline_hide(),
+            "editor.action.inlineSuggest.showNext" => self.extra_inline_cycle(1),
+            "editor.action.inlineSuggest.showPrevious" => self.extra_inline_cycle(-1),
+            "editor.action.inlineSuggest.trigger" => self.extra_request_inline(true),
+            "editor.showCallHierarchy" | "editor.showIncomingCalls" | "references-view.showCallHierarchy" => {
+                self.hierarchy_start(hierarchy_view::HierKind::CallIncoming)
+            }
+            "editor.showOutgoingCalls" => self.hierarchy_start(hierarchy_view::HierKind::CallOutgoing),
+            "editor.showTypeHierarchy" | "editor.showSupertypes" | "references-view.showTypeHierarchy" => {
+                self.hierarchy_start(hierarchy_view::HierKind::TypeSuper)
+            }
+            "editor.showSubtypes" => self.hierarchy_start(hierarchy_view::HierKind::TypeSub),
+            "workbench.action.reopenWithEditor" => self.custom_reopen_with(),
             // Views
             "workbench.actions.view.problems" => {
                 self.panel_visible = true;
@@ -2104,6 +2156,7 @@ impl SabiWorkbench {
         ck.set_bool("parameterHintsVisible", self.lang.sig.is_some() && editor_text_focus);
         ck.set_bool("parameterHintsMultipleSignatures", self.lang.sig.as_ref().is_some_and(|h| h.signatures.len() > 1));
         ck.set_bool("codeActionMenuVisible", self.lang.menu_open && editor_text_focus);
+        ck.set_bool("inlineSuggestionVisible", editor_text_focus && self.extra_ghost_visible());
         ck.set_bool("findWidgetVisible", self.active_tab().is_some_and(|t| t.find_open));
         ck.set_bool("findInputFocussed", self.input_focus == InputFocus::EditorFind);
         ck.set_bool("terminalFocus", self.input_focus == InputFocus::Terminal && !self.quick_input_open);
@@ -2362,6 +2415,10 @@ impl SabiWorkbench {
         if self.active_tab().is_some_and(|t| t.webview.is_some()) {
             return;
         }
+        // Linked editing (e.g. HTML tag pairs): the edit is mirrored into the other ranges.
+        if (matches!(key, "backspace" | "delete") || typed.is_some()) && !ctrl && self.extra_linked_edit(key, typed) {
+            return;
+        }
         let tab_size = self.config.get_u64("editor.tabSize").unwrap_or(4) as usize;
         let insert_spaces = self.config.get_bool("editor.insertSpaces").unwrap_or(true);
         let Some(tab) = self.active_tab_mut() else {
@@ -2475,6 +2532,21 @@ impl SabiWorkbench {
         }
     }
 
+    /// `brand/<name>.svg`, or its `-dark` variant on a dark theme (brand manual: `-dark` on a dark `surface`).
+    fn brand_asset(&self, name: &str) -> SharedString {
+        let dark = self
+            .theme
+            .colors
+            .get("editor.background")
+            .map(|c| {
+                let v = c.to_u32();
+                let (r, g, b) = ((v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF);
+                r * 299 + g * 587 + b * 114 < 128_000
+            })
+            .unwrap_or(true);
+        format!("brand/{name}{}.svg", if dark { "-dark" } else { "" }).into()
+    }
+
     fn c(&self, key: &str, fallback_hex: u32) -> gpui::Rgba {
         self.theme
             .colors
@@ -2520,11 +2592,11 @@ impl SabiWorkbench {
                         div()
                             .w(px(18.0))
                             .h(if rep_expanded { px(58.0) } else { px(26.0) })
-                            .rounded(px(3.0))
+                            .rounded(px(2.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                            .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
                             .child(codicon(
                                 if rep_expanded {
                                     codicons::CHEVRON_DOWN
@@ -2579,9 +2651,9 @@ impl SabiWorkbench {
                                             .overflow_hidden()
                                             .text_size(px(13.0))
                                             .text_color(if pat.pattern.is_empty() {
-                                                rgb(0x868686)
+                                                tc(0x868686)
                                             } else {
-                                                rgb(0xCCCCCC)
+                                                tc(0xCCCCCC)
                                             })
                                             .child(if pat.pattern.is_empty() {
                                                 SharedString::from("Search")
@@ -2600,9 +2672,9 @@ impl SabiWorkbench {
                                                 div()
                                                     .w(px(20.0))
                                                     .h(px(20.0))
-                                                    .rounded(px(3.0))
+                                                    .rounded(px(2.0))
                                                     .bg(if pat.is_case_sensitive {
-                                                        rgb(0x0078D4)
+                                                        tc(0x0078D4)
                                                     } else {
                                                         input_bg
                                                     })
@@ -2627,9 +2699,9 @@ impl SabiWorkbench {
                                                 div()
                                                     .w(px(20.0))
                                                     .h(px(20.0))
-                                                    .rounded(px(3.0))
+                                                    .rounded(px(2.0))
                                                     .bg(if pat.is_word_match {
-                                                        rgb(0x0078D4)
+                                                        tc(0x0078D4)
                                                     } else {
                                                         input_bg
                                                     })
@@ -2652,9 +2724,9 @@ impl SabiWorkbench {
                                                 div()
                                                     .w(px(20.0))
                                                     .h(px(20.0))
-                                                    .rounded(px(3.0))
+                                                    .rounded(px(2.0))
                                                     .bg(if pat.is_reg_exp {
-                                                        rgb(0x0078D4)
+                                                        tc(0x0078D4)
                                                     } else {
                                                         input_bg
                                                     })
@@ -2700,9 +2772,9 @@ impl SabiWorkbench {
                                             .items_center()
                                             .text_size(px(13.0))
                                             .text_color(if rep_text.is_empty() {
-                                                rgb(0x868686)
+                                                tc(0x868686)
                                             } else {
-                                                rgb(0xCCCCCC)
+                                                tc(0xCCCCCC)
                                             })
                                             .on_mouse_up(
                                                 MouseButton::Left,
@@ -2721,11 +2793,11 @@ impl SabiWorkbench {
                                         div()
                                             .w(px(22.0))
                                             .h(px(22.0))
-                                            .rounded(px(3.0))
+                                            .rounded(px(2.0))
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                            .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
                                             .child(codicon(codicons::REPLACE_ALL, 16.0))
                                             .on_mouse_up(
                                                 MouseButton::Left,
@@ -2744,7 +2816,7 @@ impl SabiWorkbench {
                     .px(px(20.0))
                     .pb(px(6.0))
                     .text_size(px(12.0))
-                    .text_color(rgba(0xCCCCCC99))
+                    .text_color(tca(0xCCCCCC99))
                     .child(format!("{total_matches} results in {file_count} files")),
             )
             // `.results` Tree of FileSearchMatch & LineSearchMatch rows
@@ -2770,7 +2842,7 @@ impl SabiWorkbench {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                            .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -2801,13 +2873,13 @@ impl SabiWorkbench {
                                     .child(
                                         div()
                                             .text_size(px(13.0))
-                                            .text_color(rgb(0xCCCCCC))
+                                            .text_color(tc(0xCCCCCC))
                                             .child(SharedString::from(fm.file_name)),
                                     )
                                     .children((!fm.dir_display.is_empty()).then(|| {
                                         div()
                                             .text_size(px(11.0))
-                                            .text_color(rgb(0x868686))
+                                            .text_color(tc(0x868686))
                                             .child(SharedString::from(fm.dir_display))
                                     })),
                             )
@@ -2816,9 +2888,9 @@ impl SabiWorkbench {
                                 div()
                                     .px(px(6.0))
                                     .h(px(16.0))
-                                    .rounded(px(8.0))
-                                    .bg(rgb(0x4D4D4D))
-                                    .text_color(rgb(0xFFFFFF))
+                                    .rounded(px(2.0))
+                                    .bg(tc(0x4D4D4D))
+                                    .text_color(tk("badge.foreground", 0xFFFFFF))
                                     .text_size(px(10.0))
                                     .flex()
                                     .items_center()
@@ -2848,7 +2920,7 @@ impl SabiWorkbench {
                                     .items_center()
                                     .overflow_hidden()
                                     .text_size(px(12.0))
-                                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                                    .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -2862,18 +2934,18 @@ impl SabiWorkbench {
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgb(0xCCCCCC))
+                                            .text_color(tc(0xCCCCCC))
                                             .child(SharedString::from(lm.preview_before)),
                                     )
                                     .child(
                                         div()
-                                            .bg(rgba(0x9E6A0366))
-                                            .text_color(rgb(0xFFFFFF))
+                                            .bg(tca(0x9E6A0366))
+                                            .text_color(tc(0xFFFFFF))
                                             .child(SharedString::from(lm.preview_match)),
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgb(0x9D9D9D))
+                                            .text_color(tc(0x9D9D9D))
                                             .child(SharedString::from(lm.preview_after)),
                                     ),
                             );
@@ -2890,7 +2962,7 @@ impl SabiWorkbench {
     }
 
     /// Renders an Editor Group (`group_idx == 0` primary, `group_idx == 1` split right).
-    /// When `tabs` in the group is empty, renders the official VS Code Empty Editor Group Watermark (`letterpress-dark.svg` + `.watermark-entry` shortcuts from `editorgroupview.css`).
+    /// When `tabs` in the group is empty, renders the Empty Editor Group Watermark: the SabiCode letterpress + `.watermark-entry` shortcuts (`editorgroupview.css`).
     fn render_editor_group(&self, group_idx: usize, cx: &mut Context<Self>) -> gpui::Div {
         let border_col = self.c("sideBar.border", 0x2B2B2B);
         let ed_bg = self.c("editor.background", 0x1F1F1F);
@@ -2927,7 +2999,23 @@ impl SabiWorkbench {
                         cx.notify();
                     }),
                 )
-                .child(svg().path("icons/letterpress-dark.svg").size(px(200.0)))
+                // SabiCode letterpress: the one-ink torii in the theme's border tone, and the brand motto
+                // in the display face (brand manual: the logo, never decoration).
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(16.0))
+                        .child(svg().path("brand/sabicode-mark-mono.svg").w(px(160.0)).h(px(126.0)).text_color(tk("sabicode.letterpress", 0x3A332B)))
+                        .child(
+                            div()
+                                .font_family(DISPLAY_FONT)
+                                .text_size(px(20.0))
+                                .text_color(tc(0x9D9D9D))
+                                .child("An editor that ages well."),
+                        ),
+                )
                 .child(
                     div()
                         .w(px(280.0))
@@ -2956,8 +3044,8 @@ impl SabiWorkbench {
                                     .items_center()
                                     .justify_between()
                                     .text_size(px(13.0))
-                                    .text_color(rgb(0xCCCCCC))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF12)).cursor_pointer())
+                                    .text_color(tc(0xCCCCCC))
+                                    .hover(|s| s.bg(tca(0xFFFFFF12)).cursor_pointer())
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -2970,12 +3058,12 @@ impl SabiWorkbench {
                                         div()
                                             .px(px(6.0))
                                             .py(px(1.0))
-                                            .rounded(px(3.0))
-                                            .bg(rgba(0x8080802B))
+                                            .rounded(px(2.0))
+                                            .bg(tca(0x8080802B))
                                             .border_1()
-                                            .border_color(rgba(0x33333399))
+                                            .border_color(tca(0x33333399))
                                             .text_size(px(11.0))
-                                            .text_color(rgb(0x9D9D9D))
+                                            .text_color(tc(0x9D9D9D))
                                             .child(kb),
                                     )
                             }),
@@ -3001,9 +3089,12 @@ impl SabiWorkbench {
             .icon_for_file(&cur_tab.title, Some(&cur_tab.language.id));
         let squiggles = self.squiggles_for(cur_tab.file_path.as_deref());
         let (lang_hl, lang_inlays) = self.lang_decorations(cur_tab);
+        let semantic = self.extra_semantic_decorations(cur_tab);
+        let ghost_rows = if is_group_focused { self.extra_ghost_rows(cur_tab) } else { None };
+        let ghost_fg = self.c("editorGhostText.foreground", 0x8C8C8C);
         let visible_lines = cur_tab.visible_lines_with(
             &self.theme,
-            sabicode_editor::Decorations { squiggles: &squiggles, highlights: &lang_hl, inlays: &lang_inlays },
+            sabicode_editor::Decorations { squiggles: &squiggles, highlights: &lang_hl, inlays: &lang_inlays, foregrounds: &semantic },
         );
         let lens_lines = self.lang_lenses_by_line(cur_tab);
         let caret_line = cur_tab.primary_lsp_position().0;
@@ -3085,7 +3176,7 @@ impl SabiWorkbench {
                         div().h_full().flex().flex_row().children(
                             group_tabs.iter().enumerate().map(|(idx, tab)| {
                                 let is_active = idx == active_idx;
-                                let dirty = tab.buffer.is_dirty();
+                                let dirty = tab.is_dirty();
                                 let tab_icon = self
                                     .seti_icons
                                     .icon_for_file(&tab.title, Some(&tab.language.id));
@@ -3127,7 +3218,7 @@ impl SabiWorkbench {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                            .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
                                             .child(codicon(
                                                 if dirty {
                                                     codicons::CIRCLE_FILLED
@@ -3174,7 +3265,7 @@ impl SabiWorkbench {
                             .items_center()
                             .gap(px(4.0))
                             .pr(px(10.0))
-                            .text_color(rgb(0xCCCCCC))
+                            .text_color(tc(0xCCCCCC))
                             .child(
                                 div()
                                     .w(px(22.0))
@@ -3183,7 +3274,7 @@ impl SabiWorkbench {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
                                     .child(codicon(codicons::SPLIT_HORIZONTAL, 16.0))
                                     .on_mouse_up(
                                         MouseButton::Left,
@@ -3201,7 +3292,7 @@ impl SabiWorkbench {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
                                     .child(codicon(codicons::ELLIPSIS, 16.0)),
                             ),
                     ),
@@ -3222,7 +3313,7 @@ impl SabiWorkbench {
                     .items_center()
                     .justify_between()
                     .text_size(px(12.0))
-                    .text_color(rgb(0x9D9D9D))
+                    .text_color(tc(0x9D9D9D))
                     .child(
                         div().flex().flex_row().items_center().gap(px(4.0)).children(
                             breadcrumb_segments.iter().enumerate().map(|(i, seg)| {
@@ -3248,27 +3339,27 @@ impl SabiWorkbench {
                         div()
                             .h(px(28.0))
                             .px(px(8.0))
-                            .bg(rgb(0x202020))
+                            .bg(tc(0x202020))
                             .border_1()
-                            .border_color(rgb(0x454545))
+                            .border_color(tc(0x454545))
                             .rounded(px(4.0))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .text_color(rgb(0xCCCCCC))
+                            .text_color(tc(0xCCCCCC))
                             .child(codicon(codicons::SEARCH, 14.0))
                             .child(
                                 div()
                                     .w(px(160.0))
                                     .h(px(22.0))
                                     .px(px(6.0))
-                                    .bg(rgb(0x313131))
+                                    .bg(tc(0x313131))
                                     .border_1()
                                     .border_color(if find_focused {
                                         act_border
                                     } else {
-                                        rgb(0x3C3C3C)
+                                        tc(0x3C3C3C)
                                     })
                                     .rounded(px(2.0))
                                     .flex()
@@ -3291,11 +3382,11 @@ impl SabiWorkbench {
                                 div()
                                     .w(px(20.0))
                                     .h(px(20.0))
-                                    .rounded(px(3.0))
+                                    .rounded(px(2.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
                                     .child(codicon(codicons::ARROW_RIGHT, 14.0))
                                     .on_mouse_up(
                                         MouseButton::Left,
@@ -3312,11 +3403,11 @@ impl SabiWorkbench {
                                 div()
                                     .w(px(20.0))
                                     .h(px(20.0))
-                                    .rounded(px(3.0))
+                                    .rounded(px(2.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
                                     .child(codicon(codicons::CLOSE, 14.0))
                                     .on_mouse_up(
                                         MouseButton::Left,
@@ -3340,11 +3431,11 @@ impl SabiWorkbench {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .text_size(px(14.0))
                     .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
                         this.focused_group = group_idx;
-                        let dy = ev.delta.pixel_delta(px(19.0)).y;
+                        let dy = ev.delta.pixel_delta(px(EDITOR_LINE_HEIGHT_PX)).y;
                         let lines = if dy < px(0.0) { 3 } else { -3 };
                         if let Some(tab) = this.active_tab_mut() {
                             tab.scroll_lines(lines);
@@ -3366,21 +3457,21 @@ impl SabiWorkbench {
                                 let is_stop_line = stop_line == Some(line_idx + 1);
                                 let row_bg = if is_stop_line {
                                     // `editor.stackFrameHighlightBackground` (#ffff0033 on the editor background).
-                                    rgb(0x4B4B1F)
+                                    tc(0x4B4B1F)
                                 } else if vline.is_active_line && is_group_focused {
-                                    rgb(0x262626)
+                                    tc(0x262626)
                                 } else {
                                     ed_bg
                                 };
                                 let bp_path = cur_path.clone();
                                 let num_fg = if vline.is_active_line && is_group_focused {
-                                    rgb(0xCCCCCC)
+                                    tc(0xCCCCCC)
                                 } else {
-                                    rgb(0x6E7681)
+                                    tc(0x6E7681)
                                 };
 
                                 let row = div()
-                                    .h(px(19.0))
+                                    .h(px(EDITOR_LINE_HEIGHT_PX))
                                     .w_full()
                                     .bg(row_bg)
                                     .flex()
@@ -3412,21 +3503,21 @@ impl SabiWorkbench {
                                                     .left(px(0.0))
                                                     .top(px(0.0))
                                                     .w(px(18.0))
-                                                    .h(px(19.0))
+                                                    .h(px(EDITOR_LINE_HEIGHT_PX))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .cursor_pointer()
                                                     .children(bp.map(|(enabled, verified)| {
-                                                        div().size(px(10.0)).rounded(px(5.0)).bg(if enabled && verified { rgb(0xE51400) } else { rgb(0x848484) })
+                                                        div().size(px(10.0)).rounded(px(5.0)).bg(if enabled && verified { tc(0xE51400) } else { tc(0x848484) })
                                                     }))
                                                     .children(is_stop_line.then(|| {
-                                                        div().absolute().left(px(2.0)).top(px(1.0)).text_color(rgb(0xFFCC00)).child(debug_view_icon("debug-stackframe"))
+                                                        div().absolute().left(px(2.0)).top(px(1.0)).text_color(tc(0xFFCC00)).child(debug_view_icon("debug-stackframe"))
                                                     }))
                                                     // Lightbulb (`lightBulbWidget.ts`, gutter variant): opens the Quick Fix menu.
                                                     .children(bulb_here.filter(|_| bp.is_none() && !is_stop_line).map(|autofix| {
                                                         div()
-                                                            .text_color(if autofix { rgb(0x75BEFF) } else { rgb(0xFFCC00) })
+                                                            .text_color(if autofix { tc(0x75BEFF) } else { tc(0xFFCC00) })
                                                             .child(debug_view_icon(if autofix { "lightbulb-autofix" } else { "lightbulb" }))
                                                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                                                 cx.stop_propagation();
@@ -3466,10 +3557,14 @@ impl SabiWorkbench {
                                             .child(if let Some(diff_kind) = vline.gutter_diff {
                                                 div()
                                                     .w(px(3.0))
-                                                    .h(px(19.0))
-                                                    .bg(rgba(diff_kind.color().to_u32()))
+                                                    .h(px(EDITOR_LINE_HEIGHT_PX))
+                                                    .bg(match diff_kind {
+                                                        sabicode_git::GutterDiffKind::Added => tk("editorGutter.addedBackground", 0x2EA043),
+                                                        sabicode_git::GutterDiffKind::Modified => tk("editorGutter.modifiedBackground", 0x0078D4),
+                                                        sabicode_git::GutterDiffKind::DeletedBelow => tk("editorGutter.deletedBackground", 0xF85149),
+                                                    })
                                             } else {
-                                                div().w(px(3.0)).h(px(19.0))
+                                                div().w(px(3.0)).h(px(EDITOR_LINE_HEIGHT_PX))
                                             })
                                             .on_mouse_up(
                                                 MouseButton::Left,
@@ -3510,7 +3605,7 @@ impl SabiWorkbench {
                                                     .when(seg.italic, |d| d.italic())
                                                     .when(seg.bold, |d| d.font_weight(gpui::FontWeight::BOLD))
                                                     .when_some(seg.background, |d, c| d.bg(rgba(c.to_u32())))
-                                                    .when(seg.inlay, |d| d.rounded(px(3.0)))
+                                                    .when(seg.inlay, |d| d.rounded(px(2.0)))
                                                     .when(seg.selected, |d| d.bg(sel_bg))
                                                     .when_some(seg.squiggle, |d, c| {
                                                         d.text_decoration_1()
@@ -3526,7 +3621,23 @@ impl SabiWorkbench {
                                                 div().w(px(2.0)).h(px(16.0)).ml(px(-1.0)).bg(caret_col)
                                             })),
                                     );
-                                div().w_full().flex().flex_col().children(lens_row).child(row)
+                                // Multi-line ghost text continues below the caret line.
+                                let ghost = ghost_rows.as_ref().filter(|(l, _)| *l == line_idx).map(|(_, lines)| {
+                                    lines
+                                        .iter()
+                                        .map(|l| {
+                                            div()
+                                                .h(px(EDITOR_LINE_HEIGHT_PX))
+                                                .pl(px(vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX))
+                                                .flex()
+                                                .items_center()
+                                                .whitespace_nowrap()
+                                                .text_color(ghost_fg)
+                                                .child(SharedString::from(l.replace('\t', "    ")))
+                                        })
+                                        .collect::<Vec<_>>()
+                                });
+                                div().w_full().flex().flex_col().children(lens_row).child(row).children(ghost.into_iter().flatten())
                             })),
                     )
                     // 96px Minimap
@@ -3536,7 +3647,7 @@ impl SabiWorkbench {
                             .h_full()
                             .bg(ed_bg)
                             .border_l_1()
-                            .border_color(rgb(0x252526))
+                            .border_color(tc(0x252526))
                             .p(px(6.0))
                             .flex()
                             .flex_col()
@@ -3547,9 +3658,9 @@ impl SabiWorkbench {
                                     .h(px(2.0))
                                     .w(px(bar_w))
                                     .bg(if vl.is_active_line {
-                                        rgb(0x0078D4)
+                                        tc(0x0078D4)
                                     } else {
-                                        rgb(0x3B3B3B)
+                                        tc(0x3B3B3B)
                                     })
                             })),
                     ),
@@ -3567,10 +3678,10 @@ impl SabiWorkbench {
                     .top(px(suggest_pos.0))
                     .left(px(suggest_pos.1))
                     .w(px(430.0))
-                    .bg(rgb(0x202020))
+                    .bg(tc(0x202020))
                     .border_1()
-                    .border_color(rgb(0x454545))
-                    .rounded(px(6.0))
+                    .border_color(tc(0x454545))
+                    .rounded(px(4.0))
                     .p(px(4.0))
                     .flex()
                     .flex_col()
@@ -3582,18 +3693,18 @@ impl SabiWorkbench {
                             .h(px(22.0))
                             .w_full()
                             .px(px(8.0))
-                            .rounded(px(3.0))
+                            .rounded(px(2.0))
                             .bg(if is_sel {
-                                rgb(0x04395E)
+                                tc(0x04395E)
                             } else {
-                                rgb(0x202020)
+                                tc(0x202020)
                             })
                             .text_color(if is_sel {
-                                rgb(0xFFFFFF)
+                                tc(0xFFFFFF)
                             } else {
-                                rgb(0xCCCCCC)
+                                tc(0xCCCCCC)
                             })
-                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                            .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                             .flex()
                             .flex_row()
                             .items_center()
@@ -3624,9 +3735,9 @@ impl SabiWorkbench {
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(if is_sel {
-                                        rgb(0xCCCCCC)
+                                        tc(0xCCCCCC)
                                     } else {
-                                        rgb(0x868686)
+                                        tc(0x868686)
                                     })
                                     .child(SharedString::from(item.detail)),
                             )
@@ -3637,9 +3748,9 @@ impl SabiWorkbench {
                             .px(px(8.0))
                             .pt(px(4.0))
                             .border_t_1()
-                            .border_color(rgb(0x313131))
+                            .border_color(tc(0x313131))
                             .text_size(px(11.0))
-                            .text_color(rgb(0x9D9D9D))
+                            .text_color(tc(0x9D9D9D))
                             .child(SharedString::from(selected_doc))
                     }))
             }))
@@ -3658,10 +3769,10 @@ impl SabiWorkbench {
                             .top(px(suggest_pos.0))
                             .left(px(suggest_pos.1 + 30.0))
                             .w(px(460.0))
-                            .bg(rgb(0x202020))
+                            .bg(tc(0x202020))
                             .border_1()
-                            .border_color(rgb(0x454545))
-                            .rounded(px(6.0))
+                            .border_color(tc(0x454545))
+                            .rounded(px(4.0))
                             .flex()
                             .flex_col()
                             .overflow_hidden()
@@ -3671,10 +3782,10 @@ impl SabiWorkbench {
                                     .px(px(10.0))
                                     .py(px(6.0))
                                     .border_b_1()
-                                    .border_color(rgb(0x313131))
-                                    .font_family("Consolas")
+                                    .border_color(tc(0x313131))
+                                    .font_family(MONO_FONT)
                                     .text_size(px(13.0))
-                                    .text_color(rgb(0xDCDCAA))
+                                    .text_color(tc(0xDCDCAA))
                                     .child(SharedString::from(hover.signature)),
                             ))
                             // Documentation Body
@@ -3683,7 +3794,7 @@ impl SabiWorkbench {
                                     .px(px(10.0))
                                     .py(px(6.0))
                                     .text_size(px(12.0))
-                                    .text_color(rgb(0xCCCCCC))
+                                    .text_color(tc(0xCCCCCC))
                                     .child(SharedString::from(strip_inline_markdown(&hover.doc_comment))),
                             )
                             // Hover Status Bar (`editorHoverWidget.statusBarBackground` `#252526`)
@@ -3691,15 +3802,15 @@ impl SabiWorkbench {
                                 div()
                                     .h(px(24.0))
                                     .px(px(10.0))
-                                    .bg(rgb(0x252526))
+                                    .bg(tc(0x252526))
                                     .border_t_1()
-                                    .border_color(rgb(0x313131))
+                                    .border_color(tc(0x313131))
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0x9D9D9D))
+                                    .text_color(tc(0x9D9D9D))
                                     .child(format!("Defined in {}", hover.defined_in))
                                     .child(
                                         div()
@@ -3709,7 +3820,7 @@ impl SabiWorkbench {
                                             .gap(px(10.0))
                                             .children(def_target.map(|p| {
                                                 div()
-                                                    .text_color(rgb(0x3794FF))
+                                                    .text_color(tc(0x3794FF))
                                                     .hover(|s| s.cursor_pointer())
                                                     .child("Go to Definition (F12)")
                                                     .on_mouse_up(
@@ -3780,10 +3891,10 @@ impl SabiWorkbench {
                         .h(px(22.0))
                         .w_full()
                         .px(px(10.0))
-                        .rounded(px(3.0))
-                        .bg(if is_sel { rgb(0x04395E) } else { quick_bg })
-                        .text_color(if is_sel { rgb(0xFFFFFF) } else { rgb(0xCCCCCC) })
-                        .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                        .rounded(px(2.0))
+                        .bg(if is_sel { tc(0x04395E) } else { quick_bg })
+                        .text_color(if is_sel { tc(0xFFFFFF) } else { tc(0xCCCCCC) })
+                        .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -3798,7 +3909,7 @@ impl SabiWorkbench {
                             }),
                         )
                         .child(div().flex().flex_row().items_center().gap(px(6.0)).child(debug_view_icon("tools")).child(SharedString::from(t.label.clone())))
-                        .child(div().text_size(px(11.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(match t.group {
+                        .child(div().text_size(px(11.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(match t.group {
                             Some(sabicode_tasks::TaskGroup::Build) => format!("{} · build", t.source),
                             Some(sabicode_tasks::TaskGroup::Test) => format!("{} · test", t.source),
                             None => t.source.clone(),
@@ -3812,7 +3923,7 @@ impl SabiWorkbench {
                     .w_full()
                     .px(px(10.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(0x9D9D9D))
+                    .text_color(tc(0x9D9D9D))
                     .flex()
                     .items_center()
                     .child(SharedString::from(format!(
@@ -3827,7 +3938,7 @@ impl SabiWorkbench {
                     };
                     let mut rows: Vec<gpui::Div> = Vec::new();
                     if !placeholder.is_empty() {
-                        rows.push(div().h(px(22.0)).px(px(10.0)).text_size(px(12.0)).text_color(rgb(0x9D9D9D)).flex().items_center().child(SharedString::from(placeholder)));
+                        rows.push(div().h(px(22.0)).px(px(10.0)).text_size(px(12.0)).text_color(tc(0x9D9D9D)).flex().items_center().child(SharedString::from(placeholder)));
                     }
                     rows.extend(self.exthost_pick_items().into_iter().enumerate().take(12).map(|(idx, (_, label, desc))| {
                         let is_sel = idx == selected_idx;
@@ -3835,10 +3946,10 @@ impl SabiWorkbench {
                             .h(px(22.0))
                             .w_full()
                             .px(px(10.0))
-                            .rounded(px(3.0))
-                            .bg(if is_sel { rgb(0x04395E) } else { quick_bg })
-                            .text_color(if is_sel { rgb(0xFFFFFF) } else { rgb(0xCCCCCC) })
-                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                            .rounded(px(2.0))
+                            .bg(if is_sel { tc(0x04395E) } else { quick_bg })
+                            .text_color(if is_sel { tc(0xFFFFFF) } else { tc(0xCCCCCC) })
+                            .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                             .flex()
                             .flex_row()
                             .items_center()
@@ -3853,7 +3964,7 @@ impl SabiWorkbench {
                                 }),
                             )
                             .child(Self::render_icon_label(&label))
-                            .child(div().text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(desc)))
+                            .child(div().text_size(px(12.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(desc)))
                     }));
                     rows
                 }
@@ -3864,7 +3975,7 @@ impl SabiWorkbench {
                 .w_full()
                 .px(px(10.0))
                 .text_size(px(12.0))
-                .text_color(rgb(0x9D9D9D))
+                .text_color(tc(0x9D9D9D))
                 .flex()
                 .items_center()
                 .child("Rename symbol: type the new name, press Enter to rename or Escape to cancel")]
@@ -3880,18 +3991,18 @@ impl SabiWorkbench {
                         .h(px(22.0))
                         .w_full()
                         .px(px(10.0))
-                        .rounded(px(3.0))
+                        .rounded(px(2.0))
                         .bg(if is_sel {
-                            rgb(0x04395E)
+                            tc(0x04395E)
                         } else {
                             quick_bg
                         })
                         .text_color(if is_sel {
-                            rgb(0xFFFFFF)
+                            tc(0xFFFFFF)
                         } else {
-                            rgb(0xCCCCCC)
+                            tc(0xCCCCCC)
                         })
-                        .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                        .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -3909,12 +4020,12 @@ impl SabiWorkbench {
                             div()
                                 .px(px(6.0))
                                 .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(rgba(0x8080802B))
+                                .rounded(px(2.0))
+                                .bg(tca(0x8080802B))
                                 .border_1()
-                                .border_color(rgba(0x33333399))
+                                .border_color(tca(0x33333399))
                                 .text_size(px(11.0))
-                                .text_color(rgb(0xCCCCCC))
+                                .text_color(tc(0xCCCCCC))
                                 .child(cmd.keybinding),
                         )
                 })
@@ -3933,18 +4044,18 @@ impl SabiWorkbench {
                         .h(px(22.0))
                         .w_full()
                         .px(px(10.0))
-                        .rounded(px(3.0))
+                        .rounded(px(2.0))
                         .bg(if is_sel {
-                            rgb(0x04395E)
+                            tc(0x04395E)
                         } else {
                             quick_bg
                         })
                         .text_color(if is_sel {
-                            rgb(0xFFFFFF)
+                            tc(0xFFFFFF)
                         } else {
-                            rgb(0xCCCCCC)
+                            tc(0xCCCCCC)
                         })
-                        .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                        .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -3977,7 +4088,7 @@ impl SabiWorkbench {
                         .child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(rgb(0x868686))
+                                .text_color(tc(0x868686))
                                 .child(format!("Ln {}", sym.line + 1)),
                         )
                 })
@@ -3994,18 +4105,18 @@ impl SabiWorkbench {
                         .h(px(22.0))
                         .w_full()
                         .px(px(10.0))
-                        .rounded(px(3.0))
+                        .rounded(px(2.0))
                         .bg(if is_sel {
-                            rgb(0x04395E)
+                            tc(0x04395E)
                         } else {
                             quick_bg
                         })
                         .text_color(if is_sel {
-                            rgb(0xFFFFFF)
+                            tc(0xFFFFFF)
                         } else {
-                            rgb(0xCCCCCC)
+                            tc(0xCCCCCC)
                         })
-                        .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                        .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -4025,7 +4136,7 @@ impl SabiWorkbench {
                         .children((!fm.entry.dir_display.is_empty()).then(|| {
                             div()
                                 .text_size(px(11.0))
-                                .text_color(rgb(0x868686))
+                                .text_color(tc(0x868686))
                                 .child(SharedString::from(fm.entry.dir_display))
                         }))
                 })
@@ -4046,7 +4157,7 @@ impl SabiWorkbench {
                     .bg(quick_bg)
                     .border_1()
                     .border_color(widget_border)
-                    .rounded(px(6.0))
+                    .rounded(px(8.0))
                     .p(px(6.0))
                     .flex()
                     .flex_col()
@@ -4057,7 +4168,7 @@ impl SabiWorkbench {
                             .h(px(26.0))
                             .w_full()
                             .px(px(8.0))
-                            .bg(rgb(0x313131))
+                            .bg(tc(0x313131))
                             .border_1()
                             .border_color(act_border)
                             .rounded(px(2.0))
@@ -4065,9 +4176,9 @@ impl SabiWorkbench {
                             .items_center()
                             .text_size(px(13.0))
                             .text_color(if query_str.is_empty() {
-                                rgb(0x868686)
+                                tc(0x868686)
                             } else {
-                                rgb(0xFFFFFF)
+                                tc(0xFFFFFF)
                             })
                             .child(if query_str.is_empty() && self.quick_input_mode == QuickInputMode::Task {
                                 SharedString::from("Select the task to run").into_any_element()
@@ -4132,9 +4243,9 @@ impl SabiWorkbench {
                             .items_center()
                             .text_size(px(13.0))
                             .text_color(if commit_msg.is_empty() {
-                                rgb(0x868686)
+                                tc(0x868686)
                             } else {
-                                rgb(0xCCCCCC)
+                                tc(0xCCCCCC)
                             })
                             .on_mouse_up(
                                 MouseButton::Left,
@@ -4154,8 +4265,8 @@ impl SabiWorkbench {
                         div()
                             .h(px(28.0))
                             .w_full()
-                            .bg(rgb(0x0078D4))
-                            .hover(|s| s.bg(rgb(0x026EC1)).cursor_pointer())
+                            .bg(tk("button.background", 0x0078D4))
+                            .hover(|s| s.bg(tc(0x026EC1)).cursor_pointer())
                             .rounded(px(4.0))
                             .flex()
                             .flex_row()
@@ -4163,7 +4274,7 @@ impl SabiWorkbench {
                             .justify_center()
                             .gap(px(6.0))
                             .text_size(px(13.0))
-                            .text_color(rgb(0xFFFFFF))
+                            .text_color(tk("button.foreground", 0xFFFFFF))
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -4200,8 +4311,8 @@ impl SabiWorkbench {
                                     .items_center()
                                     .justify_between()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0xCCCCCC))
-                                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                                    .text_color(tc(0xCCCCCC))
+                                    .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -4237,11 +4348,11 @@ impl SabiWorkbench {
                                                 div()
                                                     .w(px(18.0))
                                                     .h(px(18.0))
-                                                    .rounded(px(3.0))
+                                                    .rounded(px(2.0))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                                    .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
                                                     .child(codicon(codicons::REMOVE, 14.0))
                                                     .on_mouse_up(
                                                         MouseButton::Left,
@@ -4259,9 +4370,9 @@ impl SabiWorkbench {
                                                 div()
                                                     .px(px(6.0))
                                                     .h(px(16.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(rgb(0x4D4D4D))
-                                                    .text_color(rgb(0xFFFFFF))
+                                                    .rounded(px(2.0))
+                                                    .bg(tc(0x4D4D4D))
+                                                    .text_color(tk("badge.foreground", 0xFFFFFF))
                                                     .text_size(px(10.0))
                                                     .flex()
                                                     .items_center()
@@ -4289,7 +4400,7 @@ impl SabiWorkbench {
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
-                                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                                            .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                                             .on_mouse_up(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
@@ -4321,7 +4432,7 @@ impl SabiWorkbench {
                                                         (!item.dir_display.is_empty()).then(|| {
                                                             div()
                                                                 .text_size(px(11.0))
-                                                                .text_color(rgb(0x868686))
+                                                                .text_color(tc(0x868686))
                                                                 .child(SharedString::from(
                                                                     item.dir_display,
                                                                 ))
@@ -4339,12 +4450,12 @@ impl SabiWorkbench {
                                                         div()
                                                             .w(px(18.0))
                                                             .h(px(18.0))
-                                                            .rounded(px(3.0))
+                                                            .rounded(px(2.0))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
                                                             .hover(|s| {
-                                                                s.bg(rgba(0xFFFFFF18))
+                                                                s.bg(tca(0xFFFFFF18))
                                                                     .cursor_pointer()
                                                             })
                                                             .child(codicon(codicons::REMOVE, 14.0))
@@ -4395,8 +4506,8 @@ impl SabiWorkbench {
                                     .items_center()
                                     .justify_between()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0xCCCCCC))
-                                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                                    .text_color(tc(0xCCCCCC))
+                                    .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -4432,11 +4543,11 @@ impl SabiWorkbench {
                                                 div()
                                                     .w(px(18.0))
                                                     .h(px(18.0))
-                                                    .rounded(px(3.0))
+                                                    .rounded(px(2.0))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .hover(|s| s.bg(rgba(0xFFFFFF18)).cursor_pointer())
+                                                    .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
                                                     .child(codicon(codicons::ADD, 14.0))
                                                     .on_mouse_up(
                                                         MouseButton::Left,
@@ -4454,9 +4565,9 @@ impl SabiWorkbench {
                                                 div()
                                                     .px(px(6.0))
                                                     .h(px(16.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(rgb(0x4D4D4D))
-                                                    .text_color(rgb(0xFFFFFF))
+                                                    .rounded(px(2.0))
+                                                    .bg(tc(0x4D4D4D))
+                                                    .text_color(tk("badge.foreground", 0xFFFFFF))
                                                     .text_size(px(10.0))
                                                     .flex()
                                                     .items_center()
@@ -4487,7 +4598,7 @@ impl SabiWorkbench {
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
-                                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                                            .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                                             .on_mouse_up(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
@@ -4519,7 +4630,7 @@ impl SabiWorkbench {
                                                         (!item.dir_display.is_empty()).then(|| {
                                                             div()
                                                                 .text_size(px(11.0))
-                                                                .text_color(rgb(0x868686))
+                                                                .text_color(tc(0x868686))
                                                                 .child(SharedString::from(
                                                                     item.dir_display,
                                                                 ))
@@ -4537,12 +4648,12 @@ impl SabiWorkbench {
                                                         div()
                                                             .w(px(18.0))
                                                             .h(px(18.0))
-                                                            .rounded(px(3.0))
+                                                            .rounded(px(2.0))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
                                                             .hover(|s| {
-                                                                s.bg(rgba(0xFFFFFF18))
+                                                                s.bg(tca(0xFFFFFF18))
                                                                     .cursor_pointer()
                                                             })
                                                             .child(codicon(
@@ -4568,12 +4679,12 @@ impl SabiWorkbench {
                                                         div()
                                                             .w(px(18.0))
                                                             .h(px(18.0))
-                                                            .rounded(px(3.0))
+                                                            .rounded(px(2.0))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
                                                             .hover(|s| {
-                                                                s.bg(rgba(0xFFFFFF18))
+                                                                s.bg(tca(0xFFFFFF18))
                                                                     .cursor_pointer()
                                                             })
                                                             .child(codicon(codicons::ADD, 14.0))
@@ -4657,7 +4768,7 @@ impl SabiWorkbench {
                     .pl(px(TERMINAL_PADDING_LEFT_PX))
                     .pr(px(12.0))
                     .py(px(4.0))
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .text_size(px(13.0))
                     .flex()
                     .flex_col()
@@ -4677,7 +4788,7 @@ impl SabiWorkbench {
                                     .when(seg.bold, |d| d.font_weight(gpui::FontWeight::BOLD))
                                     .when(seg.italic, |d| d.italic())
                                     .when(seg.underline, |d| d.underline())
-                                    .when(seg.cursor_outline, |d| d.border_1().border_color(rgb(0xAEAFAD)))
+                                    .when(seg.cursor_outline, |d| d.border_1().border_color(tc(0xAEAFAD)))
                                     .child(SharedString::from(seg.text))
                             }))
                     })),
@@ -4700,14 +4811,14 @@ impl SabiWorkbench {
                             .px(px(8.0))
                             .border_l_2()
                             .border_color(if is_sel { act_border } else { rgba(0x00000000) })
-                            .bg(if is_sel { rgb(0x2A2D2E) } else { rgba(0x00000000) })
-                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                            .bg(if is_sel { tc(0x2A2D2E) } else { rgba(0x00000000) })
+                            .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
                             .text_size(px(12.0))
-                            .text_color(if is_sel { rgb(0xFFFFFF) } else { rgb(0xCCCCCC) })
+                            .text_color(if is_sel { tc(0xFFFFFF) } else { tc(0xCCCCCC) })
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -4732,7 +4843,7 @@ impl SabiWorkbench {
                 .px(px(20.0))
                 .py(px(10.0))
                 .text_size(px(13.0))
-                .text_color(rgb(0x9D9D9D))
+                .text_color(tc(0x9D9D9D))
                 .child("No problems have been detected in the workspace.");
         }
 
@@ -4766,7 +4877,7 @@ impl SabiWorkbench {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(13.0))
-                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                    .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -4794,14 +4905,14 @@ impl SabiWorkbench {
                                     .min_w(px(0.0))
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .text_color(rgb(0xCCCCCC))
+                                    .text_color(tc(0xCCCCCC))
                                     .child(SharedString::from(message)),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0x868686))
+                                    .text_color(tc(0x868686))
                                     .child(format!("{} [Ln {}, Col {}]", diag.source, diag.line + 1, diag.column + 1)),
                             ),
                     )
@@ -4809,7 +4920,7 @@ impl SabiWorkbench {
                         div()
                             .flex_shrink_0()
                             .text_size(px(12.0))
-                            .text_color(rgb(0x9D9D9D))
+                            .text_color(tc(0x9D9D9D))
                             .child(SharedString::from(diag.relative_path)),
                     )
             }))
@@ -4833,8 +4944,16 @@ impl Render for SabiWorkbench {
             }
         }
         let tab_size = self.config.get_u64("editor.tabSize").unwrap_or(4).max(1) as usize;
+        // Rows that fit the editor area (title bar, tabs, breadcrumbs, status bar and the panel around it).
+        let chrome = vscode_layout::TITLE_BAR_HEIGHT_PX
+            + vscode_layout::EDITOR_TAB_HEIGHT_PX
+            + vscode_layout::BREADCRUMBS_HEIGHT_PX
+            + vscode_layout::STATUS_BAR_HEIGHT_PX
+            + if self.panel_visible { vscode_layout::DEFAULT_PANEL_HEIGHT_PX } else { 0.0 };
+        let rows = ((f32::from(window.viewport_size().height) - chrome) / EDITOR_LINE_HEIGHT_PX).floor().max(1.0) as usize;
         for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
             t.tab_size = tab_size;
+            t.visible_line_count = rows;
         }
         if self.panel_visible && self.active_panel_tab == PanelTab::Terminal {
             self.terminal_service.ensure_terminal(&self.workspace_root);
@@ -4910,6 +5029,9 @@ impl Render for SabiWorkbench {
             ActivityView::Extensions,
         ];
         activities.extend((0..self.xf.containers.len()).map(|i| ActivityView::Contributed(i as u16)));
+        if self.lang.hier.kind.is_some() {
+            activities.push(ActivityView::References);
+        }
 
         let panel_tabs = [
             PanelTab::Problems,
@@ -4944,11 +5066,12 @@ impl Render for SabiWorkbench {
 
         div()
             .track_focus(&self.focus_handle(cx))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.webview_blur()))
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .font_family("Segoe UI")
+            .font_family(UI_FONT)
             .text_size(px(13.0))
             .bg(ed_bg)
             .text_color(ed_fg)
@@ -4983,7 +5106,7 @@ impl Render for SabiWorkbench {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(svg().path("icons/vscode-icon.svg").size(px(16.0))),
+                                    .child(gpui::img(self.brand_asset("sabicode-mark")).w(px(18.0)).h(px(14.0))),
                             )
                             .children(
                                 [
@@ -5006,7 +5129,7 @@ impl Render for SabiWorkbench {
                                         .items_center()
                                         .text_size(px(13.0))
                                         .text_color(title_fg)
-                                        .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                        .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
                                         .child(label)
                                 }),
                             ),
@@ -5027,7 +5150,7 @@ impl Render for SabiWorkbench {
                                     .items_center()
                                     .justify_center()
                                     .text_color(title_fg)
-                                    .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
                                     .child(codicon(codicons::ARROW_LEFT, 16.0)),
                             )
                             .child(
@@ -5038,20 +5161,20 @@ impl Render for SabiWorkbench {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_color(rgb(0x6E6E6E))
+                                    .text_color(tc(0x6E6E6E))
                                     .child(codicon(codicons::ARROW_RIGHT, 16.0)),
                             )
                             .child(
                                 div()
                                     .w(px(420.0))
                                     .h(px(22.0))
-                                    .bg(rgb(0x242424))
+                                    .bg(tc(0x242424))
                                     .border_1()
-                                    .border_color(rgb(0x3C3C3C))
-                                    .rounded(px(6.0))
+                                    .border_color(tc(0x3C3C3C))
+                                    .rounded(px(4.0))
                                     .hover(|s| {
-                                        s.bg(rgb(0x2A2A2A))
-                                            .border_color(rgb(0x4B4B4B))
+                                        s.bg(tc(0x2A2A2A))
+                                            .border_color(tc(0x4B4B4B))
                                             .cursor_pointer()
                                     })
                                     .flex()
@@ -5063,7 +5186,7 @@ impl Render for SabiWorkbench {
                                     .text_color(title_fg)
                                     .child(
                                         div()
-                                            .text_color(rgb(0x9D9D9D))
+                                            .text_color(tc(0x9D9D9D))
                                             .child(codicon(codicons::SEARCH, 14.0)),
                                     )
                                     .child(SharedString::from(ws_name.clone()))
@@ -5098,7 +5221,7 @@ impl Render for SabiWorkbench {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                            .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
                                             .child(codicon(sidebar_toggle_icon, 16.0))
                                             .on_mouse_up(
                                                 MouseButton::Left,
@@ -5116,7 +5239,7 @@ impl Render for SabiWorkbench {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                            .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
                                             .child(codicon(panel_toggle_icon, 16.0))
                                             .on_mouse_up(
                                                 MouseButton::Left,
@@ -5134,7 +5257,7 @@ impl Render for SabiWorkbench {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                            .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
                                             .child(codicon(codicons::LAYOUT_SIDEBAR_RIGHT_OFF, 16.0)),
                                     )
                                     .child(
@@ -5145,7 +5268,7 @@ impl Render for SabiWorkbench {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .hover(|s| s.bg(rgba(0xFFFFFF14)).cursor_pointer())
+                                            .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
                                             .child(codicon(codicons::LAYOUT, 16.0)),
                                     ),
                             )
@@ -5157,7 +5280,7 @@ impl Render for SabiWorkbench {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+                                    .hover(|s| s.bg(tca(0xFFFFFF1A)))
                                     .child(codicon(codicons::CHROME_MINIMIZE, 16.0))
                                     .on_mouse_up(
                                         MouseButton::Left,
@@ -5173,7 +5296,7 @@ impl Render for SabiWorkbench {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1A)))
+                                    .hover(|s| s.bg(tca(0xFFFFFF1A)))
                                     .child(codicon(codicons::CHROME_MAXIMIZE, 16.0))
                                     .on_mouse_up(
                                         MouseButton::Left,
@@ -5258,9 +5381,9 @@ impl Render for SabiWorkbench {
                                                     .right(px(6.0))
                                                     .px(px(4.0))
                                                     .h(px(15.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(rgb(0x0078D4))
-                                                    .text_color(rgb(0xFFFFFF))
+                                                    .rounded(px(2.0))
+                                                    .bg(tk("button.background", 0x0078D4))
+                                                    .text_color(tk("button.foreground", 0xFFFFFF))
                                                     .text_size(px(9.0))
                                                     .flex()
                                                     .items_center()
@@ -5349,7 +5472,11 @@ impl Render for SabiWorkbench {
                             let v = self.xf.explorer_views.clone();
                             self.render_view_sections(v, cx)
                         });
-                        let debug_viewlet = (active_view == ActivityView::RunAndDebug).then(|| self.render_debug_viewlet(cx));
+                        let debug_viewlet = match active_view {
+                            ActivityView::RunAndDebug => Some(self.render_debug_viewlet(cx)),
+                            ActivityView::References => Some(self.render_hierarchy_viewlet(cx).into_any_element()),
+                            _ => None,
+                        };
                         let ext_viewlet = (active_view == ActivityView::Extensions)
                             .then(|| self.render_extensions_viewlet(cx));
 
@@ -5373,7 +5500,7 @@ impl Render for SabiWorkbench {
                                     .items_center()
                                     .justify_between()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0xCCCCCC))
+                                    .text_color(tc(0xCCCCCC))
                                     .child(SharedString::from(view_title))
                                     .child(
                                         div()
@@ -5393,7 +5520,7 @@ impl Render for SabiWorkbench {
                                                             .items_center()
                                                             .justify_center()
                                                             .hover(|s| {
-                                                                s.bg(rgba(0xFFFFFF14))
+                                                                s.bg(tca(0xFFFFFF14))
                                                                     .cursor_pointer()
                                                             })
                                                             .child(codicon(codicons::REFRESH, 16.0))
@@ -5423,7 +5550,7 @@ impl Render for SabiWorkbench {
                                                     .items_center()
                                                     .justify_center()
                                                     .hover(|s| {
-                                                        s.bg(rgba(0xFFFFFF14)).cursor_pointer()
+                                                        s.bg(tca(0xFFFFFF14)).cursor_pointer()
                                                     })
                                                     .child(codicon(codicons::ELLIPSIS, 16.0)),
                                             ),
@@ -5455,7 +5582,7 @@ impl Render for SabiWorkbench {
                                             .items_center()
                                             .justify_between()
                                             .text_size(px(11.0))
-                                            .text_color(rgb(0xCCCCCC))
+                                            .text_color(tc(0xCCCCCC))
                                             .child(
                                                 div()
                                                     .flex()
@@ -5510,20 +5637,20 @@ impl Render for SabiWorkbench {
                                                     .pl(px(indent_px))
                                                     .pr(px(8.0))
                                                     .bg(if is_selected {
-                                                        rgb(0x04395E)
+                                                        tc(0x04395E)
                                                     } else {
                                                         side_bg
                                                     })
                                                     .text_color(if is_selected {
-                                                        rgb(0xFFFFFF)
+                                                        tc(0xFFFFFF)
                                                     } else {
                                                         side_fg
                                                     })
                                                     .hover(|s| {
                                                         s.bg(if is_selected {
-                                                            rgb(0x04395E)
+                                                            tc(0x04395E)
                                                         } else {
-                                                            rgb(0x2A2D2E)
+                                                            tc(0x2A2D2E)
                                                         })
                                                         .cursor_pointer()
                                                     })
@@ -5588,9 +5715,9 @@ impl Render for SabiWorkbench {
                                                     .items_center()
                                                     .gap(px(4.0))
                                                     .text_size(px(11.0))
-                                                    .text_color(rgb(0xCCCCCC))
+                                                    .text_color(tc(0xCCCCCC))
                                                     .hover(|s| {
-                                                        s.bg(rgb(0x2A2D2E)).cursor_pointer()
+                                                        s.bg(tc(0x2A2D2E)).cursor_pointer()
                                                     })
                                                     .on_mouse_up(
                                                         MouseButton::Left,
@@ -5631,9 +5758,9 @@ impl Render for SabiWorkbench {
                                                                 .items_center()
                                                                 .gap(px(6.0))
                                                                 .text_size(px(12.0))
-                                                                .text_color(rgb(0xCCCCCC))
+                                                                .text_color(tc(0xCCCCCC))
                                                                 .hover(|s| {
-                                                                    s.bg(rgb(0x2A2D2E))
+                                                                    s.bg(tc(0x2A2D2E))
                                                                         .cursor_pointer()
                                                                 })
                                                                 .on_mouse_up(
@@ -5680,7 +5807,7 @@ impl Render for SabiWorkbench {
                                             .items_center()
                                             .gap(px(4.0))
                                             .text_size(px(11.0))
-                                            .text_color(rgb(0xCCCCCC))
+                                            .text_color(tc(0xCCCCCC))
                                             .child(codicon(codicons::CHEVRON_RIGHT, 16.0))
                                             .child("TIMELINE"),
                                     )
@@ -5731,7 +5858,7 @@ impl Render for SabiWorkbench {
                                         .px(px(20.0))
                                         .py(px(8.0))
                                         .text_size(px(12.0))
-                                        .text_color(rgb(0x9D9D9D))
+                                        .text_color(tc(0x9D9D9D))
                                         .child("No forwarded ports."),
                                 };
                                 let active_shell_title = self
@@ -5778,12 +5905,12 @@ impl Render for SabiWorkbench {
                                                                 panel_bg
                                                             })
                                                             .text_color(if active {
-                                                                rgb(0xFFFFFF)
+                                                                tc(0xFFFFFF)
                                                             } else {
-                                                                rgb(0x9D9D9D)
+                                                                tc(0x9D9D9D)
                                                             })
                                                             .hover(|s| {
-                                                                s.text_color(rgb(0xFFFFFF))
+                                                                s.text_color(tc(0xFFFFFF))
                                                                     .cursor_pointer()
                                                             })
                                                             .child(pt.label())
@@ -5810,7 +5937,7 @@ impl Render for SabiWorkbench {
                                                     .items_center()
                                                     .gap(px(8.0))
                                                     .text_size(px(12.0))
-                                                    .text_color(rgb(0xCCCCCC))
+                                                    .text_color(tc(0xCCCCCC))
                                                     .child(
                                                         div()
                                                             .flex()
@@ -5830,12 +5957,12 @@ impl Render for SabiWorkbench {
                                                         div()
                                                             .w(px(20.0))
                                                             .h(px(20.0))
-                                                            .rounded(px(3.0))
+                                                            .rounded(px(2.0))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
                                                             .hover(|s| {
-                                                                s.bg(rgba(0xFFFFFF18))
+                                                                s.bg(tca(0xFFFFFF18))
                                                                     .cursor_pointer()
                                                             })
                                                             .child(codicon(codicons::ADD, 16.0))
@@ -5863,12 +5990,12 @@ impl Render for SabiWorkbench {
                                                         div()
                                                             .w(px(20.0))
                                                             .h(px(20.0))
-                                                            .rounded(px(3.0))
+                                                            .rounded(px(2.0))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
                                                             .hover(|s| {
-                                                                s.bg(rgba(0xFFFFFF18))
+                                                                s.bg(tca(0xFFFFFF18))
                                                                     .cursor_pointer()
                                                             })
                                                             .child(codicon(codicons::TRASH, 16.0))
@@ -5942,7 +6069,7 @@ impl Render for SabiWorkbench {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -5970,7 +6097,7 @@ impl Render for SabiWorkbench {
                                     .px(px(6.0))
                                     .flex()
                                     .items_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                                     .child(codicon(codicons::SYNC, 14.0)),
                             )
                             .child({
@@ -5983,7 +6110,7 @@ impl Render for SabiWorkbench {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -6000,14 +6127,14 @@ impl Render for SabiWorkbench {
                             .children(self.lsp.status_summary().map(|s| {
                                 div()
                                     .px(px(8.0))
-                                    .text_color(rgb(0xCCCCCC))
+                                    .text_color(tc(0xCCCCCC))
                                     .child(SharedString::from(s))
                             }))
                             .children(self.render_ext_status_items(false, cx))
                             .children((!self.status_message.is_empty()).then(|| {
                                 div()
                                     .px(px(8.0))
-                                    .text_color(rgb(0x4EC9B0))
+                                    .text_color(tc(0x4EC9B0))
                                     .child(SharedString::from(self.status_message.clone()))
                             })),
                     )
@@ -6026,7 +6153,7 @@ impl Render for SabiWorkbench {
                                     .px(px(8.0))
                                     .flex()
                                     .items_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                                     .child(if cursor_count > 1 {
                                         format!("Ln {ln}, Col {col} ({cursor_count} cursors)")
                                     } else {
@@ -6039,7 +6166,7 @@ impl Render for SabiWorkbench {
                                     .px(px(8.0))
                                     .flex()
                                     .items_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                                     .child("Spaces: 4"),
                             )
                             .child(
@@ -6048,7 +6175,7 @@ impl Render for SabiWorkbench {
                                     .px(px(8.0))
                                     .flex()
                                     .items_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                                     .child(encoding_label),
                             )
                             .child(
@@ -6057,7 +6184,7 @@ impl Render for SabiWorkbench {
                                     .px(px(8.0))
                                     .flex()
                                     .items_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                                     .child(eol_label),
                             )
                             .child(
@@ -6068,7 +6195,7 @@ impl Render for SabiWorkbench {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                                     .child(codicon(codicons::CODE, 14.0))
                                     .child(SharedString::from(lang_name)),
                             )
@@ -6078,7 +6205,7 @@ impl Render for SabiWorkbench {
                                     .px(px(8.0))
                                     .flex()
                                     .items_center()
-                                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                                    .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                                     .child(codicon(codicons::BELL, 14.0)),
                             ),
                     ),
@@ -6113,10 +6240,9 @@ pub fn run_workbench_app(
         })
         .run(move |cx: &mut App| {
             // Register official VS Code `codicon.ttf` and `seti.ttf` fonts in DirectWrite
-            let _ = cx.text_system().add_fonts(vec![
-                Cow::Borrowed(CODICON_TTF),
-                Cow::Borrowed(SETI_TTF),
-            ]);
+            let mut fonts = vec![Cow::Borrowed(CODICON_TTF), Cow::Borrowed(SETI_TTF)];
+            fonts.extend(BRAND_FONTS.iter().map(|f| Cow::Borrowed(*f)));
+            let _ = cx.text_system().add_fonts(fonts);
 
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             let ws = workspace_root.clone();

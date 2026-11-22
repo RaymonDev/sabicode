@@ -315,6 +315,37 @@ class SymbolInformation {
 		if (a instanceof Location) { this.location = a; this.containerName = b; } else { this.containerName = a; this.location = new Location(c, b); }
 	}
 }
+class SemanticTokensLegend { constructor(tokenTypes, tokenModifiers = []) { this.tokenTypes = tokenTypes; this.tokenModifiers = tokenModifiers; } }
+class SemanticTokens { constructor(data, resultId) { this.data = data; this.resultId = resultId; } }
+/** `SemanticTokensBuilder`: absolute tokens -> the relative 5-integer encoding. */
+class SemanticTokensBuilder {
+	constructor(legend) { this._legend = legend; this._tokens = []; }
+	push(a, b, c, d, e) {
+		if (typeof a === 'number') { this._tokens.push([a, b, c, d, e || 0]); return; }
+		const types = this._legend ? this._legend.tokenTypes : [];
+		const mods = this._legend ? this._legend.tokenModifiers : [];
+		const t = types.indexOf(b);
+		if (t < 0) { return; }
+		let m = 0;
+		for (const x of c || []) { const i = mods.indexOf(x); if (i >= 0) { m |= 1 << i; } }
+		this._tokens.push([a.start.line, a.start.character, a.end.character - a.start.character, t, m]);
+	}
+	build(resultId) {
+		const sorted = this._tokens.slice().sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+		const data = []; let pl = 0, pc = 0;
+		for (const [l, c, len, t, m] of sorted) { data.push(l - pl, l === pl ? c - pc : c, len, t, m); pl = l; pc = c; }
+		return new SemanticTokens(new Uint32Array(data), resultId);
+	}
+}
+class FoldingRange { constructor(start, end, kind) { this.start = start; this.end = end; this.kind = kind; } }
+class SelectionRange { constructor(range, parent) { this.range = range; this.parent = parent; } }
+class LinkedEditingRanges { constructor(ranges, wordPattern) { this.ranges = ranges; this.wordPattern = wordPattern; } }
+class InlineCompletionItem { constructor(insertText, range, command) { this.insertText = insertText; this.range = range; this.command = command; } }
+class InlineCompletionList { constructor(items) { this.items = items; } }
+class CallHierarchyItem { constructor(kind, name, detail, uri, range, selectionRange) { Object.assign(this, { kind, name, detail, uri, range, selectionRange }); } }
+class CallHierarchyIncomingCall { constructor(from, fromRanges) { this.from = from; this.fromRanges = fromRanges; } }
+class CallHierarchyOutgoingCall { constructor(to, fromRanges) { this.to = to; this.fromRanges = fromRanges; } }
+class TypeHierarchyItem { constructor(kind, name, detail, uri, range, selectionRange) { Object.assign(this, { kind, name, detail, uri, range, selectionRange }); } }
 class CodeActionKind {
 	constructor(value) { this.value = value; }
 	append(part) { return new CodeActionKind(this.value ? this.value + '.' + part : part); }
@@ -376,6 +407,8 @@ module.exports = {
 	Disposable, EventEmitter, noneEvent, CancellationTokenSource, CancellationError, Uri,
 	Position, Range, Selection, TextEdit, WorkspaceEdit, ThemeColor, ThemeIcon, MarkdownString, SnippetString,
 	Diagnostic, DiagnosticRelatedInformation, Location, CompletionItem, CompletionList, Hover, CodeAction, CodeActionKind,
+	SemanticTokensLegend, SemanticTokens, SemanticTokensBuilder, FoldingRange, SelectionRange, LinkedEditingRanges,
+	InlineCompletionItem, InlineCompletionList, CallHierarchyItem, CallHierarchyIncomingCall, CallHierarchyOutgoingCall, TypeHierarchyItem,
 	SignatureHelp, SignatureInformation, ParameterInformation, InlayHint, InlayHintLabelPart, CodeLens, DocumentHighlight, DocumentSymbol, SymbolInformation,
 	TreeItem, RelativePattern, TabInputText,
 	...enums,

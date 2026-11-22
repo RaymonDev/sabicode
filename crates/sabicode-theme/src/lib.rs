@@ -87,6 +87,7 @@ pub mod codicons {
     pub const FOLDER_OPENED: &str = "\u{eaf7}";
     pub const GIT_COMMIT: &str = "\u{eafc}";
     pub const PRESERVE_CASE: &str = "\u{eb2e}";
+    pub const REFERENCES: &str = "\u{eb36}";
     pub const REFRESH: &str = "\u{eb37}";
     pub const REGEX: &str = "\u{eb38}";
     pub const REMOTE: &str = "\u{eb3a}";
@@ -359,6 +360,126 @@ struct RawThemeFile {
     pub colors: HashMap<String, String>,
     #[serde(rename = "tokenColors", default)]
     pub token_colors: Vec<RawTokenRule>,
+    #[serde(rename = "semanticHighlighting", default)]
+    pub semantic_highlighting: Option<bool>,
+    #[serde(rename = "semanticTokenColors", default)]
+    pub semantic_token_colors: HashMap<String, serde_json::Value>,
+}
+
+/// A `semanticTokenColors` entry: `type.modifier…:language` selector and its style
+/// (`colorThemeData.ts` `readSemanticTokenRule`).
+#[derive(Debug, Clone)]
+pub struct SemanticTokenRule {
+    pub ty: String,
+    pub modifiers: Vec<String>,
+    pub language: Option<String>,
+    pub style: SemanticStyle,
+}
+
+/// Style of a semantic token; `None` = not set by this rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SemanticStyle {
+    pub foreground: Option<Rgba>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+}
+
+/// `parseClassifierString`: `type.mod1.mod2:language`.
+fn parse_classifier(s: &str) -> (String, Vec<String>, Option<String>) {
+    let (rest, lang) = match s.split_once(':') {
+        Some((r, l)) => (r, Some(l.to_string())),
+        None => (s, None),
+    };
+    let mut parts = rest.split('.');
+    let ty = parts.next().unwrap_or("*").to_string();
+    (ty, parts.map(str::to_string).collect(), lang)
+}
+
+fn semantic_style_of(v: &serde_json::Value) -> SemanticStyle {
+    match v {
+        serde_json::Value::String(hex) => SemanticStyle { foreground: Rgba::from_hex(hex), ..Default::default() },
+        serde_json::Value::Object(o) => {
+            let mut st = SemanticStyle { foreground: o.get("foreground").and_then(|f| f.as_str()).and_then(Rgba::from_hex), ..Default::default() };
+            if let Some(fs) = o.get("fontStyle").and_then(|f| f.as_str()) {
+                st.bold = Some(fs.contains("bold"));
+                st.italic = Some(fs.contains("italic"));
+                st.underline = Some(fs.contains("underline"));
+            }
+            for (k, slot) in [("bold", &mut st.bold), ("italic", &mut st.italic), ("underline", &mut st.underline)] {
+                if let Some(b) = o.get(k).and_then(|b| b.as_bool()) {
+                    *slot = Some(b);
+                }
+            }
+            st
+        }
+        _ => SemanticStyle::default(),
+    }
+}
+
+/// Semantic token types and their TextMate `scopesToProbe` (`tokenClassificationRegistry.ts`,
+/// `registerTokenType` / `registerTokenStyleDefault`): `(selector, [scopes to probe])`.
+const SEMANTIC_DEFAULTS: &[(&str, &[&str])] = &[
+    ("comment", &["comment"]),
+    ("string", &["string"]),
+    ("keyword", &["keyword.control"]),
+    ("number", &["constant.numeric"]),
+    ("regexp", &["constant.regexp"]),
+    ("operator", &["keyword.operator"]),
+    ("namespace", &["entity.name.namespace"]),
+    ("type", &["entity.name.type", "support.type"]),
+    ("struct", &["entity.name.type.struct"]),
+    ("class", &["entity.name.type.class", "support.class"]),
+    ("interface", &["entity.name.type.interface"]),
+    ("enum", &["entity.name.type.enum"]),
+    ("typeParameter", &["entity.name.type.parameter"]),
+    ("function", &["entity.name.function", "support.function"]),
+    ("method", &["entity.name.function.member", "support.function"]),
+    ("macro", &["entity.name.function.preprocessor"]),
+    ("variable", &["variable.other.readwrite", "entity.name.variable"]),
+    ("parameter", &["variable.parameter"]),
+    ("property", &["variable.other.property"]),
+    ("enumMember", &["variable.other.enummember"]),
+    ("event", &["variable.other.event"]),
+    ("decorator", &["entity.name.decorator", "entity.name.function"]),
+    ("variable.readonly", &["variable.other.constant"]),
+    ("property.readonly", &["variable.other.constant.property"]),
+    ("type.defaultLibrary", &["support.type"]),
+    ("class.defaultLibrary", &["support.class"]),
+    ("interface.defaultLibrary", &["support.class"]),
+    ("variable.defaultLibrary", &["support.variable", "support.other.variable"]),
+    ("variable.defaultLibrary.readonly", &["support.constant"]),
+    ("property.defaultLibrary", &["support.variable.property"]),
+    ("property.defaultLibrary.readonly", &["support.constant.property"]),
+    ("function.defaultLibrary", &["support.function"]),
+    ("member.defaultLibrary", &["support.function"]),
+];
+
+/// Type hierarchy of semantic token types (`getTypeHierarchy`: `member` is a deprecated `method`).
+fn type_hierarchy(ty: &str) -> Vec<&str> {
+    match ty {
+        "member" => vec!["member", "method"],
+        t => vec![t],
+    }
+}
+
+/// `TokenSelector.match`: -1 for no match, else a score (language 10, type 100 - level, modifiers 100 each).
+fn selector_score(sel_ty: &str, sel_mods: &[String], sel_lang: Option<&str>, ty: &str, mods: &[&str], lang: &str) -> i32 {
+    let mut score = 0;
+    if let Some(l) = sel_lang {
+        if l != lang {
+            return -1;
+        }
+        score += 10;
+    }
+    if sel_ty != "*" {
+        let Some(level) = type_hierarchy(ty).iter().position(|t| *t == sel_ty) else { return -1 };
+        score += 100 - level as i32;
+    }
+    if sel_mods.iter().any(|m| !mods.contains(&m.as_str())) {
+        return -1;
+    }
+    score + sel_mods.len() as i32 * 100
 }
 
 #[derive(Debug, Clone)]
@@ -429,6 +550,9 @@ pub struct VsCodeTheme {
     pub name: String,
     pub colors: HashMap<String, Rgba>,
     pub token_rules: Vec<TokenRule>,
+    /// `semanticHighlighting` (inherited through `include`).
+    pub semantic_highlighting: bool,
+    pub semantic_rules: Vec<SemanticTokenRule>,
 }
 
 impl VsCodeTheme {
@@ -476,7 +600,16 @@ impl VsCodeTheme {
             name: "Dark Modern".into(),
             colors,
             token_rules: Vec::new(),
+            semantic_highlighting: true,
+            semantic_rules: Vec::new(),
         }
+    }
+
+    /// SabiCode Sumi, the default theme, compiled in so the brand colors never depend on finding
+    /// `extensions/theme-sabicode` on disk.
+    pub fn sabicode_sumi() -> Self {
+        const SUMI: &str = include_str!("../../../extensions/theme-sabicode/themes/sabicode-sumi.json");
+        Self::from_text(SUMI, Path::new("sabicode-sumi.json")).unwrap_or_else(|_| Self::dark_modern_default())
     }
 
     /// Loads a VS Code theme `.json` file from disk, recursively resolving any `"include"` base themes.
@@ -484,11 +617,18 @@ impl VsCodeTheme {
         let path = path.as_ref();
         let raw_text = fs::read_to_string(path)
             .map_err(|e| ThemeError::Io(path.display().to_string(), e))?;
-        let raw: RawThemeFile = parse_jsonc(&raw_text)
+        Self::from_text(&raw_text, path)
+    }
+
+    /// Parses a theme file's text; `path` resolves `"include"` and names a nameless theme.
+    fn from_text(raw_text: &str, path: &Path) -> Result<Self, ThemeError> {
+        let raw: RawThemeFile = parse_jsonc(raw_text)
             .map_err(|e| ThemeError::Json(path.display().to_string(), e))?;
 
         let mut merged_colors = HashMap::new();
         let mut merged_tokens = Vec::new();
+        let mut semantic_highlighting = false;
+        let mut semantic_rules = Vec::new();
 
         if let Some(inc) = &raw.include {
             if let Some(parent_dir) = path.parent() {
@@ -497,6 +637,8 @@ impl VsCodeTheme {
                     let base = Self::load_from_file(&inc_path)?;
                     merged_colors.extend(base.colors);
                     merged_tokens.extend(base.token_rules);
+                    semantic_highlighting = base.semantic_highlighting;
+                    semantic_rules.extend(base.semantic_rules);
                 }
             }
         }
@@ -525,7 +667,17 @@ impl VsCodeTheme {
             });
         }
 
+        if let Some(sh) = raw.semantic_highlighting {
+            semantic_highlighting = sh;
+        }
+        for (sel, v) in &raw.semantic_token_colors {
+            let (ty, modifiers, language) = parse_classifier(sel);
+            semantic_rules.push(SemanticTokenRule { ty, modifiers, language, style: semantic_style_of(v) });
+        }
+
         Ok(Self {
+            semantic_highlighting,
+            semantic_rules,
             // The name keys tokenization caches, so a nameless theme must still get a distinct one.
             name: raw.name.unwrap_or_else(|| {
                 path.file_stem()
@@ -535,6 +687,51 @@ impl VsCodeTheme {
             colors: merged_colors,
             token_rules: merged_tokens,
         })
+    }
+
+    /// Style of a semantic token (`ColorThemeData.getTokenStyle`): the theme's `semanticTokenColors`
+    /// rules, then — for properties they leave unset — the default rules' TextMate `scopesToProbe`.
+    pub fn semantic_token_style(&self, ty: &str, modifiers: &[&str], language: &str) -> SemanticStyle {
+        let mut result = SemanticStyle::default();
+        let mut score = [-1i32; 4];
+        let process = |match_score: i32, st: &SemanticStyle, score: &mut [i32; 4], result: &mut SemanticStyle| {
+            if st.foreground.is_some() && score[0] <= match_score {
+                score[0] = match_score;
+                result.foreground = st.foreground;
+            }
+            for (i, (src, dst)) in [(st.bold, &mut result.bold), (st.italic, &mut result.italic), (st.underline, &mut result.underline)].into_iter().enumerate() {
+                if src.is_some() && score[i + 1] <= match_score {
+                    score[i + 1] = match_score;
+                    *dst = src;
+                }
+            }
+        };
+        for r in &self.semantic_rules {
+            let m = selector_score(&r.ty, &r.modifiers, r.language.as_deref(), ty, modifiers, language);
+            if m >= 0 {
+                process(m, &r.style, &mut score, &mut result);
+            }
+        }
+        if score.contains(&-1) {
+            for s in score.iter_mut().filter(|s| **s != -1) {
+                *s = i32::MAX;
+            }
+            for (sel, probes) in SEMANTIC_DEFAULTS {
+                let (sty, smods, _) = parse_classifier(sel);
+                let m = selector_score(&sty, &smods, None, ty, modifiers, language);
+                if m < 0 {
+                    continue;
+                }
+                // `resolveScopes`: the first probe some theme rule styles.
+                if let Some(st) = probes.iter().find_map(|scope| {
+                    let r = self.resolve_token_style(&[scope]);
+                    r.foreground.map(|fg| SemanticStyle { foreground: Some(fg), bold: Some(r.bold), italic: Some(r.italic), underline: Some(r.underline) })
+                }) {
+                    process(m, &st, &mut score, &mut result);
+                }
+            }
+        }
+        result
     }
 
     pub fn color_or(&self, key: &str, fallback: Rgba) -> Rgba {
@@ -635,6 +832,36 @@ pub struct ColorThemeContribution {
 
 /// Locates the built-in extensions folder independently of the current working directory:
 /// `<exe dir>/extensions` (packaged), `<cwd>/reference/vscode/extensions`, then the source tree (`cargo run`).
+/// SabiCode's own built-in extensions (the repo's `extensions/`: the SabiCode color themes). Packaged
+/// builds merge them into `<exe>/extensions`, next to VS Code's built-ins.
+pub fn sabicode_extensions_dir() -> Option<PathBuf> {
+    let candidates = [
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("extensions"))),
+        Some(PathBuf::from("extensions")),
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.join("theme-sabicode").is_dir())
+}
+
+/// Every built-in extension folder: SabiCode's own first, then VS Code's (deduplicated, sorted per base).
+pub fn builtin_extension_roots() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for base in [sabicode_extensions_dir(), builtin_extensions_dir()].into_iter().flatten() {
+        let Ok(rd) = fs::read_dir(&base) else { continue };
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        for d in dirs {
+            let canon = d.canonicalize().unwrap_or_else(|_| d.clone());
+            if !out.iter().any(|o| o.canonicalize().unwrap_or_else(|_| o.clone()) == canon) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
 pub fn builtin_extensions_dir() -> Option<PathBuf> {
     let candidates = [
         std::env::current_exe()
@@ -721,13 +948,14 @@ pub fn find_theme_in(themes: &[ColorThemeContribution], wanted: &str) -> Option<
     })
 }
 
-/// Loads the theme named by `workbench.colorTheme`, falling back to Dark Modern.
-pub fn load_color_theme(ext_dir: Option<&Path>, wanted: &str) -> VsCodeTheme {
-    ext_dir
-        .and_then(|d| find_color_theme(d, wanted).map(|t| t.path))
-        .or_else(|| ext_dir.map(|d| d.join("theme-defaults/themes/dark_modern.json")))
-        .and_then(|p| VsCodeTheme::load_from_file(p).ok())
-        .unwrap_or_else(VsCodeTheme::dark_modern_default)
+/// The default `workbench.colorTheme`.
+pub const DEFAULT_COLOR_THEME: &str = "SabiCode Sumi";
+
+/// Loads the built-in theme named by `workbench.colorTheme`, falling back to SabiCode Sumi.
+pub fn load_color_theme(wanted: &str) -> VsCodeTheme {
+    find_theme_in(&list_color_themes_in(&builtin_extension_roots()), wanted)
+        .and_then(|t| VsCodeTheme::load_from_file(t.path).ok())
+        .unwrap_or_else(VsCodeTheme::sabicode_sumi)
 }
 
 #[cfg(test)]
@@ -744,7 +972,43 @@ mod theme_discovery_tests {
         assert_eq!(modern.label, "Dark Modern");
         let monokai = find_color_theme(&dir, "Monokai").expect("monokai");
         let theme = VsCodeTheme::load_from_file(&monokai.path).unwrap();
-        assert_ne!(theme.name, load_color_theme(Some(&dir), "Dark Modern").name);
+        assert_ne!(theme.name, load_color_theme("Dark Modern").name);
         assert!(find_color_theme(&dir, "No Such Theme").is_none());
+    }
+
+    #[test]
+    fn test_sabicode_themes_are_builtin() {
+        let themes = list_color_themes_in(&builtin_extension_roots());
+        let sumi = find_theme_in(&themes, DEFAULT_COLOR_THEME).expect("sumi");
+        assert_eq!(sumi.ui_theme, "vs-dark");
+        assert!(find_theme_in(&themes, "SabiCode Washi").is_some());
+        let theme = load_color_theme("No Such Theme");
+        assert_eq!(theme.name, "SabiCode Sumi");
+        assert_eq!(theme.colors["editor.background"].to_u32(), 0x1B1815FF);
+        assert_eq!(theme.colors["editorCursor.foreground"].to_u32(), 0xE07445FF);
+    }
+}
+
+#[cfg(test)]
+mod semantic_tests {
+    use super::*;
+
+    #[test]
+    fn test_semantic_token_style_rules_and_scope_probes() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../reference/vscode/extensions/theme-defaults/themes/dark_modern.json");
+        if !dir.exists() {
+            return;
+        }
+        let theme = VsCodeTheme::load_from_file(&dir).unwrap();
+        assert!(theme.semantic_highlighting);
+        // `function` probes `entity.name.function` (#DCDCAA in Dark+).
+        assert_eq!(theme.semantic_token_style("function", &[], "rust").foreground, Rgba::from_hex("#DCDCAA"));
+        // `semanticTokenColors.newOperator` wins over probing.
+        assert_eq!(theme.semantic_token_style("newOperator", &[], "typescript").foreground, Rgba::from_hex("#C586C0"));
+        // `variable.readonly` -> `variable.other.constant` (more specific than `variable`).
+        let ro = theme.semantic_token_style("variable", &["readonly"], "ts").foreground;
+        assert_eq!(ro, theme.resolve_token_style(&["variable.other.constant"]).foreground);
+        // Unknown types stay unstyled (the TextMate color is kept).
+        assert_eq!(theme.semantic_token_style("label", &[], "rust").foreground, None);
     }
 }

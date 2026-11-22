@@ -3,6 +3,7 @@
 //! Configuration, Documents, TextEditors, Diagnostics, QuickOpen, Clipboard, Window), backed by the
 //! Node.js host in `sabicode-exthost` / `exthost-runtime/`.
 
+use crate::palette::{tc, tca, tk};
 use super::*;
 use sabicode_exthost::{ExtensionDescription, ExtensionHost, HostInit, HostMessage};
 use serde_json::{Value, json};
@@ -167,6 +168,7 @@ impl SabiWorkbench {
                 self.xh_activate("*");
                 self.xh_activate("workspaceContains");
                 self.xh_activate("onStartupFinished");
+                self.webview_restore();
             }
             Err(e) => {
                 self.ext_log("error", &e);
@@ -813,7 +815,7 @@ impl SabiWorkbench {
                 Self::render_icon_label(&item.text)
                     .h_full()
                     .px(px(5.0))
-                    .hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer())
+                    .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -850,28 +852,28 @@ impl SabiWorkbench {
                         _ => (codicons::INFO, 0x3794FF),
                     };
                     div()
-                        .bg(rgb(0x202020))
+                        .bg(tc(0x202020))
                         .border_1()
-                        .border_color(rgb(0x454545))
+                        .border_color(tc(0x454545))
                         .rounded(px(4.0))
                         .p(px(10.0))
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
                         .text_size(px(13.0))
-                        .text_color(rgb(0xCCCCCC))
+                        .text_color(tc(0xCCCCCC))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .gap(px(8.0))
-                                .child(div().flex_shrink_0().text_color(rgb(color)).child(codicon(icon, 16.0)))
+                                .child(div().flex_shrink_0().text_color(tc(color)).child(codicon(icon, 16.0)))
                                 .child(div().flex_1().min_w(px(0.0)).child(SharedString::from(n.message.clone())))
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .cursor_pointer()
-                                        .hover(|s| s.text_color(rgb(0xFFFFFF)))
+                                        .hover(|s| s.text_color(tc(0xFFFFFF)))
                                         .child(codicon(codicons::CLOSE, 14.0))
                                         .on_mouse_up(
                                             MouseButton::Left,
@@ -888,7 +890,7 @@ impl SabiWorkbench {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_size(px(11.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(if n.source.is_empty() {
+                                .child(div().text_size(px(11.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(if n.source.is_empty() {
                                     String::new()
                                 } else {
                                     format!("Source: {}", n.source)
@@ -898,8 +900,8 @@ impl SabiWorkbench {
                                         .px(px(8.0))
                                         .py(px(3.0))
                                         .rounded(px(2.0))
-                                        .bg(if i == 0 { rgb(0x0078D4) } else { rgb(0x313131) })
-                                        .text_color(rgb(0xFFFFFF))
+                                        .bg(if i == 0 { tc(0x0078D4) } else { tc(0x313131) })
+                                        .text_color(tk("button.foreground", 0xFFFFFF))
                                         .text_size(px(12.0))
                                         .cursor_pointer()
                                         .child(SharedString::from(label))
@@ -947,8 +949,8 @@ impl SabiWorkbench {
                             .px(px(6.0))
                             .py(px(1.0))
                             .rounded(px(2.0))
-                            .bg(if sel { rgb(0x04395E) } else { rgb(0x2B2B2B) })
-                            .text_color(rgb(0xCCCCCC))
+                            .bg(if sel { tc(0x04395E) } else { tc(0x2B2B2B) })
+                            .text_color(tc(0xCCCCCC))
                             .cursor_pointer()
                             .child(SharedString::from(name.clone()))
                             .on_mouse_up(
@@ -959,7 +961,7 @@ impl SabiWorkbench {
                                 }),
                             )
                     }))
-                    .children(self.xh.output.is_empty().then(|| div().text_color(rgb(0x9D9D9D)).child("No output yet."))),
+                    .children(self.xh.output.is_empty().then(|| div().text_color(tc(0x9D9D9D)).child("No output yet."))),
             )
             .child(
                 div()
@@ -967,9 +969,9 @@ impl SabiWorkbench {
                     .flex_1()
                     .min_h(px(0.0))
                     .px(px(20.0))
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .text_size(px(12.0))
-                    .text_color(rgb(0xCCCCCC))
+                    .text_color(tc(0xCCCCCC))
                     .flex()
                     .flex_col()
                     .overflow_y_scroll()

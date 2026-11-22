@@ -103,12 +103,24 @@ pub struct InlayText {
     pub background: Rgba,
 }
 
+/// A semantic token style over a single-line range (LSP coordinates); `None` keeps the TextMate value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ForegroundOverride {
+    pub start: Position,
+    pub end: Position,
+    pub color: Option<Rgba>,
+    pub italic: Option<bool>,
+    pub bold: Option<bool>,
+}
+
 /// Decorations drawn by [`EditorTab::visible_lines_with`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Decorations<'a> {
     pub squiggles: &'a [Squiggle],
     pub highlights: &'a [RangeHighlight],
     pub inlays: &'a [InlayText],
+    /// Semantic tokens (sorted by position).
+    pub foregrounds: &'a [ForegroundOverride],
 }
 
 /// A diagnostic range to underline, in LSP coordinates (0-based lines, UTF-16 columns).
@@ -177,6 +189,8 @@ struct LineDecorations {
     backgrounds: Vec<(Range<usize>, Rgba)>,
     /// Sorted by column: `(col, text, color, background)`.
     inlays: Vec<(usize, String, Rgba, Rgba)>,
+    /// Semantic token styles: `(range, color, italic, bold)`.
+    foregrounds: Vec<(Range<usize>, Option<Rgba>, Option<bool>, Option<bool>)>,
 }
 
 fn inlay_segment((_, text, color, bg): &(usize, String, Rgba, Rgba)) -> LineSegment {
@@ -195,7 +209,7 @@ fn inlay_segment((_, text, color, bg): &(usize, String, Rgba, Rgba)) -> LineSegm
 
 /// Splits highlight spans into drawable segments at every decoration boundary (all in line-local chars).
 fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usize) -> Vec<LineSegment> {
-    let LineDecorations { carets, selections, squiggles, backgrounds, inlays } = deco;
+    let LineDecorations { carets, selections, squiggles, backgrounds, inlays, foregrounds } = deco;
     let tab_size = tab_size.max(1);
     // Visual column, for expanding `	` to the next tab stop.
     let mut vcol = 0usize;
@@ -207,6 +221,9 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
         cuts.extend([r.start, r.end]);
     }
     cuts.extend(inlays.iter().map(|i| i.0));
+    for (r, ..) in foregrounds {
+        cuts.extend([r.start, r.end]);
+    }
     cuts.sort_unstable();
     cuts.dedup();
     let mut next_inlay = 0;
@@ -221,8 +238,15 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
         for piece_end in inner.chain(std::iter::once(end)) {
             if piece_end > piece_start {
                 let a = piece_start;
+                // The caret sits before virtual text at its position (ghost text, inlay hints).
+                let mut caret_shown = false;
                 while let Some(i) = inlays.get(next_inlay).filter(|i| i.0 <= a) {
-                    out.push(inlay_segment(i));
+                    let mut seg = inlay_segment(i);
+                    if i.0 == a && !caret_shown && carets.contains(&a) {
+                        seg.caret_before = true;
+                        caret_shown = true;
+                    }
+                    out.push(seg);
                     next_inlay += 1;
                 }
                 let mut text = String::with_capacity(piece_end - a);
@@ -236,14 +260,15 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
                         vcol += 1;
                     }
                 }
+                let semantic = foregrounds.iter().find(|(r, ..)| r.start <= a && a < r.end);
                 out.push(LineSegment {
                     text,
-                    color: span.color,
-                    italic: span.italic,
-                    bold: span.bold,
+                    color: semantic.and_then(|s| s.1).unwrap_or(span.color),
+                    italic: semantic.and_then(|s| s.2).unwrap_or(span.italic),
+                    bold: semantic.and_then(|s| s.3).unwrap_or(span.bold),
                     selected: selections.iter().any(|r| r.start <= a && a < r.end),
                     squiggle: squiggles.iter().find(|(r, _)| r.start <= a && a < r.end).map(|(_, c)| *c),
-                    caret_before: carets.contains(&a),
+                    caret_before: carets.contains(&a) && !caret_shown,
                     background: backgrounds.iter().find(|(r, _)| r.start <= a && a < r.end).map(|(_, c)| *c),
                     inlay: false,
                 });
@@ -252,7 +277,12 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
         }
         col = end;
     }
-    out.extend(inlays[next_inlay.min(inlays.len())..].iter().map(inlay_segment));
+    let line_end = col;
+    for (n, i) in inlays[next_inlay.min(inlays.len())..].iter().enumerate() {
+        let mut seg = inlay_segment(i);
+        seg.caret_before = n == 0 && i.0 >= line_end && carets.contains(&line_end);
+        out.push(seg);
+    }
     out
 }
 
@@ -261,6 +291,7 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
 #[derive(Debug, Clone)]
 struct DocumentViewCache {
     buffer_version: u64,
+    folds_generation: u64,
     head_key: Option<(usize, usize)>,
     /// fold start line -> fold end line (outermost region starting on that line).
     folds: HashMap<usize, usize>,
@@ -384,6 +415,12 @@ pub struct EditorTab {
     pub tab_size: usize,
     /// Set for webview panels (`vscode.WebviewPanel`): the tab shows that webview instead of text.
     pub webview: Option<u64>,
+    /// Folding ranges from a language server / extension: `(buffer version, line count, ranges)`.
+    /// Used instead of indentation-based folding while the document only changed within lines.
+    provider_folds: Option<(u64, usize, Vec<(usize, usize)>)>,
+    folds_generation: u64,
+    /// A custom editor document with unsaved changes (`onDidChangeCustomDocument`).
+    pub custom_dirty: bool,
 }
 
 impl EditorTab {
@@ -416,6 +453,9 @@ impl EditorTab {
             last_edit: None,
             tab_size: 4,
             webview: None,
+            provider_folds: None,
+            folds_generation: 0,
+            custom_dirty: false,
         }
     }
 
@@ -466,7 +506,13 @@ impl EditorTab {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.buffer.is_dirty()
+        self.buffer.is_dirty() || self.custom_dirty
+    }
+
+    /// Folding ranges from a provider (`FoldingRangeProvider`), computed for buffer `version`.
+    pub fn set_provider_folds(&mut self, version: u64, ranges: Vec<(usize, usize)>) {
+        self.provider_folds = Some((version, self.buffer.rope().len_lines(), ranges));
+        self.folds_generation += 1;
     }
 
     pub fn save(&mut self) -> Result<bool, sabicode_fs::FsError> {
@@ -1208,16 +1254,32 @@ impl EditorTab {
             if let Some(c) = cache.as_ref()
                 && c.buffer_version == version
                 && c.head_key == head_key
+                && c.folds_generation == self.folds_generation
             {
                 return;
             }
         }
         let rope = self.buffer.rope();
-        let all_lines: Vec<String> = (0..rope.len_lines()).map(|i| rope.line(i).to_string()).collect();
         let mut folds: HashMap<usize, usize> = HashMap::new();
-        for r in compute_fold_regions(&all_lines) {
-            let e = folds.entry(r.start_line).or_insert(r.end_line);
-            *e = (*e).max(r.end_line);
+        let provided = self
+            .provider_folds
+            .as_ref()
+            .filter(|(v, lines, _)| *v == version || *lines == rope.len_lines())
+            .map(|(_, _, r)| r.clone());
+        match provided {
+            Some(ranges) => {
+                for (start, end) in ranges {
+                    let e = folds.entry(start).or_insert(end);
+                    *e = (*e).max(end);
+                }
+            }
+            None => {
+                let all_lines: Vec<String> = (0..rope.len_lines()).map(|i| rope.line(i).to_string()).collect();
+                for r in compute_fold_regions(&all_lines) {
+                    let e = folds.entry(r.start_line).or_insert(r.end_line);
+                    *e = (*e).max(r.end_line);
+                }
+            }
         }
         let diff_markers = self
             .git_head_text
@@ -1226,6 +1288,7 @@ impl EditorTab {
             .unwrap_or_default();
         *self.view_cache.borrow_mut() = Some(DocumentViewCache {
             buffer_version: version,
+            folds_generation: self.folds_generation,
             head_key,
             folds,
             diff_markers,
@@ -1429,9 +1492,17 @@ impl EditorTab {
                 .map(|i| (utf16_col_to_char(&raw_line, i.position.character_utf16).min(line_len), i.text.clone(), i.color, i.background))
                 .collect();
             inlays.sort_by_key(|i| i.0);
-            let deco = LineDecorations { carets: carets.clone(), selections, squiggles: line_squiggles, backgrounds, inlays };
+            let foregrounds = decorations
+                .foregrounds
+                .iter()
+                .filter(|f| f.start.line == line_idx)
+                .map(|f| (to_chars(&f.start, &f.end), f.color, f.italic, f.bold))
+                .filter(|(r, ..)| r.end > r.start)
+                .collect();
+            let deco = LineDecorations { carets: carets.clone(), selections, squiggles: line_squiggles, backgrounds, inlays, foregrounds };
             let segments = build_segments(&spans, &deco, self.tab_size);
-            let caret_at_end = carets.contains(&line_len);
+            // A caret at the end of the line is drawn before trailing virtual text instead.
+            let caret_at_end = carets.contains(&line_len) && !segments.iter().any(|s| s.inlay && s.caret_before);
 
             out.push(VisibleLine {
                 line_number: line_idx + 1,

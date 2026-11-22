@@ -171,6 +171,16 @@ impl WebviewHost {
         }
     }
 
+    /// The page's last `setState` value (persisted for `WebviewPanelSerializer`).
+    pub fn state(&self, handle: u64) -> Option<Value> {
+        self.shared.borrow().state.get(&handle).cloned()
+    }
+
+    /// Initial `getState()` value of a webview that is not created yet (restored panels).
+    pub fn set_state(&mut self, handle: u64, state: Value) {
+        self.shared.borrow_mut().state.insert(handle, state);
+    }
+
     pub fn dispose(&mut self, handle: u64) {
         self.entries.remove(&handle);
         self.pending.retain(|h| *h != handle);
@@ -297,6 +307,8 @@ pub fn build(p: PendingWebview, parent: &ParentWindow) -> Result<(u64, WebView),
     let ipc_shared = p.shared.clone();
     let builder = WebViewBuilder::new()
         .with_visible(false)
+        // Keyboard focus stays in the workbench until the user clicks into the page.
+        .with_focused(false)
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(p.preload)
         .with_custom_protocol(SCHEME.to_string(), move |_id, req| serve(&shared, handle, &req))

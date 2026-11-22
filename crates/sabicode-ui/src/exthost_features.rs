@@ -4,6 +4,7 @@
 //! providers (`MainThreadSCM`). Activation decisions and provider selection are made here in Rust
 //! (`sabicode_exthost::{ActivationPlan, ProviderRegistry}`); the Node host only runs extension code.
 
+use crate::palette::{tc};
 use super::*;
 use serde_json::{Value, json};
 
@@ -122,6 +123,7 @@ impl SabiWorkbench {
     pub fn xh_collect_views(&mut self, extensions: &[sabicode_exthost::ExtensionDescription]) {
         self.xf = FeatureState { plan: sabicode_exthost::ActivationPlan::new(extensions), ..Default::default() };
         self.wv.view_ids.clear();
+        self.wv.custom_editors.clear();
         if matches!(self.active_activity, ActivityView::Contributed(_)) {
             self.active_activity = ActivityView::Explorer;
         }
@@ -145,6 +147,7 @@ impl SabiWorkbench {
                     .filter(|v| v.get("type").and_then(Value::as_str) == Some("webview"))
                     .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_string)),
             );
+            self.custom_collect(e);
             self.xf.explorer_views.extend(list("explorer"));
             for c in e.manifest.pointer("/contributes/viewsContainers/activitybar").and_then(Value::as_array).into_iter().flatten() {
                 let Some(id) = c.get("id").and_then(Value::as_str) else { continue };
@@ -488,7 +491,7 @@ impl SabiWorkbench {
             && let Some(c) = self.xf.containers.get(i as usize)
         {
             if let Some(p) = &c.icon_path {
-                return gpui::svg().path(SharedString::from(p.to_string_lossy().into_owned())).size(px(size)).text_color(rgb(0xCCCCCC)).into_any_element();
+                return gpui::svg().path(SharedString::from(p.to_string_lossy().into_owned())).size(px(size)).text_color(tc(0xCCCCCC)).into_any_element();
             }
             let glyph = c
                 .icon
@@ -520,9 +523,9 @@ impl SabiWorkbench {
                     .gap(px(4.0))
                     .text_size(px(11.0))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(0xCCCCCC))
+                    .text_color(tc(0xCCCCCC))
                     .border_t_1()
-                    .border_color(rgb(0x2B2B2B))
+                    .border_color(tc(0x2B2B2B))
                     .cursor_pointer()
                     .child(codicon(if collapsed { codicons::CHEVRON_RIGHT } else { codicons::CHEVRON_DOWN }, 16.0))
                     .child(SharedString::from(name.to_uppercase()))
@@ -556,10 +559,10 @@ impl SabiWorkbench {
             match roots {
                 None => {
                     self.xh_tree_fetch(&view, None);
-                    rows.push(div().px(px(20.0)).py(px(4.0)).text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child("Loading…").into_any_element());
+                    rows.push(div().px(px(20.0)).py(px(4.0)).text_size(px(12.0)).text_color(tc(0x9D9D9D)).child("Loading…").into_any_element());
                 }
                 Some(nodes) if nodes.is_empty() => {
-                    rows.push(div().px(px(20.0)).py(px(4.0)).text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child("No items.").into_any_element());
+                    rows.push(div().px(px(20.0)).py(px(4.0)).text_size(px(12.0)).text_color(tc(0x9D9D9D)).child("No items.").into_any_element());
                 }
                 Some(nodes) => self.render_tree_nodes(&view, nodes, 0, &mut rows, cx),
             }
@@ -594,11 +597,11 @@ impl SabiWorkbench {
                     .text_size(px(13.0))
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                    .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                     .child(div().w(px(16.0)).flex_shrink_0().children(collapsible.then(|| codicon(if expanded { codicons::CHEVRON_DOWN } else { codicons::CHEVRON_RIGHT }, 16.0))))
                     .children(icon.map(|g| div().flex_shrink_0().font_family("codicon").text_size(px(16.0)).child(SharedString::from(g.to_string()))))
-                    .child(div().flex_shrink_0().text_color(rgb(0xCCCCCC)).child(SharedString::from(n.label.clone())))
-                    .child(div().min_w(px(0.0)).overflow_hidden().text_ellipsis().text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(n.description.clone())))
+                    .child(div().flex_shrink_0().text_color(tc(0xCCCCCC)).child(SharedString::from(n.label.clone())))
+                    .child(div().min_w(px(0.0)).overflow_hidden().text_ellipsis().text_size(px(12.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(n.description.clone())))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -642,7 +645,7 @@ impl SabiWorkbench {
                     .items_center()
                     .text_size(px(11.0))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(0xCCCCCC))
+                    .text_color(tc(0xCCCCCC))
                     .child(SharedString::from(sc["label"].as_str().unwrap_or("").to_uppercase()))
                     .into_any_element(),
             );
@@ -656,9 +659,9 @@ impl SabiWorkbench {
                         .items_center()
                         .justify_between()
                         .text_size(px(11.0))
-                        .text_color(rgb(0xCCCCCC))
+                        .text_color(tc(0xCCCCCC))
                         .child(SharedString::from(g["label"].as_str().unwrap_or("").to_string()))
-                        .child(div().px(px(5.0)).rounded(px(8.0)).bg(rgb(0x616161)).text_size(px(10.0)).child(resources.len().to_string()))
+                        .child(div().px(px(5.0)).rounded(px(2.0)).bg(tc(0x616161)).text_size(px(10.0)).child(resources.len().to_string()))
                         .into_any_element(),
                 );
                 for r in resources {
@@ -676,9 +679,9 @@ impl SabiWorkbench {
                             .items_center()
                             .gap(px(6.0))
                             .text_size(px(13.0))
-                            .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
-                            .child(div().text_color(rgb(0xCCCCCC)).when(strike, |d| d.line_through()).child(SharedString::from(name)))
-                            .child(div().text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(dir)))
+                            .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
+                            .child(div().text_color(tc(0xCCCCCC)).when(strike, |d| d.line_through()).child(SharedString::from(name)))
+                            .child(div().text_size(px(12.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(dir)))
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {

@@ -1,0 +1,30 @@
+{
+	"name": "theme-sabicode",
+	"displayName": "SabiCode Themes",
+	"description": "Sumi (dark) and Washi (light): the SabiCode mineral-pigment palette.",
+	"version": "1.0.0",
+	"publisher": "sabicode",
+	"license": "MIT",
+	"engines": {
+		"vscode": "*"
+	},
+	"categories": [
+		"Themes"
+	],
+	"contributes": {
+		"themes": [
+			{
+				"id": "SabiCode Sumi",
+				"label": "SabiCode Sumi",
+				"uiTheme": "vs-dark",
+				"path": "./themes/sabicode-sumi.json"
+			},
+			{
+				"id": "SabiCode Washi",
+				"label": "SabiCode Washi",
+				"uiTheme": "vs",
+				"path": "./themes/sabicode-washi.json"
+			}
+		]
+	}
+}

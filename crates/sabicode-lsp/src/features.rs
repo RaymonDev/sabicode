@@ -355,6 +355,142 @@ pub fn parse_code_lens(v: &Value) -> Option<CodeLens> {
     parse_code_lenses(&Value::Array(vec![v.clone()])).into_iter().next()
 }
 
+// ---------------------------------------------------------------------------------------------
+// Semantic tokens, folding, selection ranges, linked editing, inline completions, hierarchies
+// ---------------------------------------------------------------------------------------------
+
+/// `SemanticTokensLegend`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SemanticLegend {
+    pub types: Vec<String>,
+    pub modifiers: Vec<String>,
+}
+
+pub fn parse_legend(v: &Value) -> SemanticLegend {
+    let list = |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    SemanticLegend { types: list("tokenTypes"), modifiers: list("tokenModifiers") }
+}
+
+/// One decoded semantic token (absolute position, UTF-16 columns).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticToken {
+    pub line: usize,
+    pub start: usize,
+    pub length: usize,
+    pub ty: String,
+    pub modifiers: Vec<String>,
+}
+
+/// Decodes `SemanticTokens.data` (5 integers per token, line / start relative to the previous token).
+pub fn decode_semantic_tokens(result: &Value, legend: &SemanticLegend) -> Vec<SemanticToken> {
+    let Some(data) = result.get("data").and_then(Value::as_array) else { return Vec::new() };
+    let n: Vec<u64> = data.iter().map(|x| x.as_u64().unwrap_or(0)).collect();
+    let mut out = Vec::with_capacity(n.len() / 5);
+    let (mut line, mut start) = (0usize, 0usize);
+    for t in n.chunks_exact(5) {
+        let (dl, ds, len, ty, mods) = (t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize, t[4]);
+        if dl > 0 {
+            line += dl;
+            start = ds;
+        } else {
+            start += ds;
+        }
+        let Some(ty) = legend.types.get(ty) else { continue };
+        let modifiers = legend.modifiers.iter().enumerate().filter(|(i, _)| *i < 64 && mods & (1 << i) != 0).map(|(_, m)| m.clone()).collect();
+        out.push(SemanticToken { line, start, length: len, ty: ty.clone(), modifiers });
+    }
+    out
+}
+
+/// `FoldingRange[]`: `(start line, end line)`.
+pub fn parse_folding_ranges(v: &Value) -> Vec<(usize, usize)> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r.get("startLine")?.as_u64()? as usize, r.get("endLine")?.as_u64()? as usize)))
+        .filter(|(s, e)| e > s)
+        .collect()
+}
+
+/// `SelectionRange[]` for one position: the chain from the innermost range outwards.
+pub fn parse_selection_ranges(v: &Value) -> Vec<LspRange> {
+    let mut out = Vec::new();
+    let mut cur = v.as_array().and_then(|a| a.first()).cloned();
+    while let Some(r) = cur {
+        if let Some(range) = r.get("range").and_then(parse_range)
+            && out.last() != Some(&range)
+        {
+            out.push(range);
+        }
+        cur = r.get("parent").filter(|p| !p.is_null()).cloned();
+    }
+    out
+}
+
+/// `LinkedEditingRanges.ranges`.
+pub fn parse_linked_editing(v: &Value) -> Vec<LspRange> {
+    v.get("ranges").and_then(Value::as_array).into_iter().flatten().filter_map(parse_range).collect()
+}
+
+/// An inline completion (ghost text) item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineCompletion {
+    pub text: String,
+    pub range: Option<LspRange>,
+    pub command: Option<CommandRef>,
+}
+
+/// `InlineCompletionList | InlineCompletionItem[]` (`insertText` string or snippet).
+pub fn parse_inline_completions(v: &Value) -> Vec<InlineCompletion> {
+    let items = v.get("items").unwrap_or(v);
+    items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let it = i.get("insertText")?;
+            let text = match it {
+                Value::String(s) => s.clone(),
+                Value::Object(o) => crate::client::snippet_to_text(o.get("value")?.as_str()?).0,
+                _ => return None,
+            };
+            Some(InlineCompletion { text, range: i.get("range").and_then(parse_range), command: i.get("command").and_then(parse_command) })
+        })
+        .collect()
+}
+
+/// A call / type hierarchy item (`CallHierarchyItem` / `TypeHierarchyItem`); `raw` is sent back for
+/// the incoming / outgoing / super / sub requests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HierarchyItem {
+    pub name: String,
+    pub detail: String,
+    pub kind: SymbolKind,
+    pub path: PathBuf,
+    pub selection_range: LspRange,
+    pub raw: Value,
+}
+
+fn hierarchy_item(v: &Value) -> Option<HierarchyItem> {
+    Some(HierarchyItem {
+        name: v.get("name")?.as_str()?.to_string(),
+        detail: v.get("detail").and_then(Value::as_str).unwrap_or("").to_string(),
+        kind: symbol_kind(v.get("kind").and_then(Value::as_u64).unwrap_or(13)),
+        path: location_path(v, "uri")?,
+        selection_range: v.get("selectionRange").or_else(|| v.get("range")).and_then(parse_range)?,
+        raw: v.clone(),
+    })
+}
+
+/// `CallHierarchyItem[]` / `TypeHierarchyItem[]`, or incoming (`from`) / outgoing (`to`) calls.
+pub fn parse_hierarchy_items(v: &Value) -> Vec<HierarchyItem> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| hierarchy_item(e.get("from").or_else(|| e.get("to")).unwrap_or(e)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +548,31 @@ mod tests {
         assert_eq!(h[0].position, (1, 4));
         assert_eq!(h[0].display(), "count: ");
         assert_eq!(h[1].label, ": i32");
+    }
+
+    #[test]
+    fn test_semantic_tokens_decode() {
+        let legend = SemanticLegend { types: vec!["variable".into(), "function".into()], modifiers: vec!["declaration".into(), "readonly".into()] };
+        let v = json!({ "data": [0, 4, 3, 1, 1,  0, 6, 2, 0, 2,  2, 1, 5, 0, 3] });
+        let t = decode_semantic_tokens(&v, &legend);
+        assert_eq!((t[0].line, t[0].start, t[0].length, t[0].ty.as_str()), (0, 4, 3, "function"));
+        assert_eq!(t[0].modifiers, vec!["declaration"]);
+        assert_eq!((t[1].line, t[1].start), (0, 10));
+        assert_eq!(t[1].modifiers, vec!["readonly"]);
+        assert_eq!((t[2].line, t[2].start), (2, 1));
+        assert_eq!(t[2].modifiers.len(), 2);
+    }
+
+    #[test]
+    fn test_selection_chain_inline_and_hierarchy() {
+        let r = |a: u64, b: u64, c: u64, d: u64| json!({ "start": { "line": a, "character": b }, "end": { "line": c, "character": d } });
+        let v = json!([{ "range": r(0, 4, 0, 7), "parent": { "range": r(0, 0, 0, 12), "parent": { "range": r(0, 0, 3, 0) } } }]);
+        assert_eq!(parse_selection_ranges(&v), vec![((0, 4), (0, 7)), ((0, 0), (0, 12)), ((0, 0), (3, 0))]);
+        let ic = parse_inline_completions(&json!({ "items": [{ "insertText": { "kind": "snippet", "value": "foo(${1:x})" }, "range": r(1, 0, 1, 2) }] }));
+        assert_eq!(ic[0].text, "foo(x)");
+        let calls = parse_hierarchy_items(&json!([{ "from": { "name": "main", "kind": 12, "uri": "file:///C:/a.rs", "range": r(0, 0, 5, 1), "selectionRange": r(0, 3, 0, 7) }, "fromRanges": [] }]));
+        assert_eq!((calls[0].name.as_str(), calls[0].selection_range), ("main", ((0, 3), (0, 7))));
+        assert_eq!(parse_folding_ranges(&json!([{ "startLine": 1, "endLine": 4 }, { "startLine": 2, "endLine": 2 }])), vec![(1, 4)]);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! - `inlayHints/`, `codelens/` — inline hints and the actions above lines
 //! - `rename/` — rename through extension providers (the language server path is in `lib.rs`)
 
+use crate::palette::{tc};
 use super::*;
 use sabicode_editor::{InlayText, RangeHighlight};
 use sabicode_lsp::features::{self as lf, CodeAction, CodeLens, CommandRef, InlayHint, Location, LspRange, SignatureHelp};
@@ -64,6 +65,8 @@ pub enum DocFeature {
     Symbols,
     Inlays,
     Lenses,
+    Semantic,
+    Folding,
 }
 
 /// A request sent to a language server and/or the extension host.
@@ -78,6 +81,11 @@ pub enum LangReq {
     Command,
     /// `codeLens/resolve` of lens `index` of a [`DocFeature::Lenses`] answer.
     ResolveLens { path: PathBuf, generation: u64, index: usize },
+    Selection(u64),
+    Linked(u64),
+    Inline(u64),
+    HierarchyPrepare(u64),
+    HierarchyChildren { generation: u64, node: usize },
 }
 
 /// Answers of one request sent to several sources (a language server + extension providers).
@@ -93,7 +101,7 @@ struct Batch {
 pub struct DocCache<T> {
     pub version: u64,
     pub line_count: usize,
-    generation: u64,
+    pub(crate) generation: u64,
     pub items: Vec<T>,
 }
 
@@ -136,10 +144,18 @@ pub struct LangState {
     doc_key: Option<(PathBuf, u64)>,
     doc_since: Option<Instant>,
     doc_sent: bool,
+    /// Semantic tokens, smart select, linked editing, inline completions (`lang_extra`).
+    pub x: lang_extra::ExtraState,
+    /// Call / type hierarchy (`hierarchy_view`).
+    pub hier: hierarchy_view::HierarchyState,
 }
 
 impl LangState {
-    fn generation(&mut self) -> u64 {
+    pub(crate) fn lsp_pending_insert(&mut self, server: String, id: u64, req: LangReq) {
+        self.lsp_pending.insert((server, id), req);
+    }
+
+    pub(crate) fn generation(&mut self) -> u64 {
         self.next_generation += 1;
         self.next_generation
     }
@@ -173,7 +189,7 @@ impl SabiWorkbench {
 
     /// Sends `req` to the language server of the active document (if it has `capability`) and to the
     /// extension providers of kind `ext_kind`. Returns how many sources were asked.
-    fn lang_send(&mut self, lsp: Option<(&str, &str, Value)>, ext: Option<(&str, Value)>, req: LangReq) -> usize {
+    pub(crate) fn lang_send(&mut self, lsp: Option<(&str, &str, Value)>, ext: Option<(&str, Value)>, req: LangReq) -> usize {
         let mut sent = 0;
         if let Some((method, capability, params)) = lsp
             && let Some((_, lang, _)) = self.active_lsp_target()
@@ -208,7 +224,7 @@ impl SabiWorkbench {
         Some((sabicode_lsp::client::path_to_uri(t.file_path.as_ref()?), t.primary_lsp_position()))
     }
 
-    fn lang_position_params(&self) -> Option<(Value, Value)> {
+    pub(crate) fn lang_position_params(&self) -> Option<(Value, Value)> {
         let (uri, (line, col)) = self.lang_position()?;
         Some((
             json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": col } }),
@@ -274,6 +290,7 @@ impl SabiWorkbench {
         if self.input_focus != InputFocus::Editor || self.active_tab().is_none() {
             return;
         }
+        self.extra_after_input(typed);
         let last = typed.and_then(|t| t.chars().last());
         let (triggers, retriggers) = self.lang_sig_triggers();
         match last {
@@ -562,6 +579,11 @@ impl SabiWorkbench {
         if self.config.get_bool("editor.codeLens").unwrap_or(true) {
             wanted.push(DocFeature::Lenses);
         }
+        for (feature, method, cap, ext_kind, params) in self.extra_document_requests(&uri) {
+            let generation = self.lang.generation();
+            self.lang.doc_generation.insert((path.clone(), feature), generation);
+            self.lang_send(Some((method, cap, params)), Some((ext_kind, json!({}))), LangReq::Doc { feature, path: path.clone(), version, generation });
+        }
         for feature in wanted {
             let generation = self.lang.generation();
             self.lang.doc_generation.insert((path.clone(), feature), generation);
@@ -574,6 +596,7 @@ impl SabiWorkbench {
                     json!({ "textDocument": { "uri": uri }, "range": lsp_range_json(((0, 0), (last_line, last_col))) }),
                 ),
                 DocFeature::Lenses => ("textDocument/codeLens", "codeLensProvider", "codeLens", json!({ "textDocument": { "uri": uri } })),
+                DocFeature::Semantic | DocFeature::Folding => continue,
             };
             self.lang_send(
                 Some((method, cap, params)),
@@ -706,6 +729,10 @@ impl SabiWorkbench {
                 if self.lang.doc_generation.get(&(path.clone(), feature)) != Some(&generation) {
                     return;
                 }
+                if matches!(feature, DocFeature::Semantic | DocFeature::Folding) {
+                    self.extra_doc_response(feature, path, version, generation, source, result);
+                    return;
+                }
                 let line_count = self
                     .tabs
                     .iter()
@@ -749,6 +776,7 @@ impl SabiWorkbench {
                         }
                         merge(&mut self.lang.lenses, path, version, line_count, generation, lenses);
                     }
+                    DocFeature::Semantic | DocFeature::Folding => {}
                 }
             }
             LangReq::Rename(g) => {
@@ -769,6 +797,8 @@ impl SabiWorkbench {
                     self.status_message = e;
                 }
             }
+            req @ (LangReq::Selection(_) | LangReq::Linked(_) | LangReq::Inline(_)) => self.extra_response(req, source, result),
+            req @ (LangReq::HierarchyPrepare(_) | LangReq::HierarchyChildren { .. }) => self.hierarchy_response(req, source, result),
             LangReq::ResolveLens { path, generation, index } => {
                 if let Some(c) = self.lang.lenses.get_mut(&path)
                     && c.generation == generation
@@ -817,6 +847,7 @@ impl SabiWorkbench {
         {
             self.lang.cursor_sent = true;
             self.lang_request_highlights();
+            self.extra_on_cursor_settled();
             if !self.lang.menu_open {
                 self.lang_request_code_actions(false);
             }
@@ -830,7 +861,7 @@ impl SabiWorkbench {
             self.lang.doc_sent = true;
             self.lang_request_document();
         }
-        changed
+        changed | self.extra_pump()
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -877,6 +908,7 @@ impl SabiWorkbench {
                 })
                 .collect();
         }
+        inlays.extend(self.extra_ghost_inlay(tab));
         (hl, inlays)
     }
 
@@ -971,7 +1003,7 @@ impl SabiWorkbench {
                             .flex_row()
                             .items_center()
                             .text_size(px(12.0))
-                            .text_color(rgb(0x9D9D9D))
+                            .text_color(tc(0x9D9D9D))
                             .child(div().cursor_pointer().child(debug_view_icon("chevron-up")).on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -993,7 +1025,7 @@ impl SabiWorkbench {
                             .flex()
                             .flex_row()
                             .flex_wrap()
-                            .font_family("Consolas")
+                            .font_family(MONO_FONT)
                             .text_color(self.c("editorHoverWidget.foreground", 0xCCCCCC))
                             .child(part(0..a))
                             .child(div().font_weight(gpui::FontWeight::BOLD).text_color(highlight).child(part(a..b)))
@@ -1001,16 +1033,16 @@ impl SabiWorkbench {
                     ),
             )
             .children((!param_doc.is_empty()).then(|| {
-                div().px(px(8.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(0xCCCCCC)).child(SharedString::from(strip_inline_markdown(&param_doc)))
+                div().px(px(8.0)).pb(px(4.0)).text_size(px(12.0)).text_color(tc(0xCCCCCC)).child(SharedString::from(strip_inline_markdown(&param_doc)))
             }))
             .children((!sig.documentation.is_empty()).then(|| {
                 div()
                     .px(px(8.0))
                     .py(px(4.0))
                     .border_t_1()
-                    .border_color(rgb(0x313131))
+                    .border_color(tc(0x313131))
                     .text_size(px(12.0))
-                    .text_color(rgb(0x9D9D9D))
+                    .text_color(tc(0x9D9D9D))
                     .child(SharedString::from(strip_inline_markdown(&sig.documentation)))
             }));
         // Above the line when there is room (a box ending at the line's top), else below it.
@@ -1048,7 +1080,7 @@ impl SabiWorkbench {
                         .flex()
                         .items_center()
                         .text_size(px(11.0))
-                        .text_color(rgb(0x9D9D9D))
+                        .text_color(tc(0x9D9D9D))
                         .child(title)
                         .into_any_element(),
                 );
@@ -1060,16 +1092,16 @@ impl SabiWorkbench {
                 div()
                     .h(px(22.0))
                     .px(px(8.0))
-                    .rounded(px(3.0))
+                    .rounded(px(2.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
                     .text_size(px(13.0))
-                    .bg(if selected { rgb(0x04395E) } else { rgb(0x202020) })
-                    .text_color(if disabled { rgb(0x6E6E6E) } else if selected { rgb(0xFFFFFF) } else { rgb(0xCCCCCC) })
-                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
-                    .child(div().text_color(if g == 0 { rgb(0xFFCC00) } else { rgb(0xCCCCCC) }).child(debug_view_icon(icon)))
+                    .bg(if selected { tc(0x04395E) } else { tc(0x202020) })
+                    .text_color(if disabled { tc(0x6E6E6E) } else if selected { tc(0xFFFFFF) } else { tc(0xCCCCCC) })
+                    .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
+                    .child(div().text_color(if g == 0 { tc(0xFFCC00) } else { tc(0xCCCCCC) }).child(debug_view_icon(icon)))
                     .child(SharedString::from(a.title.clone()))
                     .on_mouse_up(
                         MouseButton::Left,
@@ -1092,10 +1124,10 @@ impl SabiWorkbench {
                 .max_w(px(520.0))
                 .max_h(px(360.0))
                 .overflow_y_scroll()
-                .bg(rgb(0x202020))
+                .bg(tc(0x202020))
                 .border_1()
-                .border_color(rgb(0x454545))
-                .rounded(px(6.0))
+                .border_color(tc(0x454545))
+                .rounded(px(4.0))
                 .p(px(4.0))
                 .flex()
                 .flex_col()
@@ -1135,10 +1167,10 @@ impl SabiWorkbench {
                         .h(px(22.0))
                         .w_full()
                         .px(px(10.0))
-                        .rounded(px(3.0))
-                        .bg(if row == sel { rgb(0x04395E) } else { quick_bg })
-                        .text_color(if row == sel { rgb(0xFFFFFF) } else { rgb(0xCCCCCC) })
-                        .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                        .rounded(px(2.0))
+                        .bg(if row == sel { tc(0x04395E) } else { quick_bg })
+                        .text_color(if row == sel { tc(0xFFFFFF) } else { tc(0xCCCCCC) })
+                        .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1156,7 +1188,7 @@ impl SabiWorkbench {
                         )
                         .child(seti_glyph(icon.glyph, icon.color, 16.0))
                         .child(div().flex_shrink_0().child(SharedString::from(label.clone())))
-                        .child(div().min_w(px(0.0)).overflow_hidden().text_ellipsis().font_family("Consolas").text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(preview.clone()))),
+                        .child(div().min_w(px(0.0)).overflow_hidden().text_ellipsis().font_family(MONO_FONT).text_size(px(12.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(preview.clone()))),
                 )
             })
             .collect()
@@ -1175,7 +1207,7 @@ impl SabiWorkbench {
             .flex_row()
             .items_center()
             .pl(px(vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX + indent * EDITOR_CHAR_WIDTH_PX))
-            .font_family("Segoe UI")
+            .font_family(UI_FONT)
             .text_size(px(12.0))
             .text_color(fg);
         for (n, (title, idx)) in lenses.iter().enumerate() {
@@ -1185,7 +1217,7 @@ impl SabiWorkbench {
             let (p, idx) = (path.clone(), *idx);
             row = row.child(
                 div()
-                    .hover(|s| s.text_color(rgb(0x4E94CE)).cursor_pointer())
+                    .hover(|s| s.text_color(tc(0x4E94CE)).cursor_pointer())
                     .child(SharedString::from(title.replace("$(", "").replace(')', "")))
                     .on_mouse_up(
                         MouseButton::Left,

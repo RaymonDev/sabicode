@@ -12,6 +12,8 @@
 //! - Go-to-Definition (`F12`, `find_definition`) & Hover Documentation (`HoverInfo`, `compute_hover`)
 //! - Diagnostics & Problems Engine (`DiagnosticMarker`, `DiagnosticSeverity`, `analyze_file_diagnostics`, `analyze_workspace_diagnostics`)
 
+#![recursion_limit = "256"]
+
 pub mod client;
 pub mod features;
 

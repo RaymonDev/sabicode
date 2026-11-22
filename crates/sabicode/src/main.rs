@@ -6,11 +6,43 @@ use sabicode_search::{
 };
 use sabicode_syntax::SyntaxRegistry;
 use sabicode_terminal::TerminalService;
-use sabicode_theme::{SetiIconTheme, builtin_extensions_dir, load_color_theme, vscode_layout};
+use sabicode_theme::{DEFAULT_COLOR_THEME, SetiIconTheme, builtin_extensions_dir, load_color_theme, vscode_layout};
 use sabicode_ui::run_workbench_app;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Puts this process in a Job Object that kills every process in it when SabiCode exits, even when it
+/// crashes or is killed: the extension host, language servers, debug adapters, task and terminal
+/// processes (child processes join the job automatically). Windows does not otherwise end children
+/// with their parent, and orphaned Node hosts were left spinning.
+#[cfg(windows)]
+fn kill_children_on_exit() {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain Win32 calls with valid arguments; the job handle is intentionally kept open for the
+    // life of the process (closing it at exit is what kills the children).
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok != 0 {
+            AssignProcessToJobObject(job, GetCurrentProcess());
+        }
+    }
+}
 
 /// Loads user `settings.json` and the workspace's `.vscode/settings.json` into the configuration layers.
 fn load_settings(config: &ConfigurationService, workspace_root: &Path) -> Vec<String> {
@@ -32,6 +64,8 @@ fn load_settings(config: &ConfigurationService, workspace_root: &Path) -> Vec<St
 
 fn main() {
     sabicode_ui::perf::mark_process_start();
+    #[cfg(windows)]
+    kill_children_on_exit();
     // Extension webviews are native child windows (WebView2). GPUI's DirectComposition target is created
     // `topmost`, which would draw over them; a plain HWND swap chain lets them show.
     #[cfg(windows)]
@@ -62,8 +96,8 @@ fn main() {
 
     let wanted_theme = config
         .get_str("workbench.colorTheme")
-        .unwrap_or_else(|| "Default Dark Modern".into());
-    let theme = load_color_theme(ext_dir.as_deref(), &wanted_theme);
+        .unwrap_or_else(|| DEFAULT_COLOR_THEME.into());
+    let theme = load_color_theme(&wanted_theme);
 
     let seti_icons = ext_dir
         .as_deref()

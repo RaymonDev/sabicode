@@ -3,6 +3,7 @@
 //! `watchExpressionsView.ts`, `callStackView.ts`, `breakpointsView.ts`, `debugToolBar.ts`, `repl.ts` (Debug Console),
 //! and the breakpoint / stack frame decorations of `breakpointEditorContribution.ts` / `callStackEditorContribution.ts`.
 
+use crate::palette::{tc, tca, tk};
 use super::*;
 use sabicode_dap::{BreakpointStore, ContributedDebugger, DebugSession, SessionEvent, SessionState};
 use serde_json::{Value, json};
@@ -343,16 +344,16 @@ impl SabiWorkbench {
             .gap(px(4.0))
             .text_size(px(11.0))
             .font_weight(gpui::FontWeight::BOLD)
-            .text_color(rgb(0xCCCCCC))
+            .text_color(tc(0xCCCCCC))
             .border_t_1()
-            .border_color(rgb(0x2B2B2B))
+            .border_color(tc(0x2B2B2B))
             .child(codicon(codicons::CHEVRON_DOWN, 16.0))
             .child(SharedString::from(title.to_string()))
     }
 
     fn var_rows(&self, reference: i64, depth: usize, rows: &mut Vec<gpui::AnyElement>, cx: &mut Context<Self>) {
         let Some(vars) = self.dbg.session.as_ref().and_then(|s| s.variables.get(&reference)).cloned() else {
-            rows.push(div().pl(px(20.0 + depth as f32 * 8.0)).text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child("…").into_any_element());
+            rows.push(div().pl(px(20.0 + depth as f32 * 8.0)).text_size(px(12.0)).text_color(tc(0x9D9D9D)).child("…").into_any_element());
             return;
         };
         for v in vars {
@@ -369,13 +370,13 @@ impl SabiWorkbench {
                     .gap(px(4.0))
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .text_size(px(12.0))
-                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                    .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                     .child(div().w(px(16.0)).flex_shrink_0().children((r > 0).then(|| codicon(if open { codicons::CHEVRON_DOWN } else { codicons::CHEVRON_RIGHT }, 16.0))))
-                    .child(div().text_color(rgb(0xC586C0)).child(SharedString::from(v.name.clone())))
-                    .child(div().text_color(rgb(0xCCCCCC)).child(":"))
-                    .child(div().min_w(px(0.0)).overflow_hidden().text_ellipsis().text_color(rgb(0xCE9178)).child(SharedString::from(v.value.clone())))
+                    .child(div().text_color(tc(0xC586C0)).child(SharedString::from(v.name.clone())))
+                    .child(div().text_color(tc(0xCCCCCC)).child(":"))
+                    .child(div().min_w(px(0.0)).overflow_hidden().text_ellipsis().text_color(tc(0xCE9178)).child(SharedString::from(v.value.clone())))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -426,11 +427,11 @@ impl SabiWorkbench {
                         .px(px(8.0))
                         .h(px(26.0))
                         .rounded(px(2.0))
-                        .bg(rgb(0x0078D4))
-                        .text_color(rgb(0xFFFFFF))
+                        .bg(tk("button.background", 0x0078D4))
+                        .text_color(tk("button.foreground", 0xFFFFFF))
                         .text_size(px(13.0))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x026EC1)))
+                        .hover(|s| s.bg(tc(0x026EC1)))
                         .child(icon("debug-start", 14.0))
                         .child(if self.dbg.session.is_some() { "Running" } else { "Run and Debug" })
                         .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -446,7 +447,7 @@ impl SabiWorkbench {
                         .text_ellipsis()
                         .whitespace_nowrap()
                         .text_size(px(12.0))
-                        .text_color(rgb(0xCCCCCC))
+                        .text_color(tc(0xCCCCCC))
                         .cursor_pointer()
                         .child(SharedString::from(cfg_name))
                         .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -458,7 +459,7 @@ impl SabiWorkbench {
                 )
                 .child(
                     div()
-                        .text_color(rgb(0xCCCCCC))
+                        .text_color(tc(0xCCCCCC))
                         .cursor_pointer()
                         .child(codicon(codicons::SETTINGS_GEAR, 16.0))
                         .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -473,7 +474,7 @@ impl SabiWorkbench {
         if let Some((scopes, threads, frames, selected, state)) = session_info {
             rows.push(Self::section("VARIABLES").into_any_element());
             if state != SessionState::Stopped {
-                rows.push(div().px(px(20.0)).py(px(4.0)).text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child("Running…").into_any_element());
+                rows.push(div().px(px(20.0)).py(px(4.0)).text_size(px(12.0)).text_color(tc(0x9D9D9D)).child("Running…").into_any_element());
             }
             for (i, sc) in scopes.iter().enumerate() {
                 let r = sc.variables_reference;
@@ -487,8 +488,8 @@ impl SabiWorkbench {
                         .items_center()
                         .gap(px(4.0))
                         .text_size(px(13.0))
-                        .text_color(rgb(0xCCCCCC))
-                        .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                        .text_color(tc(0xCCCCCC))
+                        .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                         .child(codicon(if open { codicons::CHEVRON_DOWN } else { codicons::CHEVRON_RIGHT }, 16.0))
                         .child(SharedString::from(sc.name.clone()))
                         .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -529,14 +530,14 @@ impl SabiWorkbench {
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
-                        .font_family("Consolas")
+                        .font_family(MONO_FONT)
                         .text_size(px(12.0))
                         .whitespace_nowrap()
                         .overflow_hidden()
-                        .child(div().text_color(rgb(0xC586C0)).child(SharedString::from(expr)))
-                        .child(div().text_color(rgb(0xCCCCCC)).child(":"))
-                        .child(div().flex_1().min_w(px(0.0)).overflow_hidden().text_ellipsis().text_color(rgb(color)).child(SharedString::from(text)))
-                        .child(div().cursor_pointer().text_color(rgb(0x9D9D9D)).child(codicon(codicons::CLOSE, 14.0)).on_mouse_up(
+                        .child(div().text_color(tc(0xC586C0)).child(SharedString::from(expr)))
+                        .child(div().text_color(tc(0xCCCCCC)).child(":"))
+                        .child(div().flex_1().min_w(px(0.0)).overflow_hidden().text_ellipsis().text_color(tc(color)).child(SharedString::from(text)))
+                        .child(div().cursor_pointer().text_color(tc(0x9D9D9D)).child(codicon(codicons::CLOSE, 14.0)).on_mouse_up(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 if i < this.dbg.watches.len() {
@@ -556,13 +557,13 @@ impl SabiWorkbench {
                     .my(px(2.0))
                     .h(px(22.0))
                     .px(px(6.0))
-                    .bg(rgb(0x313131))
+                    .bg(tc(0x313131))
                     .border_1()
-                    .border_color(if focused { rgb(0x0078D4) } else { rgb(0x3C3C3C) })
+                    .border_color(if focused { tc(0x0078D4) } else { tc(0x3C3C3C) })
                     .flex()
                     .items_center()
                     .text_size(px(12.0))
-                    .text_color(if input.is_empty() { rgb(0x868686) } else { rgb(0xCCCCCC) })
+                    .text_color(if input.is_empty() { tc(0x868686) } else { tc(0xCCCCCC) })
                     .child(SharedString::from(if input.is_empty() && !focused { "+ Add Expression".to_string() } else { format!("{input}{}", if focused { "|" } else { "" }) }))
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         this.input_focus = InputFocus::DebugWatch;
@@ -580,7 +581,7 @@ impl SabiWorkbench {
                         .flex()
                         .items_center()
                         .text_size(px(13.0))
-                        .text_color(rgb(0xCCCCCC))
+                        .text_color(tc(0xCCCCCC))
                         .child(SharedString::from(format!("{}  {}", t.name, if state == SessionState::Stopped { "PAUSED" } else { "RUNNING" })))
                         .into_any_element(),
                 );
@@ -599,10 +600,10 @@ impl SabiWorkbench {
                         .items_center()
                         .justify_between()
                         .text_size(px(13.0))
-                        .when(sel, |d| d.bg(rgb(0x37373D)))
-                        .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
-                        .child(div().text_color(rgb(0xCCCCCC)).child(SharedString::from(f.name.clone())))
-                        .child(div().text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child(SharedString::from(format!("{file}:{line}"))))
+                        .when(sel, |d| d.bg(tc(0x37373D)))
+                        .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
+                        .child(div().text_color(tc(0xCCCCCC)).child(SharedString::from(f.name.clone())))
+                        .child(div().text_size(px(12.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(format!("{file}:{line}"))))
                         .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             if let Some(s) = &mut this.dbg.session {
                                 s.select_frame(id);
@@ -621,7 +622,7 @@ impl SabiWorkbench {
                     .px(px(20.0))
                     .py(px(6.0))
                     .text_size(px(13.0))
-                    .text_color(rgb(0xCCCCCC))
+                    .text_color(tc(0xCCCCCC))
                     .child("To customize Run and Debug, create a launch.json file.")
                     .into_any_element(),
             );
@@ -629,7 +630,7 @@ impl SabiWorkbench {
                 div()
                     .px(px(20.0))
                     .text_size(px(13.0))
-                    .text_color(rgb(0x3794FF))
+                    .text_color(tc(0x3794FF))
                     .cursor_pointer()
                     .child("create a launch.json file")
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -660,18 +661,18 @@ impl SabiWorkbench {
                     .items_center()
                     .gap(px(6.0))
                     .text_size(px(13.0))
-                    .hover(|s| s.bg(rgb(0x2A2D2E)).cursor_pointer())
+                    .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
                     .child(
                         div()
                             .w(px(14.0))
                             .h(px(14.0))
                             .rounded(px(2.0))
                             .border_1()
-                            .border_color(rgb(0x6E7681))
+                            .border_color(tc(0x6E7681))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(enabled, |d| d.bg(rgb(0x0078D4)).child(codicon(codicons::CHECK, 12.0)))
+                            .when(enabled, |d| d.bg(tk("button.background", 0x0078D4)).child(codicon(codicons::CHECK, 12.0)))
                             .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.dbg.breakpoints.set_enabled(&p1, line, !enabled);
@@ -683,10 +684,10 @@ impl SabiWorkbench {
                                 cx.notify();
                             })),
                     )
-                    .child(div().size(px(10.0)).rounded(px(5.0)).bg(if b.verified || self.dbg.session.is_none() { rgb(0xE51400) } else { rgb(0x848484) }))
-                    .child(div().flex_1().text_color(rgb(0xCCCCCC)).child(SharedString::from(name)))
-                    .child(div().text_size(px(12.0)).text_color(rgb(0x9D9D9D)).child(line.to_string()))
-                    .child(div().text_color(rgb(0x9D9D9D)).child(codicon(codicons::CLOSE, 14.0)).on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    .child(div().size(px(10.0)).rounded(px(5.0)).bg(if b.verified || self.dbg.session.is_none() { tc(0xE51400) } else { tc(0x848484) }))
+                    .child(div().flex_1().text_color(tc(0xCCCCCC)).child(SharedString::from(name)))
+                    .child(div().text_size(px(12.0)).text_color(tc(0x9D9D9D)).child(line.to_string()))
+                    .child(div().text_color(tc(0x9D9D9D)).child(codicon(codicons::CLOSE, 14.0)).on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.toggle_breakpoint(&p2, line);
                         cx.notify();
@@ -725,8 +726,8 @@ impl SabiWorkbench {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(if enabled { rgb(color) } else { rgb(0x6E7681) })
-                .when(enabled, |d| d.hover(|s| s.bg(rgba(0xFFFFFF1F)).cursor_pointer()))
+                .text_color(if enabled { tc(color) } else { tc(0x6E7681) })
+                .when(enabled, |d| d.hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer()))
                 .child(icon(name, 16.0))
                 .on_mouse_up(
                     MouseButton::Left,
@@ -749,15 +750,15 @@ impl SabiWorkbench {
                 .left(px(560.0))
                 .h(px(32.0))
                 .px(px(4.0))
-                .bg(rgb(0x252526))
+                .bg(tc(0x252526))
                 .border_1()
-                .border_color(rgb(0x454545))
+                .border_color(tc(0x454545))
                 .rounded(px(4.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(2.0))
-                .child(div().w(px(10.0)).h(px(20.0)).text_color(rgb(0x6E7681)).child(icon("gripper", 14.0)))
+                .child(div().w(px(10.0)).h(px(20.0)).text_color(tc(0x6E7681)).child(icon("gripper", 14.0)))
                 .child(if stopped { button("debug-continue", true, 0x75BEFF, "continue") } else { button("debug-pause", true, 0x75BEFF, "pause") })
                 .child(button("debug-step-over", stopped, 0x75BEFF, "over"))
                 .child(button("debug-step-into", stopped, 0x75BEFF, "into"))
@@ -802,7 +803,7 @@ impl SabiWorkbench {
                     .min_h(px(0.0))
                     .px(px(20.0))
                     .py(px(4.0))
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .text_size(px(12.0))
                     .flex()
                     .flex_col()
@@ -815,7 +816,7 @@ impl SabiWorkbench {
                             "console" => 0x75BEFF,
                             _ => 0xCCCCCC,
                         };
-                        div().whitespace_nowrap().text_color(rgb(color)).child(SharedString::from(if l.is_empty() { " ".to_string() } else { l }))
+                        div().whitespace_nowrap().text_color(tc(color)).child(SharedString::from(if l.is_empty() { " ".to_string() } else { l }))
                     })),
             )
             .child(
@@ -825,14 +826,14 @@ impl SabiWorkbench {
                     .mb(px(4.0))
                     .px(px(6.0))
                     .border_t_1()
-                    .border_color(if focused { rgb(0x0078D4) } else { rgb(0x3C3C3C) })
+                    .border_color(if focused { tc(0x0078D4) } else { tc(0x3C3C3C) })
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .text_size(px(12.0))
-                    .text_color(rgb(0xCCCCCC))
+                    .text_color(tc(0xCCCCCC))
                     .child(codicon(codicons::CHEVRON_RIGHT, 14.0))
                     .child(SharedString::from(format!("{input}{}", if focused { "|" } else { "" })))
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {

@@ -95,12 +95,20 @@ function install(host) {
 	host.sourceControls = new Map();
 	host.webviews = new Map(); // handle -> { webview, onMessage, onDisposed, onViewState }
 	host.webviewViewProviders = new Map(); // viewId -> { provider, ext, options }
+	host.serializers = new Map(); // viewType -> { serializer, ext }
+	host.customEditors = new Map(); // viewType -> { provider, ext, options }
+	host.customDocuments = new Map(); // handle -> { document, provider }
+	const waitFor = async get => {
+		await host.whenActivated();
+		for (let i = 0; i < 50 && !get(); i++) { await new Promise(r => setTimeout(r, 100)); }
+		return get();
+	};
 
 	function register(kind, ext, selector, provider, triggers = [], extra = {}) {
 		const handle = host.nextId();
 		const selectors = normalizeSelector(selector);
 		host.providers.set(handle, { kind, selectors, provider, triggers, ext: ext.id, extra });
-		rpc.notify('registerProvider', { handle, kind, selectors, triggerCharacters: triggers, retriggerCharacters: extra.retrigger || [], extension: ext.id });
+		rpc.notify('registerProvider', { handle, kind, selectors, triggerCharacters: triggers, retriggerCharacters: extra.retrigger || [], legend: extra.legend, extension: ext.id });
 		return new Disposable(() => { host.providers.delete(handle); rpc.notify('unregisterProvider', { handle }); });
 	}
 
@@ -142,6 +150,25 @@ function install(host) {
 			try {
 				const r = await call(reg.provider, reg);
 				if (Array.isArray(r)) { out.push(...r); } else if (r) { out.push(r); }
+			} catch (e) { console.error(`${kind} provider of ${reg.ext} failed:`, e); }
+		}
+		return out;
+	}
+
+	const hierarchy = new Map(); // id -> { item, provider }
+	let nextItem = 1;
+	const serItem = (item, provider) => {
+		const id = nextItem++;
+		hierarchy.set(id, { item, provider });
+		if (hierarchy.size > 5000) { hierarchy.delete(hierarchy.keys().next().value); }
+		return { name: item.name, detail: item.detail || '', kind: (item.kind ?? 11) + 1, uri: lspUri(item.uri), range: lspRange(item.range), selectionRange: lspRange(item.selectionRange || item.range), $cache: id };
+	};
+	async function hierarchyItems(kind, p, call) {
+		const out = [];
+		for (const reg of providersFor(kind, p)) {
+			try {
+				const r = await call(reg.provider);
+				for (const item of Array.isArray(r) ? r : r ? [r] : []) { out.push(serItem(item, reg.provider)); }
 			} catch (e) { console.error(`${kind} provider of ${reg.ext} failed:`, e); }
 		}
 		return out;
@@ -199,6 +226,35 @@ function install(host) {
 				label: typeof h.label === 'string' ? h.label : (h.label || []).map(part => ({ value: part.value })),
 			}));
 		},
+		async semanticTokens(p, doc) {
+			const [first] = providersFor('semanticTokens', p);
+			const r = first ? await first.provider.provideDocumentSemanticTokens(doc, token()) : null;
+			return r && r.data ? { data: Array.from(r.data) } : null;
+		},
+		async folding(p, doc) {
+			const ranges = await collect('folding', p, pr => pr.provideFoldingRanges(doc, {}, token()));
+			return ranges.map(r => ({ startLine: r.start, endLine: r.end }));
+		},
+		async selectionRange(p, doc, pos) {
+			const [r] = await collect('selectionRange', p, pr => pr.provideSelectionRanges(doc, [pos], token()));
+			const chain = s => (s ? { range: lspRange(s.range), parent: chain(s.parent) } : null);
+			return r ? [chain(r)] : [];
+		},
+		async linkedEditing(p, doc, pos) {
+			const [r] = await collect('linkedEditing', p, pr => pr.provideLinkedEditingRanges(doc, pos, token()));
+			return r ? { ranges: r.ranges.map(lspRange) } : null;
+		},
+		async inlineCompletion(p, doc, pos) {
+			const ctx = { triggerKind: p.triggerKind ?? 1, selectedCompletionInfo: undefined };
+			const lists = await collect('inlineCompletion', p, pr => pr.provideInlineCompletionItems(doc, pos, ctx, token()));
+			return lists.flatMap(l => (l.items ? l.items : [l])).map(i => ({
+				insertText: typeof i.insertText === 'string' ? i.insertText : { value: i.insertText.value },
+				range: i.range ? lspRange(i.range) : undefined, command: cacheCommand(i.command),
+			}));
+		},
+		// Call / type hierarchy items stay here; the workbench gets LSP-shaped copies with a cache id.
+		async callHierarchy(p, doc, pos) { return hierarchyItems('callHierarchy', p, pr => pr.prepareCallHierarchy(doc, pos, token())); },
+		async typeHierarchy(p, doc, pos) { return hierarchyItems('typeHierarchy', p, pr => pr.prepareTypeHierarchy(doc, pos, token())); },
 		async codeLens(p, doc) {
 			const out = [];
 			for (const reg of providersFor('codeLens', p)) {
@@ -268,6 +324,20 @@ function install(host) {
 			if (!call) { throw new Error(`unknown feature ${p.feature}`); }
 			return call(p, docFor(p), p.line === undefined ? undefined : new Position(p.line, p.character));
 		},
+		/** `callIncoming` / `callOutgoing` / `typeSupertypes` / `typeSubtypes` of a cached hierarchy item. */
+		async hierarchy(p) {
+			const h = hierarchy.get(p.item);
+			if (!h) { throw new Error('hierarchy item is no longer available'); }
+			const pr = h.provider;
+			const call = {
+				callIncoming: () => pr.provideCallHierarchyIncomingCalls(h.item, token()),
+				callOutgoing: () => pr.provideCallHierarchyOutgoingCalls(h.item, token()),
+				typeSupertypes: () => pr.provideTypeHierarchySupertypes(h.item, token()),
+				typeSubtypes: () => pr.provideTypeHierarchySubtypes(h.item, token()),
+			}[p.direction];
+			const r = (await call()) || [];
+			return r.map(x => (x.from ? { from: serItem(x.from, pr) } : x.to ? { to: serItem(x.to, pr) } : serItem(x, pr)));
+		},
 		async executeCachedCommand(p) {
 			const c = commandCache.get(p.id);
 			if (!c) { throw new Error('command is no longer available'); }
@@ -275,7 +345,45 @@ function install(host) {
 			return r === undefined ? null : host.toWire(r);
 		},
 		webviewMessage(p) { const w = host.webviews.get(p.handle); if (w) { w.onMessage.fire(p.message); } },
-		webviewDisposed(p) { const w = host.webviews.get(p.handle); if (w && w.onDisposed) { w.onDisposed(); } },
+		webviewDisposed(p) {
+			const w = host.webviews.get(p.handle);
+			if (w && w.onDisposed) { w.onDisposed(); }
+			const doc = host.customDocuments.get(p.handle);
+			if (doc) { host.customDocuments.delete(p.handle); doc.document.dispose && doc.document.dispose(); }
+		},
+		/** Restores a webview panel after a restart (`WebviewPanelSerializer.deserializeWebviewPanel`). */
+		async deserializeWebviewPanel(p) {
+			const reg = await waitFor(() => host.serializers.get(p.viewType));
+			if (!reg) { return null; }
+			const handle = host.nextId();
+			const panel = host.makePanel(reg.ext, handle, p.viewType, p.title, 1, true, p.options || {}, true, p.state);
+			await reg.serializer.deserializeWebviewPanel(panel, p.state);
+			return { handle };
+		},
+		/** Opens `p.fsPath` in the custom editor `p.viewType`, inside the workbench-created webview `p.handle`. */
+		async resolveCustomEditor(p) {
+			const reg = await waitFor(() => host.customEditors.get(p.viewType));
+			if (!reg) { throw new Error(`no custom editor provider for ${p.viewType}`); }
+			const panel = host.makePanel(reg.ext, p.handle, p.viewType, p.title, 1, false, reg.options.webviewOptions || {}, false);
+			const uri = Uri.file(p.fsPath);
+			if (typeof reg.provider.resolveCustomTextEditor === 'function') {
+				await reg.provider.resolveCustomTextEditor(docFor(p), panel, token());
+				return { text: true };
+			}
+			const document = await reg.provider.openCustomDocument(uri, { backupId: undefined, untitledDocumentData: undefined }, token());
+			host.customDocuments.set(p.handle, { document, provider: reg.provider });
+			if (reg.provider.onDidChangeCustomDocument) {
+				reg.provider.onDidChangeCustomDocument(e => { if (e.document === document) { rpc.notify('customDocumentChanged', { handle: p.handle }); } });
+			}
+			await reg.provider.resolveCustomEditor(document, panel, token());
+			return { text: false };
+		},
+		async saveCustomDocument(p) {
+			const d = host.customDocuments.get(p.handle);
+			if (!d || !d.provider.saveCustomDocument) { return false; }
+			await d.provider.saveCustomDocument(d.document, token());
+			return true;
+		},
 		webviewViewState(p) { const w = host.webviews.get(p.handle); if (w && w.onViewState) { w.onViewState(!!p.active, !!p.visible); } },
 		/** The workbench shows a `type: webview` view: run its provider's `resolveWebviewView`. */
 		async resolveWebviewView(p) {
@@ -365,7 +473,7 @@ function install(host) {
 		registerImplementationProvider: (sel, provider) => register('implementation', ext, sel, provider),
 		registerDeclarationProvider: (sel, provider) => register('declaration', ext, sel, provider),
 		registerInlayHintsProvider: (sel, provider) => register('inlayHints', ext, sel, provider),
-		registerDocumentSemanticTokensProvider: (sel, provider) => register('semanticTokens', ext, sel, provider),
+		registerDocumentSemanticTokensProvider: (sel, provider, legend) => register('semanticTokens', ext, sel, provider, [], { legend }),
 		registerDocumentRangeSemanticTokensProvider: (sel, provider) => register('semanticTokensRange', ext, sel, provider),
 		registerInlineCompletionItemProvider: (sel, provider) => register('inlineCompletion', ext, sel, provider),
 		registerLinkedEditingRangeProvider: (sel, provider) => register('linkedEditing', ext, sel, provider),
@@ -410,6 +518,7 @@ function install(host) {
 			queueMicrotask(() => openTerminal.fire(term));
 			return term;
 		}
+		host.makePanel = makePanel;
 		return defineAll(base, {
 			createTerminal,
 			get terminals() { return [...host.terminals.values()]; },
@@ -423,9 +532,27 @@ function install(host) {
 			registerTreeDataProvider(viewId, provider) { return createTreeView(viewId, { treeDataProvider: provider }); },
 			createTreeView,
 			createWebviewPanel(viewType, title, showOptions, options) {
-				const handle = host.nextId();
 				const column = typeof showOptions === 'object' && showOptions ? showOptions.viewColumn : showOptions;
 				const preserveFocus = typeof showOptions === 'object' && showOptions ? !!showOptions.preserveFocus : false;
+				return makePanel(ext, host.nextId(), viewType, title, column, preserveFocus, options, true);
+			},
+			registerWebviewViewProvider(viewId, provider, options) {
+				host.webviewViewProviders.set(viewId, { provider, ext, options: options || {} });
+				rpc.notify('registerWebviewView', { viewId, extension: ext.id });
+				return new Disposable(() => host.webviewViewProviders.delete(viewId));
+			},
+			registerWebviewPanelSerializer(viewType, serializer) {
+				host.serializers.set(viewType, { serializer, ext });
+				return new Disposable(() => host.serializers.delete(viewType));
+			},
+			registerCustomEditorProvider(viewType, provider, options) {
+				host.customEditors.set(viewType, { provider, ext, options: options || {} });
+				rpc.notify('registerCustomEditor', { viewType, text: typeof provider.resolveCustomTextEditor === 'function', extension: ext.id });
+				return new Disposable(() => host.customEditors.delete(viewType));
+			},
+		});
+
+		function makePanel(ext, handle, viewType, title, column, preserveFocus, options, announce, state) {
 				const webview = createWebview(ext, handle, options || {});
 				const disposeEmitter = new EventEmitter(), viewState = new EventEmitter();
 				let disposed = false, panelTitle = title, iconPath;
@@ -449,17 +576,11 @@ function install(host) {
 				entry.onViewState = (active, visible) => {
 					if (panel.active !== active || panel.visible !== visible) { panel.active = active; panel.visible = visible; viewState.fire({ webviewPanel: panel }); }
 				};
-				rpc.notify('webviewCreate', { handle, kind: 'panel', viewType, title: String(title), extension: ext.id, viewColumn: column || 1, preserveFocus, options: webviewOptions(ext, options || {}) });
+				if (announce) {
+					rpc.notify('webviewCreate', { handle, kind: 'panel', viewType, title: String(title), extension: ext.id, viewColumn: column || 1, preserveFocus, state, options: webviewOptions(ext, options || {}) });
+				}
 				return panel;
-			},
-			registerWebviewViewProvider(viewId, provider, options) {
-				host.webviewViewProviders.set(viewId, { provider, ext, options: options || {} });
-				rpc.notify('registerWebviewView', { viewId, extension: ext.id });
-				return new Disposable(() => host.webviewViewProviders.delete(viewId));
-			},
-			registerWebviewPanelSerializer() { return new Disposable(() => { }); },
-			registerCustomEditorProvider() { return new Disposable(() => { }); },
-		});
+		}
 
 		function createTreeView(viewId, options) {
 			const provider = options.treeDataProvider;

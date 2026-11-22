@@ -1,12 +1,12 @@
 # SabiCode — VS Code 1.148.0 Strip Map & Final Benchmark Report
 
-**Baseline:** `reference/vscode` (VS Code `1.148.0`, commit `20c481e4c47`, branch `oxicode-stripped`)
+**Baseline:** `reference/vscode` (VS Code `1.148.0`, commit `20c481e4c47`, branch `sabicode-stripped`)
 
 ---
 
-## 1. Final Reduction Metrics (`main` vs `oxicode-stripped`)
+## 1. Final Reduction Metrics (`main` vs `sabicode-stripped`)
 
-| Metric | Original (`main`) | Stripped (`oxicode-stripped`) | Reduction |
+| Metric | Original (`main`) | Stripped (`sabicode-stripped`) | Reduction |
 |---|---:|---:|---:|
 | **Total Repository Files** | 21,590 files | 6,244 files | **-15,346 files (-71.1%)** |
 | **Total Repository Source Size** | 348.99 MB | 81.04 MB | **-267.95 MB (-76.8%)** |
@@ -22,7 +22,7 @@
 
 ## 2. Verification & Speed Benchmark Results
 
-| Check / Benchmark | Original (`main`) | Stripped (`oxicode-stripped`) | Improvement |
+| Check / Benchmark | Original (`main`) | Stripped (`sabicode-stripped`) | Improvement |
 |---|---:|---:|---:|
 | **Broken Relative Imports (`src/vs/` non-test)** | 0 | **0 across 3,212 files** | 100% resolved |
 | **TypeScript Transform Errors (Node 24 `stripTypeScriptTypes`)** | 0 | **0 across 3,212 files** | 100% valid TS |

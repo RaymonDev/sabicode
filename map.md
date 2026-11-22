@@ -12,13 +12,22 @@ SabiCode/
 ├── .gitignore                          # Excludes /target/, *.rs.bk, *.sabicode-tmp
 ├── map.md                              # THIS FILE: Complete architectural & source code map of SabiCode
 ├── README.md                           # Project overview, crate inventory, build & run instructions
-├── assets/                             # Extracted official VS Code fonts & SVG icons loaded by GPUI
-│   ├── fonts/
-│   │   ├── codicon.ttf                 # Official @vscode/codicons TrueType font (family: "codicon", 154,520 B)
-│   │   └── seti.ttf                    # Official VS Code Seti File Icon TrueType font (family: "seti", 56,592 B)
-│   └── icons/
-│       ├── vscode-icon.svg             # Official VS Code ribbon logo rendered in the 35px Titlebar (4,164 B)
-│       └── letterpress-dark.svg        # Official VS Code empty editor watermark logo (1,122 B)
+├── assets/                             # Runtime assets served by `SabiAssets` (next to the exe in packages)
+│   ├── brand/                          # SabiCode logo SVGs (torii mark, lockup, wordmark, seal, app icons) — see §5
+│   └── fonts/
+│       ├── codicon.ttf                 # Official @vscode/codicons TrueType font (family: "codicon")
+│       ├── seti.ttf                    # Official VS Code Seti File Icon TrueType font (family: "seti")
+│       ├── IBMPlexSans-{Regular,Medium,SemiBold}.ttf   # Brand UI face (`UI_FONT`)
+│       ├── IBMPlexMono-{Regular,Medium,SemiBold}.ttf   # Brand code face (`MONO_FONT`, 14px / 22px)
+│       ├── ShipporiMincho-SemiBold.ttf # Brand display face (`DISPLAY_FONT`), subset: Latin + 錆簡素渋い円相
+│       └── OFL-IBMPlex.txt, OFL-ShipporiMincho.txt     # SIL OFL licenses
+├── extensions/
+│   └── theme-sabicode/                 # Built-in themes "SabiCode Sumi" (dark, default) and "SabiCode Washi" (light)
+├── resources/                          # Platform icons for packaging (see §5)
+│   ├── win32/sabicode.ico              # Torii without background: embedded in sabicode.exe by build.rs
+│   ├── win32/sabicode-installer.ico    # Icon with Sumi background: MSI + Add/Remove Programs
+│   ├── darwin/sabicode.icns            # macOS bundle icon
+│   └── linux/sabicode.png, sabicode-app.png  # Desktop entry icons (no background / with background)
 ├── crates/
 │   ├── sabicode/                       # Main binary crate (`cargo run` / `cargo run -- --check`)
 │   │   ├── Cargo.toml
@@ -64,9 +73,10 @@ SabiCode/
 │       ├── Cargo.toml
 │       └── src/lib.rs
 ├── docs/
+│   ├── brand/png/                      # Brand PNGs 16–1024 px + lockups, for README / web
 │   ├── rust-rewrite-map.md             # 7-phase Rust rewrite blueprint
 │   └── strip-map.md                    # Reference VS Code stripping report (-71.1% files, -76.8% size, 2.69x faster)
-└── reference/vscode/                   # Stripped VS Code 1.148.0 reference baseline (branch `oxicode-stripped`)
+└── reference/vscode/                   # Stripped VS Code 1.148.0 reference baseline (branch `sabicode-stripped`)
     ├── product.json                    # Configured with Dual Marketplace (`extensionsGallery` OpenVSX + `extensionsGalleryAlt` MS)
     ├── extensions/                     # 77 built-in language, grammar, theme (`theme-defaults`, `theme-seti`), and git extensions
     └── src/vs/                         # 3,506 TypeScript/CSS reference files (0 telemetry, 0 AI/chat bloat)
@@ -191,8 +201,8 @@ SabiCode/
 | **2b. 260px Sidebar — Search & Replace Viewlet** | `SabiWorkbench::render_search_viewlet` | `searchview.css`, `searchView.ts` | `18px` toggle-replace button, `26px` Search input with `Aa`/`ab`/`.*` toggles, Replace input + Replace All button, expandable `FileSearchMatch` & clickable `LineSearchMatch` rows. |
 | **2b. 260px Sidebar — Source Control Viewlet** | `SabiWorkbench::render_scm_viewlet` | `scm.css`, `extensions/git/src/repository.ts` | `28px` Commit Message box, `#0078D4` Commit button, **STAGED CHANGES** & **CHANGES** groups with Stage (`+`), Unstage (`-`), Discard (`\u{eae2}`), and colored status letters (`M`/`U`/`A`/`D`). |
 | **2b. 260px Sidebar — Extensions Viewlet** | `Render::render` section 2b | `extensionsViewlet.css` | Marketplace search box, dual OpenVSX + Microsoft Marketplace status, 77 built-in extensions summary. |
-| **2c. Editor Group(s), Gutter Quick Diff, Suggest Widget & Hover Card (Phase 4)** | `SabiWorkbench::render_editor_group` | `editorgroupview.css`, `findWidget.css`, `suggest.css`, `hover.css`, `dirtydiffDecorator.ts` | Side-by-side Split Editor Groups, `35px` Tabs, `22px` Breadcrumbs, `Ctrl+F` Find Widget, `64px` Gutter with fold chevrons + `3px` Quick Diff bars, `96px` Minimap, Empty Editor Watermark (`letterpress-dark.svg`), **Floating `430px` Suggest/Autocomplete Widget (`Ctrl+Space`)**, and **Floating `460px` Hover Documentation Card (`Alt+H`)** with clickable `"Go to Definition (F12)"`. |
-| **Bottom 185px Panel — Interactive Terminal & `PROBLEMS` Panel (Phase 4)** | `render_terminal_panel` + `render_problems_panel` | `panelpart.css`, `terminal.css`, `markers.css` | `35px` panel header (`PROBLEMS`, `OUTPUT`, `DEBUG CONSOLE`, `TERMINAL`, `PORTS`). `TERMINAL` renders ANSI-colored scrollback, live shell prompt, and multi-session tab list. `PROBLEMS` renders `DiagnosticMarker` rows with severity Codicons (`\u{ea87}` `#F14C4C`, `\u{ea6c}` `#CCA700`, `\u{ea74}` `#3794FF`) that jump to file/line on click. |
+| **2c. Editor Group(s), Gutter Quick Diff, Suggest Widget & Hover Card (Phase 4)** | `SabiWorkbench::render_editor_group` | `editorgroupview.css`, `findWidget.css`, `suggest.css`, `hover.css`, `dirtydiffDecorator.ts` | Side-by-side Split Editor Groups, `35px` Tabs, `22px` Breadcrumbs, `Ctrl+F` Find Widget, `64px` Gutter with fold chevrons + `3px` Quick Diff bars, `96px` Minimap, Empty Editor Watermark (one-ink torii `brand/sabicode-mark-mono.svg` + motto in Shippori Mincho), **Floating `430px` Suggest/Autocomplete Widget (`Ctrl+Space`)**, and **Floating `460px` Hover Documentation Card (`Alt+H`)** with clickable `"Go to Definition (F12)"`. |
+| **Bottom 185px Panel — Interactive Terminal & `PROBLEMS` Panel (Phase 4)** | `render_terminal_panel` + `render_problems_panel` | `panelpart.css`, `terminal.css`, `markers.css` | `35px` panel header (`PROBLEMS`, `OUTPUT`, `DEBUG CONSOLE`, `TERMINAL`, `PORTS`). `TERMINAL` renders ANSI-colored scrollback, live shell prompt, and multi-session tab list. `PROBLEMS` renders `DiagnosticMarker` rows with severity Codicons (`\u{ea87}`, `\u{ea6c}`, `\u{ea74}`, colored by `editorError/Warning/Info.foreground`) that jump to file/line on click. |
 | **3. 22px Status Bar** | `Render::render` section 3 | `statusbarpart.css` | Left: `34px` `#0078D4` Remote indicator, live Git branch (`main*`), Sync, live **Error & Warning counters** from `sabicode-lsp` (click opens `PROBLEMS`), status notifications. Right: `Ln/Col`, `Spaces: 4`, encoding, EOL, language, Bell. |
 | **4. Floating 600px Quick Input Modal (`Ctrl+P` / `>` / `@`)** | `SabiWorkbench::render_quick_input_modal` | `quickInput.css`, `quickInputController.ts` | Supports **File Quick Open (`Ctrl+P`)**, **Command Palette (`>` / `Ctrl+Shift+P` / `F1`)**, and **Go to Symbol in Editor (`@` / `Ctrl+Shift+O`)** with colored symbol Codicons! |
 
@@ -230,6 +240,54 @@ SabiCode/
 | **Integrated Terminal & Native Git / Source Control** | `src/vs/platform/terminal/`, `extensions/git/src/`, `src/vs/workbench/contrib/scm/` | `crates/sabicode-{terminal,git}` + `crates/sabicode-ui` | **Completed (Phase 3)** |
 | **Native LSP & Code Intelligence (Suggest, Hover, F12, Outline, Problems)** | `src/vs/editor/common/languages.ts`, `src/vs/editor/contrib/{suggest,hover,symbolIcons}/`, `src/vs/platform/markers/` | `crates/sabicode-lsp` + `crates/sabicode-editor` + `crates/sabicode-ui` | **Completed (Phase 4)** |
 | **Dual Extension Store (OpenVSX + MS Marketplace)** | `src/vs/platform/extensionManagement/common/{extensionGalleryService.ts,extensionGalleryManifestService.ts}`, `product.json` | `crates/sabicode-marketplace` + `crates/sabicode-ui/src/extensions_view.rs` | **In progress (Phase 5)**: gallery search, VSIX install/update/uninstall/disable, details editor + README, native themes, grammars, snippets, keybindings, setting defaults. Pending: file icon themes. |
-| **VS Code Extension Host Sidecar (`vscode.*` API)** | `src/vs/workbench/api/{common,node}/`, `src/vs/workbench/services/extensions/` | `crates/sabicode-exthost` + `exthost-runtime/` + `crates/sabicode-ui/src/exthost_view.rs` | **Mostly done (Phase 6)**: Node sidecar (thin JS shim: RPC, `require`/ESM `import 'vscode'` hooks, API objects); activation planning, document-selector matching and provider selection in Rust (`ActivationPlan`, `ProviderRegistry`); commands, messages, status bar, output, configuration, workspace, documents/editors, quick pick / input box, diagnostics, completion / hover / definition / formatting providers, tree views + contributed view containers, extension terminals, SCM providers. Verified with Tyriar.sort-lines and esbenp.prettier-vscode 12 (ESM). Webviews (panels as editor tabs, `type: webview` views in the sidebar) render in native child webviews (`crates/sabicode-webview`, wry/WebView2) with `acquireVsCodeApi`, messaging, `asWebviewUri` resources limited to `localResourceRoots`, theme CSS variables. Language features shared by LSP servers and extension providers (`sabicode-lsp/src/features.rs`, `sabicode-ui/src/lang_features.rs`): signature help, code actions + lightbulb (`Ctrl+.`), references / type definition / implementation / declaration, document highlights, document symbols (Outline, `@`), inlay hints, code lens (incl. rust-analyzer Run), rename via extensions. Pending: semantic tokens, folding / selection ranges, linked editing, inline completions, call / type hierarchy, custom editors, webview panel serializers. |
+| **VS Code Extension Host Sidecar (`vscode.*` API)** | `src/vs/workbench/api/{common,node}/`, `src/vs/workbench/services/extensions/` | `crates/sabicode-exthost` + `exthost-runtime/` + `crates/sabicode-ui/src/exthost_view.rs` | **Mostly done (Phase 6)**: Node sidecar (thin JS shim: RPC, `require`/ESM `import 'vscode'` hooks, API objects); activation planning, document-selector matching and provider selection in Rust (`ActivationPlan`, `ProviderRegistry`); commands, messages, status bar, output, configuration, workspace, documents/editors, quick pick / input box, diagnostics, completion / hover / definition / formatting providers, tree views + contributed view containers, extension terminals, SCM providers. Verified with Tyriar.sort-lines and esbenp.prettier-vscode 12 (ESM). Webviews (panels as editor tabs, `type: webview` views in the sidebar) render in native child webviews (`crates/sabicode-webview`, wry/WebView2) with `acquireVsCodeApi`, messaging, `asWebviewUri` resources limited to `localResourceRoots`, theme CSS variables. Language features shared by LSP servers and extension providers (`sabicode-lsp/src/features.rs`, `sabicode-ui/src/lang_features.rs`): signature help, code actions + lightbulb (`Ctrl+.`), references / type definition / implementation / declaration, document highlights, document symbols (Outline, `@`), inlay hints, code lens (incl. rust-analyzer Run), rename via extensions. Also semantic tokens (theme `semanticTokenColors` + `tokenClassificationRegistry` scope probes, in `sabicode-theme`), provider folding ranges, smart select (`Shift+Alt+→/←`), linked editing, inline completions (ghost text, `Tab`), call / type hierarchy (References view, `Shift+Alt+H`), custom editors (text-based and custom documents, `Reopen Editor With...`), webview panel restore (`WebviewPanelSerializer`) — `sabicode-ui/src/{lang_extra,hierarchy_view,webview_view}.rs`. Pending: semantic token deltas / range requests, custom document undo/revert/backup, notebooks. |
 | **Debug Adapter Protocol (DAP) & Task Runner** | `src/vs/workbench/contrib/{debug,tasks}/` | `crates/sabicode-dap`, `crates/sabicode-tasks`, `crates/sabicode-ui/src/{debug_view,tasks_view}.rs`, `crates/sabicode-core/src/variables.rs` | **Done (Phase 7)**: DAP client (launch.json + `${…}` variables, contributed debuggers, debugpy / lldb-dap defaults), breakpoint gutter (persisted per workspace), Run and Debug view (variables, watch, call stack, breakpoints), debug toolbar, Debug Console, `runInTerminal`, F5/F9/F10/F11 keys. Tasks: `tasks.json` 2.0.0 + detected npm/cargo tasks, Run Task / Run Build Task pickers, ported problem matchers (`$tsc`, `$rustc`, `$eslint-*`, …, plus contributed ones) feeding Problems. Verified with debugpy and `cargo check`. |
 | **Startup performance & packaging** | `src/vs/workbench/contrib/performance/`, `build/gulpfile.vscode*.js` | `crates/sabicode-ui/src/perf.rs`, `xtask/`, `scripts/bench.ps1` | **Done (Phase 7)**: `Developer: Startup Performance`, `SABICODE_BENCH=1`; `cargo run -p xtask -- bench` / `scripts/bench.ps1` (vs. VS Code, clean profiles, same workspace); `cargo run -p xtask -- dist` → portable folder + zip (≈9 MB) and WiX `.wxs` (MSI when `wix` is installed). Measured 2026-11-21: SabiCode first frame ≈350 ms, window ≈545 ms, 197 MB private across 4 processes vs. VS Code window ≈435 ms, ≈1.6 GB private across 11 processes. Pending: `.dmg` / `.AppImage`, typing-latency and scroll benchmarks. |
+
+---
+
+## 5. Brand (SabiCode identity)
+
+Principles: **Kanso** (remove until only the essential is left: no decorative badges or meaningless color), **Shibui** (muted mineral pigments, 1 px borders instead of shadows, no gradients or celebration animations), **Sabi** (reliability is the aesthetic), **Ensō** (open source, completed by the community). Motto: "An editor that ages well." Name: **SabiCode** in prose, `sabicode` in the logotype; never "Sabi Code", "SABICODE", "Sabicode", "SC". Voice: calm, direct, precise; short sentences, verbs first ("Open Folder"), sentence case; no exclamations, emojis, superlatives or "blazingly fast".
+
+Palette (every tone is a Japanese oxidation pigment; text meets 4.5:1 on all surfaces):
+
+| Token | Washi (light) | Sumi (dark) | Use |
+| --- | --- | --- | --- |
+| `surface` / `surface-raised` / `surface-sunken` | `#F4EFE6` / `#FBF8F2` / `#EAE3D7` | `#1B1815` / `#24201B` / `#14120F` | Editor & panels / menus, palette, tooltips / activity bar, terminal |
+| `line` | `#D6CCBC` | `#3A332B` | 1 px borders |
+| `ink` / `ink-muted` | `#221D19` / `#6B6157` | `#EDE6DA` / `#A39889` | Text / secondary text, comments, line numbers |
+| `sabi` / `sabi-soft` / `on-sabi` | `#A8431F` / `#F0DCCD` / `#FFF8F0` | `#E07445` / `#3E2519` / `#1B1815` | The only brand color: cursor, focus, primary action / selection, active item / text on sabi |
+| `rokusho` / `-soft` | `#2D6E61` / `#D7E8E1` | `#72B8A6` / `#1D3430` | Success, strings, Git added |
+| `odo` / `-soft` | `#7E5C10` / `#F1E4C6` | `#D9A848` / `#3A2F17` | Warnings, numbers, constants |
+| `konjo` | `#2F4C7C` | `#8FA8D6` | Functions, links (never the brand) |
+| `bengara` / `-soft` | `#8E2A1F` / `#F3D9D3` | `#F08C7C` / `#3F1D18` | Errors, deletions (always with icon or text) |
+| `ebicha` | `#7A3A55` | `#D492AE` | Types, lifetimes |
+| `logo-top` / `-face` / `-shade` / `-beam` | `#D2582D` / `#A8431F` / `#7A2A18` / `#BE4A26` | `#E8794A` / `#C2462E` / `#8E2A1F` / `#D4572F` | Torii logo and app icon only |
+
+Type: `display` Shippori Mincho (headlines, 56/60 and 32/40, weight 600), `sans` IBM Plex Sans (UI: 20/28 heading, 14/22 body, 13/18 ui, 12/16 caption), `mono` IBM Plex Mono (code 14/22, 12/18). Spacing on a 4 px grid (4, 8, 12, 16, 24, 32). Radii 2 / 4 / 8 px; app icon corner 22.3 % (114 px on 512), torii at 84 % width. Logo: keep one pillar width of clear space, minimum 16 px (mark) / 80 px wide (lockup); `-dark` variants on dark surfaces; never rotate, recolor, add gradients or shadows. Windows/Linux taskbar uses the torii without background; dock, installer and stores use the icon with the Sumi background. The 錆 seal (bengara hanko) is secondary: docs, splash, merchandise — never the app icon. UI icons: Codicons in `ink-muted`, `ink` on hover, `sabi` when active.
+
+Where it lives:
+
+| What | Where | Used by |
+| --- | --- | --- |
+| Color themes | `extensions/theme-sabicode/themes/sabicode-{sumi,washi}.json` | Built-in extension, discovered via `sabicode_theme::builtin_extension_roots()` (repo `extensions/` + VS Code built-ins; merged into `<exe>/extensions` by `xtask dist`). Default `workbench.colorTheme` = `sabicode_theme::DEFAULT_COLOR_THEME` ("SabiCode Sumi"); `VsCodeTheme::sabicode_sumi()` compiles Sumi in as the fallback. |
+| Token → VS Code key mapping | Sumi/Washi JSON | `surface` = editor/sidebar/panel; `surface-sunken` = activity/title/status bars, tab strip, terminal; `surface-raised` = widgets, menus, quick input, current line; `line` = every border; `sabi` = cursor, focus, active borders, primary buttons only; `sabi-soft` = selections; `rokusho` = strings, Git added; `odo` = numbers/constants, warnings, Git modified; `konjo` = functions, links, info; `bengara` = errors, Git deleted; `ebicha` = types/lifetimes; `ink-muted` = comments, punctuation, line numbers. Keywords (not specified by the manual) = `ink` bold. |
+| Workbench colors | `crates/sabicode-ui/src/palette.rs` | `tc(0xRRGGBB)` / `tca(0xRRGGBBAA)` resolve a Dark Modern literal through its theme key (`KEYS` table; `sabicode.*` keys are SabiCode additions), `tk(key, fallback)` names a key, `terminal_color` maps the terminal ANSI palette to `terminal.ansi*`. `set_theme` runs on every theme change. New UI code: use `tk`/`self.c` with a theme key, never a bare `rgb(0x..)`. |
+| Fonts | `assets/fonts/` → `BRAND_FONTS` in `sabicode-ui/src/lib.rs` | `UI_FONT` (IBM Plex Sans), `MONO_FONT` (IBM Plex Mono; `EDITOR_CHAR_WIDTH_PX` 8.4, `EDITOR_LINE_HEIGHT_PX` 22, rows per viewport computed each frame), `DISPLAY_FONT` (Shippori Mincho). |
+| Logo SVGs | `assets/brand/` | Title bar torii (`brand_asset("sabicode-mark")`, `-dark` variant on dark themes), empty-editor letterpress (`sabicode-mark-mono.svg` tinted `sabicode.letterpress`) + motto "An editor that ages well." |
+| App icon | `resources/win32/sabicode.ico` | `crates/sabicode/build.rs` writes a `.res` (RT_ICON/RT_GROUP_ICON id 1 + VERSIONINFO "SabiCode") in pure Rust and links it; GPUI loads icon id 1 for the window. |
+| Installer / packages | `resources/{win32/sabicode-installer.ico,darwin,linux}` | `xtask dist` (WiX `Icon`, `ARPPRODUCTICON`, shortcut icon; icns/png staged on macOS/Linux). |
+| Radii | `rounded(px(..))` across `sabicode-ui` | 2 px inputs/tabs/badges/list items, 4 px buttons/menus/widgets, 8 px quick input. |
+| README images | `docs/brand/png/`, `assets/brand/` | Lockups `sabicode-lockup.png` (light bg) / `sabicode-lockup-dark.png` (dark bg), icons `sabicode-icon-{16..1024}.png`, `sabicode-icon-light-1024.png`, `sabicode-torii-sin-fondo-{16..1024}.png`; SVGs in `assets/brand/`. |
+
+Pending: a brand-voice pass over every user-facing string, the 錆 seal on a splash/about screen, IBM Plex Sans JP for kanji in the UI.
+
+README lockup that follows the GitHub light/dark theme:
+
+```html
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/png/sabicode-lockup-dark.png">
+  <img alt="SabiCode" src="docs/brand/png/sabicode-lockup.png" width="320">
+</picture>
+```

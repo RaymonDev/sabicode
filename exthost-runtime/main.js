@@ -416,3 +416,8 @@ rl.on('line', async line => {
 	}
 });
 rl.on('close', () => { deactivateAll().finally(() => process.exit(0)); });
+// The workbench is gone (crashed / killed) but other processes can keep our stdin pipe open: exit
+// when stdout breaks or the parent process no longer exists.
+process.stdout.on('error', () => process.exit(0));
+const parentPid = process.ppid;
+setInterval(() => { try { process.kill(parentPid, 0); } catch { process.exit(0); } }, 2000).unref();

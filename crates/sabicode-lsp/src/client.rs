@@ -778,6 +778,20 @@ impl LanguageClient {
                         "declaration": { "linkSupport": true },
                         "inlayHint": { "resolveSupport": { "properties": [] } },
                         "codeLens": {},
+                        "semanticTokens": {
+                            "requests": { "full": true, "range": false },
+                            "tokenTypes": ["namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property", "enumMember", "event", "function", "method", "macro", "keyword", "modifier", "comment", "string", "number", "regexp", "operator", "decorator"],
+                            "tokenModifiers": ["declaration", "definition", "readonly", "static", "deprecated", "abstract", "async", "modification", "documentation", "defaultLibrary"],
+                            "formats": ["relative"],
+                            "overlappingTokenSupport": false,
+                            "multilineTokenSupport": false
+                        },
+                        "foldingRange": { "lineFoldingOnly": true },
+                        "selectionRange": {},
+                        "linkedEditingRange": {},
+                        "callHierarchy": {},
+                        "typeHierarchy": {},
+                        "inlineCompletion": {},
                         "publishDiagnostics": { "relatedInformation": false, "versionSupport": true },
                         // Pull diagnostics (LSP 3.17). rust-analyzer's push path stops recomputing semantic
                         // diagnostics while its proc-macro loading is stuck; its pull handler has no such gate.
@@ -1120,6 +1134,14 @@ impl LanguageClient {
     /// The server advertises `capability` (e.g. `"codeActionProvider"`) as something other than `false`.
     pub fn has_provider(&self, capability: &str) -> bool {
         self.capabilities.lock().get(capability).is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+    }
+
+    /// `semanticTokensProvider.legend`, when the server provides full-document semantic tokens.
+    pub fn semantic_legend(&self) -> Option<crate::features::SemanticLegend> {
+        let caps = self.capabilities.lock();
+        let p = caps.get("semanticTokensProvider")?;
+        p.get("full").filter(|f| !matches!(f, Value::Bool(false) | Value::Null))?;
+        Some(crate::features::parse_legend(p.get("legend")?))
     }
 
     /// `signatureHelpProvider.{triggerCharacters, retriggerCharacters}`.

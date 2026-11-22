@@ -37,7 +37,7 @@ impl ConfigurationService {
         defaults.insert("editor.lineNumbers".into(), json!("on"));
         defaults.insert("editor.wordWrap".into(), json!("off"));
         defaults.insert("editor.minimap.enabled".into(), json!(true));
-        defaults.insert("workbench.colorTheme".into(), json!("Default Dark Modern"));
+        defaults.insert("workbench.colorTheme".into(), json!("SabiCode Sumi"));
         defaults.insert("workbench.iconTheme".into(), json!("vs-seti"));
         defaults.insert("workbench.sideBar.location".into(), json!("left"));
         defaults.insert("files.encoding".into(), json!("utf8"));

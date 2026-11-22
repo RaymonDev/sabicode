@@ -45,3 +45,7 @@ $RECYCLE.BIN/
 
 # Build output of `cargo run -p xtask -- dist`
 /dist/
+
+# --- Brand source package (distributed into assets/, resources/, docs/brand/png/, extensions/) ---
+/sabicode-brand/
+/SabiCode-manual-de-marca.md

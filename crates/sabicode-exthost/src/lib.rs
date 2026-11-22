@@ -380,6 +380,8 @@ pub struct ProviderRegistration {
     pub trigger_characters: Vec<String>,
     /// Signature help `retriggerCharacters`.
     pub retrigger_characters: Vec<String>,
+    /// `SemanticTokensLegend` of semantic token providers (`{ tokenTypes, tokenModifiers }`).
+    pub legend: Value,
     pub extension: String,
 }
 
@@ -409,6 +411,7 @@ impl ProviderRegistry {
                             .as_array()
                             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                             .unwrap_or_default(),
+                        legend: params["legend"].clone(),
                         extension: params["extension"].as_str().unwrap_or("").to_string(),
                     },
                 );
@@ -455,6 +458,10 @@ impl ProviderRegistry {
             matching().flat_map(|r| r.trigger_characters.iter().filter_map(|c| c.chars().next())).collect(),
             matching().flat_map(|r| r.retrigger_characters.iter().filter_map(|c| c.chars().next())).collect(),
         )
+    }
+
+    pub fn get(&self, handle: u64) -> Option<&ProviderRegistration> {
+        self.regs.get(&handle)
     }
 
     pub fn clear(&mut self) {

@@ -1,8 +1,9 @@
 //! Build tooling (Phase 7): `cargo run -p xtask -- <command>`
 //!
 //! - `dist`: release build + portable package `dist/SabiCode-<version>-<target>/` (exe, `assets/`,
-//!   `exthost-runtime/`, the declarative parts of the built-in extensions) zipped next to it. On Windows,
-//!   writes `dist/sabicode.wxs` and, if the WiX v4+ CLI (`wix`) is installed, builds an `.msi` from it.
+//!   `exthost-runtime/`, the declarative parts of the built-in extensions, SabiCode's own `extensions/`, and
+//!   the platform icon from `resources/`) zipped next to it. On Windows, writes `dist/sabicode.wxs` and, if
+//!   the WiX v4+ CLI (`wix`) is installed, builds an `.msi` from it (icon: `resources/win32/sabicode-installer.ico`).
 //! - `bench [runs]`: release build, then launches SabiCode `runs` times with `SABICODE_BENCH=1` and reports
 //!   time-to-first-frame and working set (median). `scripts/bench.ps1` compares against VS Code.
 
@@ -95,7 +96,7 @@ fn zip_dir(dir: &Path, zip_path: &Path) -> Result<(), String> {
 }
 
 /// WiX v4 source: per-user install under `%LOCALAPPDATA%\Programs\SabiCode` with a Start menu shortcut.
-fn wix_source(stage: &Path, version: &str) -> String {
+fn wix_source(stage: &Path, version: &str, icon: &Path) -> String {
     fn component_tree(dir: &Path, stage: &Path, id: &mut usize, out: &mut String, indent: usize) {
         let pad = " ".repeat(indent);
         let mut entries: Vec<_> = fs::read_dir(dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
@@ -117,11 +118,14 @@ fn wix_source(stage: &Path, version: &str) -> String {
     let mut tree = String::new();
     let mut id = 0;
     component_tree(stage, stage, &mut id, &mut tree, 8);
+    let icon = icon.display();
     format!(
         r#"<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="SabiCode" Manufacturer="SabiCode Contributors" Version="{version}" UpgradeCode="6f3d1c52-8a4b-4c1e-9d2f-5a7b0e9c3d11" Scope="perUser">
     <MajorUpgrade DowngradeErrorMessage="A newer version of SabiCode is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="SabiCodeIcon" SourceFile="{icon}" />
+    <Property Id="ARPPRODUCTICON" Value="SabiCodeIcon" />
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsDir" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="SabiCode">
@@ -130,7 +134,7 @@ fn wix_source(stage: &Path, version: &str) -> String {
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuShortcut" Guid="*">
-        <Shortcut Id="SabiCodeShortcut" Name="SabiCode" Target="[INSTALLFOLDER]sabicode.exe" WorkingDirectory="INSTALLFOLDER" />
+        <Shortcut Id="SabiCodeShortcut" Name="SabiCode" Description="An editor that ages well." Target="[INSTALLFOLDER]sabicode.exe" WorkingDirectory="INSTALLFOLDER" Icon="SabiCodeIcon" />
         <RegistryValue Root="HKCU" Key="Software\SabiCode" Name="installed" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
@@ -174,6 +178,13 @@ fn dist() -> Result<(), String> {
         eprintln!("warning: reference/vscode/extensions not found; packaging without built-in extensions");
         0
     };
+    // SabiCode's own built-in extensions (the Sumi / Washi color themes) merge into the same folder.
+    let ext_bytes = ext_bytes + copy_dir(&root.join("extensions"), &stage.join("extensions"), &all).map_err(|e| e.to_string())?;
+    // Platform icon for desktop entries / app bundles (Windows embeds it in the exe instead).
+    if !cfg!(windows) {
+        let (src, dst) = if cfg!(target_os = "macos") { ("resources/darwin/sabicode.icns", "sabicode.icns") } else { ("resources/linux/sabicode.png", "sabicode.png") };
+        fs::copy(root.join(src), stage.join(dst)).map_err(|e| format!("copy icon: {e}"))?;
+    }
     println!("staged {} (built-in extensions: {:.1} MB)", stage.display(), ext_bytes as f64 / 1_048_576.0);
 
     let zip_path = out.join(format!("{name}.zip"));
@@ -183,7 +194,7 @@ fn dist() -> Result<(), String> {
 
     if cfg!(windows) {
         let wxs = out.join("sabicode.wxs");
-        fs::write(&wxs, wix_source(&stage, &version)).map_err(|e| e.to_string())?;
+        fs::write(&wxs, wix_source(&stage, &version, &root.join("resources/win32/sabicode-installer.ico"))).map_err(|e| e.to_string())?;
         match find_on_path("wix.exe") {
             Some(wix) => {
                 let msi = out.join(format!("{name}.msi"));

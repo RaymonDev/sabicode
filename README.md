@@ -95,14 +95,26 @@ it may be unstable.
 
 | Platform | Package |
 | --- | --- |
-| Windows 10/11, x64 | `SabiCode-<version>-windows-x86_64.zip`, or the `.msi` per-user installer |
+| Windows 10/11, x64 | `.msi` per-user installer, or the portable `SabiCode-<version>-windows-x86_64.zip` |
 | macOS 11+, Apple silicon | `SabiCode-<version>-macos-aarch64.zip` containing `SabiCode.app` |
-| Linux, x64 | `SabiCode-<version>-linux-x86_64.zip` (built on Ubuntu 24.04, glibc 2.39) |
+| Debian, Ubuntu and derivatives, x64 | `sabicode_<version>_amd64.deb` |
+| Any Linux, x64 | `SabiCode-<version>-linux-x86_64.zip` with `install.sh` |
+
+Linux packages are built on Ubuntu 24.04 (glibc 2.39).
 
 ### Windows
 
-Unzip anywhere and run `sabicode.exe`, or run the `.msi` to install for your user with a Start menu
-entry. The builds are not code-signed yet, so SmartScreen may ask for confirmation: choose
+Run the `.msi`. It installs SabiCode for your user (no administrator rights) with:
+
+- a Start menu entry;
+- **Open with SabiCode** when you right-click a file, a folder or the empty space inside a folder in
+  Explorer (on Windows 11 it is under **Show more options**, like other classic context-menu entries);
+- `sabicode` on your `PATH`, so `sabicode .` opens the current folder from any terminal.
+
+Uninstalling from *Settings → Apps* removes all of it. The portable zip needs no installation: unzip it
+anywhere and run `sabicode.exe`.
+
+The builds are not code-signed yet, so SmartScreen may ask for confirmation: choose
 **More info → Run anyway**.
 
 ### macOS
@@ -116,16 +128,33 @@ xattr -dr com.apple.quarantine /Applications/SabiCode.app
 
 ### Linux
 
-SabiCode needs the GTK 3 and WebKitGTK 4.1 runtime libraries (`libwebkit2gtk-4.1-0` on Debian and
-Ubuntu, `webkit2gtk4.1` on Fedora, `webkit2gtk-4.1` on Arch). Most desktops already have the rest.
+**Debian, Ubuntu, Linux Mint, Pop!_OS…** Install the `.deb`; apt pulls in the libraries it needs:
 
 ```sh
-unzip SabiCode-*-linux-x86_64.zip -d ~/.local/share
-~/.local/share/SabiCode-*-linux-x86_64/sabicode ~/code/my-project
+sudo apt install ./sabicode_*_amd64.deb
 ```
 
-To add it to your application menu, copy `sabicode.desktop` to `~/.local/share/applications`, point its
-`Exec=` line at the binary and copy `sabicode.png` to `~/.local/share/icons`.
+**Any distribution.** Unzip the package and run its installer. It installs for your user only, with no
+root needed:
+
+```sh
+unzip SabiCode-*-linux-x86_64.zip
+./SabiCode-*-linux-x86_64/install.sh          # install or update
+~/.local/share/sabicode/install.sh --uninstall  # remove
+```
+
+SabiCode needs the GTK 3 and WebKitGTK 4.1 libraries (`webkit2gtk4.1` on Fedora, `webkit2gtk-4.1` on
+Arch); most desktops already have the rest.
+
+Both ways add SabiCode to the application menu, put `sabicode` on your `PATH` and integrate with the file
+manager:
+
+| File manager | How to open a file or folder |
+| --- | --- |
+| Dolphin (KDE) | Right-click → **Open with SabiCode** |
+| Nemo (Cinnamon) | Right-click → **Open with SabiCode** |
+| Files / Nautilus (GNOME) | Right-click → **Open With…** → SabiCode, or **Scripts → Open with SabiCode** (zip install) |
+| Thunar, PCManFM, others | Right-click → **Open With** → SabiCode |
 
 ### Optional tools
 

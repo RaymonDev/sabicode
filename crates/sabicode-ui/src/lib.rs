@@ -577,6 +577,7 @@ impl SabiWorkbench {
         seti_icons: SetiIconTheme,
         syntax_registry: Arc<SyntaxRegistry>,
         config: Arc<ConfigurationService>,
+        open_files: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
         // GPUI shows the window when it creates it, just before building this view.
@@ -596,12 +597,16 @@ impl SabiWorkbench {
         let indexed_files = Vec::new();
 
         let mut tabs = Vec::new();
-        let default_candidates = [
-            workspace_root.join("crates/sabicode/src/main.rs"),
-            workspace_root.join("Cargo.toml"),
-            workspace_root.join("README.md"),
-        ];
-        for cand in default_candidates {
+        let candidates = if open_files.is_empty() {
+            vec![
+                workspace_root.join("crates/sabicode/src/main.rs"),
+                workspace_root.join("Cargo.toml"),
+                workspace_root.join("README.md"),
+            ]
+        } else {
+            open_files
+        };
+        for cand in candidates {
             if cand.exists() {
                 if let Ok(tab) = EditorTab::open_file(&cand, &syntax_registry) {
                     tabs.push(tab);
@@ -3056,7 +3061,7 @@ impl SabiWorkbench {
                                 .font_family(DISPLAY_FONT)
                                 .text_size(px(20.0))
                                 .text_color(tc(0x9D9D9D))
-                                .child("An editor that ages well."),
+                                .child("Forged in Rust"),
                         ),
                 )
                 .child(
@@ -6273,6 +6278,8 @@ pub struct StartupData {
     pub seti_icons: SetiIconTheme,
     pub syntax_registry: Arc<SyntaxRegistry>,
     pub config: Arc<ConfigurationService>,
+    /// Files passed on the command line; they replace the default editors.
+    pub open_files: Vec<PathBuf>,
 }
 
 /// Runs the workbench. `startup` is called once GPUI's platform is up (creating it takes ~150 ms of GPU,
@@ -6296,7 +6303,7 @@ pub fn run_workbench_app(workspace_root: PathBuf, startup: impl FnOnce() -> Star
             perf::phase("app");
             let _ = cx.text_system().add_fonts(fonts);
             perf::phase("fonts");
-            let StartupData { theme, seti_icons, syntax_registry, config } = startup();
+            let StartupData { theme, seti_icons, syntax_registry, config, open_files } = startup();
             perf::phase("startup_data");
 
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
@@ -6314,7 +6321,7 @@ pub fn run_workbench_app(workspace_root: PathBuf, startup: impl FnOnce() -> Star
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         ..Default::default()
                     },
-                    move |_, cx| cx.new(|cx| SabiWorkbench::new(ws, th, si, sr, cfg, cx)),
+                    move |_, cx| cx.new(|cx| SabiWorkbench::new(ws, th, si, sr, cfg, open_files, cx)),
                 )
                 .expect("open SabiCode GPUI window");
             perf::phase("window");

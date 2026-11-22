@@ -91,6 +91,7 @@ jobs:
           path: |
             dist/*.zip
             dist/*.msi
+            dist/*.deb
           if-no-files-found: error
 
   release:

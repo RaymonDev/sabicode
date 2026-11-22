@@ -141,13 +141,28 @@ fn wix_source(stage: &Path, version: &str, icon: &Path) -> String {
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuShortcut" Guid="*">
-        <Shortcut Id="SabiCodeShortcut" Name="SabiCode" Description="An editor that ages well." Target="[INSTALLFOLDER]sabicode.exe" WorkingDirectory="INSTALLFOLDER" Icon="SabiCodeIcon" />
+        <Shortcut Id="SabiCodeShortcut" Name="SabiCode" Description="Forged in Rust" Target="[INSTALLFOLDER]sabicode.exe" WorkingDirectory="INSTALLFOLDER" Icon="SabiCodeIcon" />
         <RegistryValue Root="HKCU" Key="Software\SabiCode" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <!-- "Open with SabiCode" on files, folders and folder backgrounds in Explorer (like "Open with Code"),
+           and `sabicode` on the user's PATH. Per-user (HKCU), removed on uninstall. -->
+      <Component Id="ShellIntegration" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\SabiCode" Value="Open with SabiCode" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\SabiCode" Name="Icon" Value="[INSTALLFOLDER]sabicode.exe" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\SabiCode\command" Value="&quot;[INSTALLFOLDER]sabicode.exe&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\SabiCode" Value="Open with SabiCode" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\SabiCode" Name="Icon" Value="[INSTALLFOLDER]sabicode.exe" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\SabiCode\command" Value="&quot;[INSTALLFOLDER]sabicode.exe&quot; &quot;%V&quot;" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\SabiCode" Value="Open with SabiCode" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\SabiCode" Name="Icon" Value="[INSTALLFOLDER]sabicode.exe" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\SabiCode\command" Value="&quot;[INSTALLFOLDER]sabicode.exe&quot; &quot;%V&quot;" Type="string" />
+        <Environment Id="SabiCodePath" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="no" Permanent="no" />
       </Component>
     </StandardDirectory>
     <Feature Id="Main">
       <ComponentGroupRef Id="AppFiles" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="ShellIntegration" />
     </Feature>
   </Package>
   <Fragment>
@@ -190,7 +205,9 @@ fn dist() -> Result<(), String> {
     // Platform icon and launcher (Windows embeds the icon in the exe instead).
     if cfg!(target_os = "linux") {
         fs::copy(root.join("resources/linux/sabicode.png"), stage.join("sabicode.png")).map_err(|e| format!("copy icon: {e}"))?;
-        fs::write(stage.join("sabicode.desktop"), LINUX_DESKTOP_ENTRY).map_err(|e| e.to_string())?;
+        fs::write(stage.join("sabicode.desktop"), linux_desktop_entry("sabicode")).map_err(|e| e.to_string())?;
+        fs::write(stage.join("install.sh"), LINUX_INSTALL_SH).map_err(|e| e.to_string())?;
+        set_executable(&stage.join("install.sh"))?;
     }
     println!("staged {} (built-in extensions: {:.1} MB)", stage.display(), ext_bytes as f64 / 1_048_576.0);
 
@@ -220,24 +237,180 @@ fn dist() -> Result<(), String> {
             }
             None => println!("msi: skipped (install the WiX toolset: `dotnet tool install --global wix`); source written to {}", wxs.display()),
         }
-    } else {
-        println!("installers: .dmg / .AppImage / .deb need platform tools; use the portable zip on this platform");
+    } else if cfg!(target_os = "linux") {
+        match find_on_path("dpkg-deb") {
+            Some(dpkg) => println!("deb: {}", linux_deb(&dpkg, &stage, &out, &version)?.display()),
+            None => println!("deb: skipped (dpkg-deb not found); use the zip and its install.sh"),
+        }
     }
     Ok(())
 }
 
-const LINUX_DESKTOP_ENTRY: &str = "[Desktop Entry]
-Type=Application
-Name=SabiCode
-GenericName=Code Editor
-Comment=An editor that ages well.
-Exec=sabicode %F
+/// `chmod 755` (no-op on Windows, where the bit does not exist).
+fn set_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// Builds `dist/sabicode_<version>_<arch>.deb`: the app in /opt/sabicode, `sabicode` in /usr/bin, the
+/// desktop entry and icon, and the KDE / Cinnamon "Open with SabiCode" file manager actions.
+fn linux_deb(dpkg: &Path, stage: &Path, out: &Path, version: &str) -> Result<PathBuf, String> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let pkg = out.join("deb-root");
+    let _ = fs::remove_dir_all(&pkg);
+    let all = |_: &Path| true;
+    copy_dir(stage, &pkg.join("opt/sabicode"), &all).map_err(|e| e.to_string())?;
+    for d in ["DEBIAN", "usr/bin", "usr/share/applications", "usr/share/icons/hicolor/512x512/apps", "usr/share/kio/servicemenus", "usr/share/nemo/actions"] {
+        fs::create_dir_all(pkg.join(d)).map_err(|e| e.to_string())?;
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/opt/sabicode/sabicode", pkg.join("usr/bin/sabicode")).map_err(|e| e.to_string())?;
+    let exe = "/opt/sabicode/sabicode";
+    fs::write(pkg.join("usr/share/applications/sabicode.desktop"), linux_desktop_entry(exe)).map_err(|e| e.to_string())?;
+    fs::copy(stage.join("sabicode.png"), pkg.join("usr/share/icons/hicolor/512x512/apps/sabicode.png")).map_err(|e| e.to_string())?;
+    let kde = pkg.join("usr/share/kio/servicemenus/sabicode-open.desktop");
+    fs::write(&kde, format!("[Desktop Entry]\nType=Service\nMimeType=all/all;\nActions=open\nX-KDE-ServiceTypes=KonqPopupMenu/Plugin\nX-KDE-Priority=TopLevel\n\n[Desktop Action open]\nName=Open with SabiCode\nIcon=sabicode\nExec={exe} %F\n"))
+        .map_err(|e| e.to_string())?;
+    set_executable(&kde)?;
+    fs::write(
+        pkg.join("usr/share/nemo/actions/sabicode.nemo_action"),
+        format!("[Nemo Action]\nName=Open with SabiCode\nComment=Open in SabiCode\nExec={exe} %F\nIcon-Name=sabicode\nSelection=notnone\nExtensions=any;\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    let size_kb = dir_size(&pkg) / 1024;
+    fs::write(
+        pkg.join("DEBIAN/control"),
+        format!(
+            "Package: sabicode\nVersion: {version}\nArchitecture: {arch}\nMaintainer: SabiCode contributors\nInstalled-Size: {size_kb}\n\
+             Depends: libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libxkbcommon-x11-0, libssl3t64 | libssl3\n\
+             Recommends: git\nSection: devel\nPriority: optional\nHomepage: https://github.com/RaymonDev/sabicode\n\
+             Description: A port of Visual Studio Code to Rust\n The VS Code workbench and extensions, without Electron, telemetry or AI.\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let deb = out.join(format!("sabicode_{version}_{arch}.deb"));
+    let status = Command::new(dpkg)
+        .args(["--root-owner-group", "--build"])
+        .arg(&pkg)
+        .arg(&deb)
+        .status()
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&pkg);
+    if status.success() { Ok(deb) } else { Err("dpkg-deb failed".into()) }
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| match e.file_type() {
+                    Ok(t) if t.is_dir() => dir_size(&e.path()),
+                    Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+                    _ => 0,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// The application menu entry; `MimeType` puts SabiCode under "Open With" for folders and text files.
+fn linux_desktop_entry(exec: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=SabiCode\nGenericName=Code Editor\nComment=Forged in Rust\n\
+         Exec={exec} %F\nIcon=sabicode\nTerminal=false\nCategories=Development;TextEditor;IDE;\n\
+         Keywords=code;editor;vscode;rust;\nMimeType=text/plain;inode/directory;\nStartupWMClass=sabicode\n"
+    )
+}
+
+/// `install.sh` in the Linux package: per-user install with menu entry and file manager integration.
+const LINUX_INSTALL_SH: &str = r##"#!/bin/sh
+# Installs SabiCode for the current user (no root needed):
+#   ./install.sh               install or update
+#   ./install.sh --uninstall   remove it
+# The app goes to ~/.local/share/sabicode, `sabicode` to ~/.local/bin, and SabiCode is registered with the
+# desktop (application menu, "Open With") and file managers ("Open with SabiCode").
+set -eu
+SRC=$(cd "$(dirname "$0")" && pwd)
+DATA=${XDG_DATA_HOME:-$HOME/.local/share}
+APP=$DATA/sabicode
+BIN=$HOME/.local/bin
+EXE=$APP/sabicode
+NAUTILUS_SCRIPT="$DATA/nautilus/scripts/Open with SabiCode"
+
+refresh() {
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$DATA/applications" || true
+  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$DATA/icons/hicolor" || true
+}
+
+if [ "${1:-}" = "--uninstall" ]; then
+  rm -f "$BIN/sabicode" "$DATA/applications/sabicode.desktop" "$DATA/icons/hicolor/512x512/apps/sabicode.png" \
+    "$DATA/kio/servicemenus/sabicode-open.desktop" "$DATA/nemo/actions/sabicode.nemo_action" "$NAUTILUS_SCRIPT"
+  rm -rf "$APP"
+  refresh
+  echo "SabiCode was removed."
+  exit 0
+fi
+
+if [ "$SRC" != "$APP" ]; then
+  rm -rf "$APP"
+  mkdir -p "$APP"
+  cp -R "$SRC/." "$APP/"
+fi
+mkdir -p "$BIN" "$DATA/applications" "$DATA/icons/hicolor/512x512/apps" "$DATA/kio/servicemenus" \
+  "$DATA/nemo/actions" "$DATA/nautilus/scripts"
+ln -sf "$EXE" "$BIN/sabicode"
+cp "$APP/sabicode.png" "$DATA/icons/hicolor/512x512/apps/sabicode.png"
+sed "s|^Exec=.*|Exec=\"$EXE\" %F|" "$APP/sabicode.desktop" > "$DATA/applications/sabicode.desktop"
+
+# "Open with SabiCode" in file managers: KDE Dolphin and Cinnamon Nemo get a menu entry, GNOME Files a
+# script (right-click > Scripts). Every desktop also offers SabiCode under "Open With" for folders and
+# text files.
+cat > "$DATA/kio/servicemenus/sabicode-open.desktop" <<EOF
+[Desktop Entry]
+Type=Service
+MimeType=all/all;
+Actions=open
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+X-KDE-Priority=TopLevel
+
+[Desktop Action open]
+Name=Open with SabiCode
 Icon=sabicode
-Terminal=false
-Categories=Development;TextEditor;IDE;
-MimeType=text/plain;inode/directory;
-StartupWMClass=sabicode
-";
+Exec="$EXE" %F
+EOF
+chmod +x "$DATA/kio/servicemenus/sabicode-open.desktop"
+cat > "$DATA/nemo/actions/sabicode.nemo_action" <<EOF
+[Nemo Action]
+Name=Open with SabiCode
+Comment=Open in SabiCode
+Exec="$EXE" %F
+Icon-Name=sabicode
+Selection=notnone
+Extensions=any;
+EOF
+cat > "$NAUTILUS_SCRIPT" <<EOF
+#!/bin/sh
+[ \$# -gt 0 ] || set -- "\$PWD"
+exec "$EXE" "\$@"
+EOF
+chmod +x "$NAUTILUS_SCRIPT"
+refresh
+
+echo "SabiCode is installed. Open it from the application menu or run: sabicode [folder]"
+case ":$PATH:" in
+  *":$BIN:"*) ;;
+  *) echo "Note: $BIN is not on your PATH; add it to run 'sabicode' from a terminal." ;;
+esac
+"##;
 
 /// Wraps the staged folder into `dist/SabiCode.app` and returns the bundle's path.
 fn mac_app_bundle(stage: &Path, out: &Path, version: &str) -> Result<PathBuf, String> {

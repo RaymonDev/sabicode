@@ -14,5 +14,5 @@ thiserror.workspace = true
 ureq = { version = "2.12", default-features = false, features = ["native-tls", "gzip", "json"] }
 native-tls = "0.2"
 # Pure-Rust deflate only (no bzip2 / zstd C libraries).
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 pulldown-cmark = { version = "0.13", default-features = false }

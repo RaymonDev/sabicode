@@ -70,3 +70,5 @@ sabicode-ui = { path = "crates/sabicode-ui" }
 # longer defines on Linux. The local copy maps it to ENODATA there; see third_party/xattr-0.2.3.
 [patch.crates-io]
 xattr = { path = "third_party/xattr-0.2.3" }
+# grid 0.18 (GPUI → taffy =0.9.0 → grid) with the GHSA-38c5-483c-4qqp overflow fix from grid 1.0.1.
+grid = { path = "third_party/grid-0.18.0" }

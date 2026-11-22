@@ -18,7 +18,20 @@ use std::sync::Arc;
 
 /// Loads settings, scans the built-in languages and grammars, and loads the color and file icon themes.
 /// Returns the startup data and the number of linked grammars.
-fn prepare(workspace_root: &Path) -> (StartupData, usize) {
+/// Without a path argument: the working directory, unless it is the filesystem root or SabiCode's own
+/// folder (started from Finder, a desktop launcher or the Start menu shortcut), where the home folder is
+/// opened instead of indexing the disk or the installation.
+fn default_workspace() -> PathBuf {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe_dir = env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    if cwd.parent().is_none() || exe_dir.as_deref() == Some(cwd.as_path()) {
+        env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or(cwd)
+    } else {
+        cwd
+    }
+}
+
+fn prepare(workspace_root: &Path, open_files: Vec<PathBuf>) -> (StartupData, usize) {
     let config = Arc::new(ConfigurationService::new());
     for e in load_settings(&config, workspace_root) {
         eprintln!("settings: {e}");
@@ -47,7 +60,7 @@ fn prepare(workspace_root: &Path) -> (StartupData, usize) {
         .and_then(|p| SetiIconTheme::load_from_file(p).ok())
         .unwrap_or_default();
     sabicode_ui::perf::phase("icons");
-    let startup = StartupData { theme, seti_icons, syntax_registry: Arc::new(syntax_reg), config };
+    let startup = StartupData { theme, seti_icons, syntax_registry: Arc::new(syntax_reg), config, open_files };
     (startup, linked_grammars)
 }
 
@@ -159,35 +172,36 @@ fn main() {
         attach_parent_console();
     }
 
-    let workspace_root = args
+    // Folders and files from the command line (`sabicode .`, `sabicode src/main.rs`, the file manager's
+    // "Open with SabiCode"): the first folder is the workspace and files open in editors; with only files,
+    // the first file's folder is the workspace.
+    let paths: Vec<PathBuf> = args
         .iter()
         .skip(1)
-        .find(|a| !a.starts_with('-'))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            // Started from Finder or a desktop launcher, the working directory is the filesystem root,
-            // not a project: open the home folder instead of indexing the whole disk.
-            if cwd.parent().is_none() {
-                env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or(cwd)
-            } else {
-                cwd
-            }
-        });
+        .filter(|a| !a.starts_with('-'))
+        .map(|a| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a)))
+        .collect();
+    let open_files: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
+    let workspace_root = paths
+        .iter()
+        .find(|p| !p.is_file())
+        .cloned()
+        .or_else(|| open_files.first().and_then(|f| f.parent()).map(Path::to_path_buf))
+        .unwrap_or_else(default_workspace);
 
     if !headless_check {
         // Settings, grammars and themes are read on a worker thread while GPUI sets up the GPU, the
         // window and fonts on this one; the workbench joins it once the platform is ready.
         let root = workspace_root.clone();
-        let worker = std::thread::spawn(move || prepare(&root));
+        let worker = std::thread::spawn(move || prepare(&root, open_files));
         run_workbench_app(workspace_root, move || {
             let (startup, _) = worker.join().expect("startup preparation panicked");
             startup
         });
         return;
     }
-    let (startup, linked_grammars) = prepare(&workspace_root);
-    let StartupData { theme, seti_icons: _, syntax_registry: _, config } = startup;
+    let (startup, linked_grammars) = prepare(&workspace_root, open_files);
+    let StartupData { theme, config, .. } = startup;
 
     // `--check`: headless smoke test of every subsystem (kept out of the normal startup path).
     let gallery_provider = config

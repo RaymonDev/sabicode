@@ -332,4 +332,5 @@ Platform specifics:
 - Linux: `sabicode_webview::build` returns an error instead of creating webviews (wry's child webviews need GTK initialized and pumped on the UI thread plus an X11 parent, and panic otherwise).
 - `main.rs`: launched from Finder / a desktop launcher (working directory `/`), SabiCode opens the home folder.
 - `third_party/xattr-0.2.3` (via `[patch.crates-io]`): GPUI's HTTP client pulls `xattr 0.2.3` through `zed-async-tar`; current `libc` has no `ENOATTR` on Linux, so the copy maps it to `ENODATA`. Drop it once GPUI moves to a newer `xattr`.
-- Linux and macOS builds have not been run by hand; CI is where they compile (Windows passed first; Linux failed on `xattr`, macOS on the retired `macos-14` image, both fixed).
+- `notify` keeps `default-features = false` but enables `macos_fsevent`: notify always compiles its FSEvents backend on macOS, and its dependencies come only with that feature (macOS-only crates; nothing changes on Windows / Linux).
+- Linux and macOS builds have not been run by hand; CI is where they compile (Windows passed first; Linux failed on `xattr`, macOS on the retired `macos-14` image and then on `notify` features, all fixed).

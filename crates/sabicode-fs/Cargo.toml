@@ -9,4 +9,4 @@ sabicode-core.workspace = true
 encoding_rs.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-notify = { version = "8", default-features = false }
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }  # FSEvents on macOS; no effect elsewhere

@@ -1,6 +1,6 @@
 # Builds SabiCode on every push for Windows, Linux and macOS, and uploads the packages as workflow
-# artifacts. Pushes to `main` replace the rolling "Nightly" pre-release (tag `nightly`) with the new
-# packages; pushing a `v*` tag publishes a numbered release.
+# artifacts. Every push to `main` replaces the rolling release (tag `nightly`) with the new packages and
+# marks it as the Latest release; pushing a `v*` tag publishes a numbered release.
 #
 # Each job: fetch VS Code's built-in extensions (grammars, themes, icons; not stored in this repo),
 # `cargo run -p xtask -- dist` (release build + portable package), upload the zip. Windows also builds an
@@ -115,7 +115,7 @@ jobs:
           generate_release_notes: true
 
   nightly:
-    name: Publish nightly
+    name: Publish latest build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
@@ -131,11 +131,14 @@ jobs:
           path: packages
           merge-multiple: true
 
-      # Recreated on every push: the `nightly` tag moves to this commit and the old packages go away.
-      # Download links (`releases/download/nightly/<file>`) stay the same while the version does.
-      - name: Replace the nightly pre-release
+      # Recreated on every push and marked as the repository's Latest release, so the Releases page and
+      # `releases/latest` always offer the newest build. The `nightly` tag moves to this commit and the old
+      # packages go away; links like `releases/latest/download/<file>` keep working.
+      - name: Replace the latest build release
         run: |
-          notes="Latest build of main ($(date -u '+%Y-%m-%d %H:%M UTC'), commit ${GITHUB_SHA::7})."
-          notes="$notes Not a numbered release: it is replaced on every push and may be unstable."
+          version=$(ls packages | sed -n 's/^SabiCode-\([0-9][^-]*\)-.*/\1/p' | head -n 1)
+          notes="Built from main on $(date -u '+%Y-%m-%d %H:%M UTC'), commit ${GITHUB_SHA::7}."
+          notes="$notes Replaced on every push to main; numbered versions are tagged v*."
           gh release delete nightly --yes --cleanup-tag || true
-          gh release create nightly packages/* --target "$GITHUB_SHA" --prerelease --latest=false --title "Nightly" --notes "$notes"
+          gh release create nightly packages/* --target "$GITHUB_SHA" --latest \
+            --title "SabiCode $version (build ${GITHUB_SHA::7})" --notes "$notes"

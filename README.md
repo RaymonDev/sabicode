@@ -88,10 +88,9 @@ detected npm and Cargo tasks, with VS Code's problem matchers feeding the Proble
 
 ## Install
 
-Numbered versions are published on the [Releases](https://github.com/RaymonDev/sabicode/releases) page.
-The latest build of `main` is always available as the
-[Nightly](https://github.com/RaymonDev/sabicode/releases/tag/nightly) pre-release, replaced on every push;
-it may be unstable.
+Download the [latest release](https://github.com/RaymonDev/sabicode/releases/latest). It is rebuilt from
+`main` on every push, so it is always the newest SabiCode; numbered versions (`v0.1.0`, …) stay on the
+[Releases](https://github.com/RaymonDev/sabicode/releases) page as fixed snapshots.
 
 | Platform | Package |
 | --- | --- |

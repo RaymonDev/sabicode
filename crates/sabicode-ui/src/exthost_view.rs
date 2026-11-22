@@ -157,6 +157,7 @@ impl SabiWorkbench {
                 self.workspace_root.hash(&mut h);
                 h.finish()
             }),
+            webview_origin: sabicode_webview::origin().to_string(),
         };
         match ExtensionHost::start(&init) {
             Ok(h) => {
@@ -175,7 +176,7 @@ impl SabiWorkbench {
     }
 
     /// Appends to the "Extension Host" output channel (`[level] text`).
-    fn ext_log(&mut self, level: &str, text: &str) {
+    pub(crate) fn ext_log(&mut self, level: &str, text: &str) {
         self.output_append("Extension Host", &format!("[{level}] {text}\n"));
     }
 
@@ -242,7 +243,7 @@ impl SabiWorkbench {
                 HostMessage::Request { id, method, params } => self.exthost_request(id, &method, params, cx),
                 HostMessage::Notify { method, params } => self.exthost_notify(&method, params),
                 HostMessage::Response { id, result } => {
-                    if self.xh_feature_response(id, result.clone()) {
+                    if self.xh_feature_response(id, result.clone()) || self.webview_response(id, &result) {
                         continue;
                     }
                     if let Some(cmd) = self.xh.pending_exec.remove(&id)
@@ -535,7 +536,7 @@ impl SabiWorkbench {
     }
 
     fn exthost_notify(&mut self, method: &str, p: Value) {
-        if self.xh_feature_notify(method, &p) {
+        if self.xh_feature_notify(method, &p) || self.webview_notify(method, &p) {
             return;
         }
         match method {

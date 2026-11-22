@@ -87,6 +87,8 @@ pub struct HostInit {
     pub storage_dir: PathBuf,
     /// Stable per-workspace id (for `workspaceState`).
     pub workspace_id: String,
+    /// Origin of webview documents / resources (`webview.cspSource`, `asWebviewUri`).
+    pub webview_origin: String,
 }
 
 pub struct ExtensionHost {
@@ -155,6 +157,7 @@ impl ExtensionHost {
                 "configuration": init.configuration,
                 "storageDir": init.storage_dir.to_string_lossy(),
                 "workspaceId": init.workspace_id,
+                "webviewOrigin": init.webview_origin,
                 "machineId": machine_id,
                 "sessionId": format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)),
                 "productVersion": sabicode_marketplace_version(),
@@ -375,6 +378,8 @@ pub struct ProviderRegistration {
     pub kind: String,
     pub selectors: Vec<DocumentSelector>,
     pub trigger_characters: Vec<String>,
+    /// Signature help `retriggerCharacters`.
+    pub retrigger_characters: Vec<String>,
     pub extension: String,
 }
 
@@ -397,6 +402,10 @@ impl ProviderRegistry {
                         kind: params["kind"].as_str().unwrap_or("").to_string(),
                         selectors: DocumentSelector::parse_list(&params["selectors"]),
                         trigger_characters: params["triggerCharacters"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                            .unwrap_or_default(),
+                        retrigger_characters: params["retriggerCharacters"]
                             .as_array()
                             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                             .unwrap_or_default(),
@@ -436,11 +445,16 @@ impl ProviderRegistry {
 
     /// Trigger characters of completion providers matching the document.
     pub fn completion_triggers(&self, language: &str, path: &Path) -> Vec<char> {
-        self.regs
-            .values()
-            .filter(|r| r.kind == "completion" && r.selectors.iter().any(|s| s.matches(language, path)))
-            .flat_map(|r| r.trigger_characters.iter().filter_map(|c| c.chars().next()))
-            .collect()
+        self.triggers("completion", language, path).0
+    }
+
+    /// `(triggerCharacters, retriggerCharacters)` of `kind` providers matching the document.
+    pub fn triggers(&self, kind: &str, language: &str, path: &Path) -> (Vec<char>, Vec<char>) {
+        let matching = || self.regs.values().filter(move |r| r.kind == kind && r.selectors.iter().any(|s| s.matches(language, path)));
+        (
+            matching().flat_map(|r| r.trigger_characters.iter().filter_map(|c| c.chars().next())).collect(),
+            matching().flat_map(|r| r.retrigger_characters.iter().filter_map(|c| c.chars().next())).collect(),
+        )
     }
 
     pub fn clear(&mut self) {
@@ -529,6 +543,7 @@ mod tests {
             configuration: serde_json::Map::new(),
             storage_dir: storage.clone(),
             workspace_id: "t".into(),
+            webview_origin: String::new(),
         };
         let host = ExtensionHost::start(&init).expect("start");
         let mut seen = Vec::new();
@@ -602,6 +617,7 @@ mod tests {
             configuration: serde_json::Map::new(),
             storage_dir: storage.clone(),
             workspace_id: "esm".into(),
+            webview_origin: String::new(),
         };
         let host = ExtensionHost::start(&init).expect("start");
         let mut plan = ActivationPlan::new(&[ext]);
@@ -637,6 +653,7 @@ mod tests {
             configuration: config,
             storage_dir: storage.clone(),
             workspace_id: "test".into(),
+            webview_origin: String::new(),
         };
         let host = ExtensionHost::start(&init).expect("start host");
         let mut no_answer = |_: &HostMessage| None;

@@ -301,6 +301,20 @@ class CompletionItem { constructor(label, kind) { this.label = label; this.kind 
 class CompletionList { constructor(items = [], isIncomplete = false) { this.items = items; this.isIncomplete = isIncomplete; } }
 class Hover { constructor(contents, range) { this.contents = Array.isArray(contents) ? contents : [contents]; this.range = range; } }
 class CodeAction { constructor(title, kind) { this.title = title; this.kind = kind; } }
+class SignatureHelp { constructor() { this.signatures = []; this.activeSignature = 0; this.activeParameter = 0; } }
+class SignatureInformation { constructor(label, documentation) { this.label = label; this.documentation = documentation; this.parameters = []; } }
+class ParameterInformation { constructor(label, documentation) { this.label = label; this.documentation = documentation; } }
+class InlayHint { constructor(position, label, kind) { this.position = position; this.label = label; this.kind = kind; } }
+class InlayHintLabelPart { constructor(value) { this.value = value; } }
+class CodeLens { constructor(range, command) { this.range = range; this.command = command; } get isResolved() { return !!this.command; } }
+class DocumentHighlight { constructor(range, kind = 0) { this.range = range; this.kind = kind; } }
+class DocumentSymbol { constructor(name, detail, kind, range, selectionRange) { Object.assign(this, { name, detail, kind, range, selectionRange, children: [] }); } }
+class SymbolInformation {
+	constructor(name, kind, a, b, c) {
+		this.name = name; this.kind = kind;
+		if (a instanceof Location) { this.location = a; this.containerName = b; } else { this.containerName = a; this.location = new Location(c, b); }
+	}
+}
 class CodeActionKind {
 	constructor(value) { this.value = value; }
 	append(part) { return new CodeActionKind(this.value ? this.value + '.' + part : part); }
@@ -362,6 +376,7 @@ module.exports = {
 	Disposable, EventEmitter, noneEvent, CancellationTokenSource, CancellationError, Uri,
 	Position, Range, Selection, TextEdit, WorkspaceEdit, ThemeColor, ThemeIcon, MarkdownString, SnippetString,
 	Diagnostic, DiagnosticRelatedInformation, Location, CompletionItem, CompletionList, Hover, CodeAction, CodeActionKind,
+	SignatureHelp, SignatureInformation, ParameterInformation, InlayHint, InlayHintLabelPart, CodeLens, DocumentHighlight, DocumentSymbol, SymbolInformation,
 	TreeItem, RelativePattern, TabInputText,
 	...enums,
 };

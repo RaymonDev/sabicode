@@ -116,6 +116,9 @@ pub enum LspEvent {
     Status { server: String, message: String },
     /// A request failed (server error or unsupported).
     Error { request: u64, message: String },
+    /// Result of a [`LanguageClient::request_raw`] feature request (parsed by `crate::features`);
+    /// `result` is `null` and `error` set when the server failed.
+    Raw { server: String, request: u64, method: String, result: Value, error: Option<String> },
     // Internal (consumed by `LspManager::poll`, never returned): raw per-server diagnostics.
     #[doc(hidden)]
     PushedDiagnostics { server: String, path: PathBuf, items: Vec<DiagnosticMarker> },
@@ -140,6 +143,8 @@ enum Pending {
     Shutdown,
     /// Pull diagnostics (`textDocument/diagnostic`) for this document.
     Diagnostic(PathBuf),
+    /// A feature request answered as [`LspEvent::Raw`].
+    Raw(String),
 }
 
 struct OpenDocument {
@@ -204,7 +209,7 @@ fn read_message(reader: &mut impl BufRead) -> Option<Value> {
 }
 
 /// Extracts plain text from `MarkupContent | MarkedString | MarkedString[]`.
-fn markup_to_text(v: &Value) -> String {
+pub(crate) fn markup_to_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(a) => a.iter().map(markup_to_text).collect::<Vec<_>>().join("\n\n"),
@@ -444,7 +449,7 @@ fn lsp_kind_to_symbol(kind: u64) -> SymbolKind {
     }
 }
 
-fn parse_range(v: &Value) -> Option<((usize, usize), (usize, usize))> {
+pub(crate) fn parse_range(v: &Value) -> Option<((usize, usize), (usize, usize))> {
     let p = |x: &Value| -> Option<(usize, usize)> {
         Some((x.get("line")?.as_u64()? as usize, x.get("character")?.as_u64()? as usize))
     };
@@ -539,7 +544,7 @@ fn parse_locations(result: &Value) -> Vec<(PathBuf, usize, usize)> {
     }
 }
 
-fn parse_workspace_edit(result: &Value) -> Vec<(PathBuf, Vec<LspTextEdit>)> {
+pub fn parse_workspace_edit(result: &Value) -> Vec<(PathBuf, Vec<LspTextEdit>)> {
     let mut out = Vec::new();
     if let Some(changes) = result.get("changes").and_then(Value::as_object) {
         for (uri, edits) in changes {
@@ -718,11 +723,21 @@ impl LanguageClient {
                 "workspaceFolders": [{ "uri": root_uri, "name": folder_name }],
                 "capabilities": {
                     "general": { "positionEncodings": ["utf-16"] },
+                    // Client-side commands the workbench implements (rust-analyzer only offers its
+                    // run / references lenses when the client declares them).
+                    "experimental": {
+                        "commands": {
+                            "commands": ["rust-analyzer.runSingle", "rust-analyzer.showReferences", "rust-analyzer.triggerParameterHints"]
+                        }
+                    },
                     "window": { "workDoneProgress": true, "showMessage": {} },
                     "workspace": {
                         "configuration": true,
                         "workspaceFolders": true,
-                        "workspaceEdit": { "documentChanges": true }
+                        "workspaceEdit": { "documentChanges": true },
+                        "executeCommand": { "dynamicRegistration": false },
+                        "inlayHint": { "refreshSupport": false },
+                        "codeLens": { "refreshSupport": false }
                     },
                     "textDocument": {
                         "synchronization": { "didSave": true, "dynamicRegistration": false },
@@ -739,6 +754,30 @@ impl LanguageClient {
                         "definition": { "linkSupport": true },
                         "formatting": {},
                         "rename": { "prepareSupport": false },
+                        "signatureHelp": {
+                            "signatureInformation": {
+                                "documentationFormat": ["markdown", "plaintext"],
+                                "parameterInformation": { "labelOffsetSupport": true },
+                                "activeParameterSupport": true
+                            },
+                            "contextSupport": true
+                        },
+                        // No `resolveSupport`: servers then send code actions with their edits computed.
+                        "codeAction": {
+                            "codeActionLiteralSupport": {
+                                "codeActionKind": { "valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source", "source.organizeImports"] }
+                            },
+                            "isPreferredSupport": true,
+                            "disabledSupport": true
+                        },
+                        "references": {},
+                        "documentHighlight": {},
+                        "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                        "typeDefinition": { "linkSupport": true },
+                        "implementation": { "linkSupport": true },
+                        "declaration": { "linkSupport": true },
+                        "inlayHint": { "resolveSupport": { "properties": [] } },
+                        "codeLens": {},
                         "publishDiagnostics": { "relatedInformation": false, "versionSupport": true },
                         // Pull diagnostics (LSP 3.17). rust-analyzer's push path stops recomputing semantic
                         // diagnostics while its proc-macro loading is stuck; its pull handler has no such gate.
@@ -776,6 +815,13 @@ impl LanguageClient {
                             let message = err.get("message").and_then(Value::as_str).unwrap_or("error").to_string();
                             let _ = events.send(match kind {
                                 Pending::Diagnostic(path) => LspEvent::PullFailed { server: name.clone(), request: id, path },
+                                Pending::Raw(method) => LspEvent::Raw {
+                                    server: name.clone(),
+                                    request: id,
+                                    method,
+                                    result: Value::Null,
+                                    error: Some(message),
+                                },
                                 _ => LspEvent::Error { request: id, message },
                             });
                             continue;
@@ -832,6 +878,7 @@ impl LanguageClient {
                                 let _ = write_message(&writer, &json!({ "jsonrpc": "2.0", "method": "exit" }));
                                 None
                             }
+                            Pending::Raw(method) => Some(LspEvent::Raw { server: name.clone(), request: id, method, result, error: None }),
                             Pending::Diagnostic(path) => {
                                 let items = if result.get("kind").and_then(Value::as_str) == Some("unchanged") {
                                     None
@@ -1065,6 +1112,53 @@ impl LanguageClient {
         self.request("textDocument/rename", params, Pending::Rename)
     }
 
+    /// Sends a feature request whose answer arrives as [`LspEvent::Raw`] (see `crate::features`).
+    pub fn request_raw(&self, method: &str, params: Value) -> u64 {
+        self.request(method, params, Pending::Raw(method.to_string()))
+    }
+
+    /// The server advertises `capability` (e.g. `"codeActionProvider"`) as something other than `false`.
+    pub fn has_provider(&self, capability: &str) -> bool {
+        self.capabilities.lock().get(capability).is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+    }
+
+    /// `signatureHelpProvider.{triggerCharacters, retriggerCharacters}`.
+    pub fn signature_trigger_characters(&self) -> (Vec<char>, Vec<char>) {
+        let caps = self.capabilities.lock();
+        let list = |k: &str| -> Vec<char> {
+            caps.get("signatureHelpProvider")
+                .and_then(|c| c.get(k))
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).filter_map(|s| s.chars().next()).collect())
+                .unwrap_or_default()
+        };
+        (list("triggerCharacters"), list("retriggerCharacters"))
+    }
+
+    /// `workspace/executeCommand` (commands of code actions / code lenses that the server implements).
+    pub fn execute_command(&self, command: &str, arguments: Value) -> u64 {
+        let mut params = json!({ "command": command });
+        if !arguments.is_null() {
+            params["arguments"] = arguments;
+        }
+        self.request_raw("workspace/executeCommand", params)
+    }
+
+    /// `executeCommandProvider.commands`: commands the server runs via `workspace/executeCommand`.
+    pub fn server_commands(&self) -> Vec<String> {
+        self.capabilities
+            .lock()
+            .pointer("/executeCommandProvider/commands")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// Server name (`rust-analyzer`, ...), the key of [`LspEvent::Raw::server`].
+    pub fn name(&self) -> &str {
+        &self.config.name
+    }
+
     /// The server answers `textDocument/diagnostic` (pull diagnostics, LSP 3.17).
     pub fn supports_pull_diagnostics(&self) -> bool {
         self.capabilities.lock().get("diagnosticProvider").is_some_and(|v| !v.is_null())
@@ -1246,6 +1340,11 @@ impl LspManager {
     }
 
     /// Why the server for this language is unavailable (once per server, for the status bar).
+    /// The running server named `name` (the `server` of [`LspEvent::Raw`]).
+    pub fn client_by_name(&mut self, name: &str) -> Option<&mut LanguageClient> {
+        self.clients.get_mut(name)
+    }
+
     pub fn take_unavailable_reason(&mut self, language_id: &str) -> Option<String> {
         let name = self.config_for(language_id)?.name.clone();
         let reason = self.unavailable.get(&name)?.clone();

@@ -1,0 +1,11 @@
+[package]
+name = "sabicode-webview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Extension webviews (WebviewPanel / WebviewView) as native child webviews"
+
+[dependencies]
+serde_json = "1"
+# WebView2 (Windows) / WKWebView (macOS) / WebKitGTK (Linux); no C toolchain needed on Windows.
+wry = { version = "0.53", default-features = false, features = ["protocol", "os-webview"] }

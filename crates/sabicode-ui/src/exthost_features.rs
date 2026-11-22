@@ -15,6 +15,8 @@ pub enum FeatureRequest {
     Definition,
     Formatting(PathBuf),
     TreeChildren { view: String, parent: Option<u64> },
+    /// Signature help, code actions, references, ... (`lang_features`).
+    Lang(lang_features::LangReq),
 }
 
 /// One node of an extension tree view (`ITreeItem`).
@@ -119,6 +121,7 @@ impl SabiWorkbench {
     /// Rebuilds contributed view containers / explorer views from the extensions with code.
     pub fn xh_collect_views(&mut self, extensions: &[sabicode_exthost::ExtensionDescription]) {
         self.xf = FeatureState { plan: sabicode_exthost::ActivationPlan::new(extensions), ..Default::default() };
+        self.wv.view_ids.clear();
         if matches!(self.active_activity, ActivityView::Contributed(_)) {
             self.active_activity = ActivityView::Explorer;
         }
@@ -130,14 +133,18 @@ impl SabiWorkbench {
                 views
                     .get(container)
                     .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter(|v| v.get("type").and_then(Value::as_str) != Some("webview"))
-                            .filter_map(|v| Some((v.get("id")?.as_str()?.to_string(), loc(v.get("name").and_then(Value::as_str).unwrap_or("")))))
-                            .collect()
-                    })
+                    .map(|a| a.iter().filter_map(|v| Some((v.get("id")?.as_str()?.to_string(), loc(v.get("name").and_then(Value::as_str).unwrap_or(""))))).collect())
                     .unwrap_or_default()
             };
+            // `"type": "webview"` views render a webview (`registerWebviewViewProvider`) instead of a tree.
+            self.wv.view_ids.extend(
+                views
+                    .values()
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .filter(|v| v.get("type").and_then(Value::as_str) == Some("webview"))
+                    .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_string)),
+            );
             self.xf.explorer_views.extend(list("explorer"));
             for c in e.manifest.pointer("/contributes/viewsContainers/activitybar").and_then(Value::as_array).into_iter().flatten() {
                 let Some(id) = c.get("id").and_then(Value::as_str) else { continue };
@@ -168,7 +175,7 @@ impl SabiWorkbench {
         Some((t.file_path.clone()?, t.language.id.clone(), t.primary_lsp_position()))
     }
 
-    fn xh_send(&mut self, method: &str, mut params: Value, handles: Vec<u64>, kind: FeatureRequest) -> bool {
+    pub(crate) fn xh_send(&mut self, method: &str, mut params: Value, handles: Vec<u64>, kind: FeatureRequest) -> bool {
         if handles.is_empty() || self.xh.host.is_none() {
             return false;
         }
@@ -240,6 +247,13 @@ impl SabiWorkbench {
     /// Handles a host answer to a feature request. Returns false if `id` was not a feature request.
     pub fn xh_feature_response(&mut self, id: u64, result: Result<Value, String>) -> bool {
         let Some(kind) = self.xf.pending.remove(&id) else { return false };
+        if let FeatureRequest::Lang(req) = kind {
+            match result {
+                Ok(v) => self.lang_response(req, lang_features::Source::Ext, v, None),
+                Err(e) => self.lang_response(req, lang_features::Source::Ext, Value::Null, Some(e)),
+            }
+            return true;
+        }
         let v = match result {
             Ok(v) => v,
             Err(e) => {
@@ -300,6 +314,7 @@ impl SabiWorkbench {
                 }
                 self.status_message = if n == 0 { "Already formatted.".into() } else { format!("Formatted ({n} edits).") };
             }
+            FeatureRequest::Lang(_) => {}
             FeatureRequest::TreeChildren { view, parent } => {
                 let nodes: Vec<TreeNode> = v
                     .as_array()
@@ -490,6 +505,7 @@ impl SabiWorkbench {
     /// Collapsible sections (one per view) rendering each extension tree.
     pub fn render_view_sections(&mut self, views: Vec<(String, String)>, cx: &mut Context<Self>) -> gpui::AnyElement {
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        let expanded = views.iter().filter(|(v, _)| !self.xf.collapsed_views.contains(v)).count();
         for (view, name) in views {
             let collapsed = self.xf.collapsed_views.contains(&view);
             let v2 = view.clone();
@@ -524,6 +540,18 @@ impl SabiWorkbench {
             if collapsed {
                 continue;
             }
+            if self.wv.view_ids.contains(&view) {
+                let body = self.render_webview_view(&view);
+                rows.push(
+                    div()
+                        .w_full()
+                        .when(expanded == 1, |d| d.flex_1().min_h(px(200.0)))
+                        .when(expanded != 1, |d| d.h(px(320.0)))
+                        .child(body)
+                        .into_any_element(),
+                );
+                continue;
+            }
             let roots = self.xf.trees.get(&view).and_then(|t| t.roots.clone());
             match roots {
                 None => {
@@ -536,7 +564,16 @@ impl SabiWorkbench {
                 Some(nodes) => self.render_tree_nodes(&view, nodes, 0, &mut rows, cx),
             }
         }
-        div().id("ext-view-sections").flex_1().min_h(px(0.0)).flex().flex_col().overflow_y_scroll().children(rows).into_any_element()
+        let has_webview = rows.len() <= 2 && expanded == 1;
+        div()
+            .id("ext-view-sections")
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .when(!has_webview, |d| d.overflow_y_scroll())
+            .children(rows)
+            .into_any_element()
     }
 
     fn render_tree_nodes(&mut self, view: &str, nodes: Vec<TreeNode>, depth: usize, rows: &mut Vec<gpui::AnyElement>, cx: &mut Context<Self>) {

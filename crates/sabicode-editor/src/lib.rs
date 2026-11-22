@@ -80,6 +80,35 @@ pub struct LineSegment {
     pub squiggle: Option<Rgba>,
     /// A caret is drawn at the start of this segment.
     pub caret_before: bool,
+    /// Background of a range decoration (document highlights) or of an inlay hint.
+    pub background: Option<Rgba>,
+    /// Virtual text (an inlay hint): not part of the document, not selectable.
+    pub inlay: bool,
+}
+
+/// A background range decoration (document highlights), in LSP coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeHighlight {
+    pub start: Position,
+    pub end: Position,
+    pub color: Rgba,
+}
+
+/// Virtual text drawn before the character at `position` (inlay hints, `InjectedText` in VS Code).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlayText {
+    pub position: Position,
+    pub text: String,
+    pub color: Rgba,
+    pub background: Rgba,
+}
+
+/// Decorations drawn by [`EditorTab::visible_lines_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Decorations<'a> {
+    pub squiggles: &'a [Squiggle],
+    pub highlights: &'a [RangeHighlight],
+    pub inlays: &'a [InlayText],
 }
 
 /// A diagnostic range to underline, in LSP coordinates (0-based lines, UTF-16 columns).
@@ -94,6 +123,23 @@ pub struct Squiggle {
 pub fn visual_column(line: &str, char_col: usize, tab_size: usize) -> usize {
     let tab_size = tab_size.max(1);
     line.chars().take(char_col).fold(0, |v, c| if c == '\t' { v + tab_size - v % tab_size } else { v + 1 })
+}
+
+/// Like [`char_column_at_visual`] on a line showing inlay hints `(char column, width in cells)`:
+/// cells of a hint map to the character it precedes.
+pub fn char_column_at_visual_with_inlays(line: &str, vcol: f32, tab_size: usize, inlays: &[(usize, usize)]) -> usize {
+    let mut shift = 0.0f32;
+    for &(col, width) in inlays {
+        let start = visual_column(line, col, tab_size) as f32 + shift;
+        if vcol < start {
+            break;
+        }
+        if vcol < start + width as f32 {
+            return col;
+        }
+        shift += width as f32;
+    }
+    char_column_at_visual(line, vcol - shift, tab_size)
 }
 
 /// Char column whose cell contains visual column `vcol` (clicks land on the nearest char boundary).
@@ -122,14 +168,34 @@ fn utf16_col_to_char(line: &str, col16: usize) -> usize {
     line.chars().count()
 }
 
+/// Line-local decorations of one line (all in chars).
+#[derive(Default)]
+struct LineDecorations {
+    carets: Vec<usize>,
+    selections: Vec<Range<usize>>,
+    squiggles: Vec<(Range<usize>, Rgba)>,
+    backgrounds: Vec<(Range<usize>, Rgba)>,
+    /// Sorted by column: `(col, text, color, background)`.
+    inlays: Vec<(usize, String, Rgba, Rgba)>,
+}
+
+fn inlay_segment((_, text, color, bg): &(usize, String, Rgba, Rgba)) -> LineSegment {
+    LineSegment {
+        text: text.clone(),
+        color: *color,
+        italic: false,
+        bold: false,
+        selected: false,
+        squiggle: None,
+        caret_before: false,
+        background: Some(*bg),
+        inlay: true,
+    }
+}
+
 /// Splits highlight spans into drawable segments at every decoration boundary (all in line-local chars).
-fn build_segments(
-    spans: &[HighlightSpan],
-    carets: &[usize],
-    selections: &[Range<usize>],
-    squiggles: &[(Range<usize>, Rgba)],
-    tab_size: usize,
-) -> Vec<LineSegment> {
+fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usize) -> Vec<LineSegment> {
+    let LineDecorations { carets, selections, squiggles, backgrounds, inlays } = deco;
     let tab_size = tab_size.max(1);
     // Visual column, for expanding `	` to the next tab stop.
     let mut vcol = 0usize;
@@ -137,11 +203,13 @@ fn build_segments(
     for r in selections {
         cuts.extend([r.start, r.end]);
     }
-    for (r, _) in squiggles {
+    for (r, _) in squiggles.iter().chain(backgrounds) {
         cuts.extend([r.start, r.end]);
     }
+    cuts.extend(inlays.iter().map(|i| i.0));
     cuts.sort_unstable();
     cuts.dedup();
+    let mut next_inlay = 0;
 
     let mut out = Vec::with_capacity(spans.len());
     let mut col = 0usize;
@@ -153,6 +221,10 @@ fn build_segments(
         for piece_end in inner.chain(std::iter::once(end)) {
             if piece_end > piece_start {
                 let a = piece_start;
+                while let Some(i) = inlays.get(next_inlay).filter(|i| i.0 <= a) {
+                    out.push(inlay_segment(i));
+                    next_inlay += 1;
+                }
                 let mut text = String::with_capacity(piece_end - a);
                 for &ch in &chars[a - start..piece_end - start] {
                     if ch == '\t' {
@@ -172,12 +244,15 @@ fn build_segments(
                     selected: selections.iter().any(|r| r.start <= a && a < r.end),
                     squiggle: squiggles.iter().find(|(r, _)| r.start <= a && a < r.end).map(|(_, c)| *c),
                     caret_before: carets.contains(&a),
+                    background: backgrounds.iter().find(|(r, _)| r.start <= a && a < r.end).map(|(_, c)| *c),
+                    inlay: false,
                 });
             }
             piece_start = piece_end;
         }
         col = end;
     }
+    out.extend(inlays[next_inlay.min(inlays.len())..].iter().map(inlay_segment));
     out
 }
 
@@ -307,6 +382,8 @@ pub struct EditorTab {
     last_edit: Option<(EditKind, u64, Vec<Cursor>)>,
     /// `editor.tabSize`: tabs render up to the next multiple of it.
     pub tab_size: usize,
+    /// Set for webview panels (`vscode.WebviewPanel`): the tab shows that webview instead of text.
+    pub webview: Option<u64>,
 }
 
 impl EditorTab {
@@ -338,6 +415,7 @@ impl EditorTab {
             next_edit_kind: None,
             last_edit: None,
             tab_size: 4,
+            webview: None,
         }
     }
 
@@ -1234,6 +1312,12 @@ impl EditorTab {
 
     /// Visible lines with carets, selections and diagnostic squiggles split into `segments`.
     pub fn visible_decorated_lines(&self, theme: &VsCodeTheme, squiggles: &[Squiggle]) -> Vec<VisibleLine> {
+        self.visible_lines_with(theme, Decorations { squiggles, ..Default::default() })
+    }
+
+    /// Visible lines with carets, selections, squiggles, highlight backgrounds and inlay hints.
+    pub fn visible_lines_with(&self, theme: &VsCodeTheme, decorations: Decorations<'_>) -> Vec<VisibleLine> {
+        let squiggles = decorations.squiggles;
         self.ensure_view_cache();
         let has_textmate = self.sync_token_cache(theme);
         let deadline = Instant::now() + TOKENIZATION_BUDGET;
@@ -1326,7 +1410,27 @@ impl EditorTab {
                     Some((s..e, q.color))
                 })
                 .collect();
-            let segments = build_segments(&spans, &carets, &selections, &line_squiggles, self.tab_size);
+            let to_chars = |start: &Position, end: &Position| -> Range<usize> {
+                let s = if start.line == line_idx { utf16_col_to_char(&raw_line, start.character_utf16) } else { 0 };
+                let e = if end.line == line_idx { utf16_col_to_char(&raw_line, end.character_utf16) } else { line_len };
+                s..e
+            };
+            let backgrounds: Vec<(Range<usize>, Rgba)> = decorations
+                .highlights
+                .iter()
+                .filter(|h| h.start.line <= line_idx && line_idx <= h.end.line)
+                .map(|h| (to_chars(&h.start, &h.end), h.color))
+                .filter(|(r, _)| r.end > r.start)
+                .collect();
+            let mut inlays: Vec<(usize, String, Rgba, Rgba)> = decorations
+                .inlays
+                .iter()
+                .filter(|i| i.position.line == line_idx)
+                .map(|i| (utf16_col_to_char(&raw_line, i.position.character_utf16).min(line_len), i.text.clone(), i.color, i.background))
+                .collect();
+            inlays.sort_by_key(|i| i.0);
+            let deco = LineDecorations { carets: carets.clone(), selections, squiggles: line_squiggles, backgrounds, inlays };
+            let segments = build_segments(&spans, &deco, self.tab_size);
             let caret_at_end = carets.contains(&line_len);
 
             out.push(VisibleLine {
@@ -1357,7 +1461,7 @@ impl EditorTab {
 mod tests {
     use super::*;
 
-    fn rust_tab(text: &str) -> EditorTab {
+    pub(super) fn rust_tab(text: &str) -> EditorTab {
         let reg = SyntaxRegistry::new();
         EditorTab::new_untitled("lib.rs", text, reg.detect_language("lib.rs"))
     }
@@ -1583,5 +1687,33 @@ mod tests {
         assert_eq!(tab.buffer.text(), "");
         tab.redo();
         assert_eq!(tab.buffer.text(), "abcd");
+    }
+}
+
+#[cfg(test)]
+mod decoration_tests {
+    use super::*;
+
+    #[test]
+    fn test_inlays_and_highlights_split_segments() {
+        let theme = VsCodeTheme::dark_modern_default();
+        let mut tab = tests::rust_tab("let x = add(1, 2);\n");
+        tab.visible_line_count = 10;
+        let c = Rgba::new(1, 2, 3, 255);
+        let inlays = [InlayText { position: Position::new(0, 12), text: "a: ".into(), color: c, background: c }];
+        let highlights = [RangeHighlight { start: Position::new(0, 4), end: Position::new(0, 5), color: c }];
+        let lines = tab.visible_lines_with(&theme, Decorations { inlays: &inlays, highlights: &highlights, ..Default::default() });
+        let segs = &lines[0].segments;
+        let text: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, "let x = add(a: 1, 2);");
+        let hint = segs.iter().find(|s| s.inlay).unwrap();
+        assert_eq!(hint.text, "a: ");
+        let x = segs.iter().find(|s| s.text == "x").unwrap();
+        assert_eq!(x.background, Some(c));
+        // Clicking on the hint lands on the char it precedes; after it, columns shift back by its width.
+        let line = "let x = add(1, 2);";
+        assert_eq!(char_column_at_visual_with_inlays(line, 13.0, 4, &[(12, 3)]), 12);
+        assert_eq!(char_column_at_visual_with_inlays(line, 16.2, 4, &[(12, 3)]), 13);
+        assert_eq!(char_column_at_visual_with_inlays(line, 4.2, 4, &[(12, 3)]), 4);
     }
 }

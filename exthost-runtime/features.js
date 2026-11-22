@@ -1,6 +1,7 @@
 // Tier 2–4 API surface of the extension host: language feature providers (`extHostLanguageFeatures.ts`),
 // tree views (`extHostTreeViews.ts`), terminals (`extHostTerminalService.ts`), source control
-// (`extHostSCM.ts`) and webview stubs (`extHostWebview*.ts`; no rendering engine yet).
+// (`extHostSCM.ts`) and webviews (`extHostWebview.ts`, `extHostWebviewPanels.ts`, `extHostWebviewView.ts`;
+// rendered by the workbench in native webviews, `sabicode-webview`).
 'use strict';
 
 /** Copies properties including getters (`Object.assign` would snapshot getter values). */
@@ -62,6 +63,26 @@ function serLocations(result) {
 	}).filter(Boolean);
 }
 
+// Results of the other providers go out in LSP JSON shape, so the workbench parses language-server and
+// extension results with the same Rust code (`sabicode_lsp::features`).
+const { pathToFileURL } = require('url');
+const lspPos = p => ({ line: p.line, character: p.character });
+const lspRange = r => { r = Range.of(r); return { start: lspPos(r.start), end: lspPos(r.end) }; };
+const lspUri = u => pathToFileURL(u.fsPath).href;
+const lspLocation = l => {
+	const uri = l.targetUri || l.uri;
+	const range = l.targetSelectionRange || l.targetRange || l.range;
+	return uri && range ? { uri: lspUri(uri), range: lspRange(range) } : null;
+};
+const lspLocations = r => (!r ? [] : (Array.isArray(r) ? r : [r]).map(lspLocation).filter(Boolean));
+const lspWorkspaceEdit = e => {
+	if (!e || typeof e.entries !== 'function') { return null; }
+	const changes = {};
+	for (const [uri, edits] of e.entries()) { changes[lspUri(uri)] = edits.map(t => ({ range: lspRange(t.range), newText: t.newText })); }
+	return { changes };
+};
+const docString = d => (d === undefined || d === null ? undefined : markdown(d));
+
 // ---------------------------------------------------------------------------------------------
 // Feature registry
 // ---------------------------------------------------------------------------------------------
@@ -72,12 +93,14 @@ function install(host) {
 	host.trees = new Map(); // viewId -> { provider, handles: Map, nextHandle, emitterSub, view }
 	host.terminals = new Map(); // id -> terminal object
 	host.sourceControls = new Map();
+	host.webviews = new Map(); // handle -> { webview, onMessage, onDisposed, onViewState }
+	host.webviewViewProviders = new Map(); // viewId -> { provider, ext, options }
 
 	function register(kind, ext, selector, provider, triggers = [], extra = {}) {
 		const handle = host.nextId();
 		const selectors = normalizeSelector(selector);
 		host.providers.set(handle, { kind, selectors, provider, triggers, ext: ext.id, extra });
-		rpc.notify('registerProvider', { handle, kind, selectors, triggerCharacters: triggers, extension: ext.id });
+		rpc.notify('registerProvider', { handle, kind, selectors, triggerCharacters: triggers, retriggerCharacters: extra.retrigger || [], extension: ext.id });
 		return new Disposable(() => { host.providers.delete(handle); rpc.notify('unregisterProvider', { handle }); });
 	}
 
@@ -93,6 +116,102 @@ function install(host) {
 	}
 
 	const token = () => new types.CancellationTokenSource().token;
+
+	// Commands of code actions / code lenses keep their (arbitrary) arguments here; the workbench runs
+	// them by id (`executeCachedCommand`), like `CommandsConverter` in `extHostCommands.ts`.
+	const commandCache = new Map();
+	let nextCommand = 1;
+	const cacheCommand = c => {
+		if (!c || !c.command) { return undefined; }
+		const id = nextCommand++;
+		commandCache.set(id, c);
+		if (commandCache.size > 5000) { commandCache.delete(commandCache.keys().next().value); }
+		return { title: c.title || '', command: c.command, arguments: { $cache: id } };
+	};
+	const toDiagnostic = d => {
+		const r = d.range;
+		const diag = new types.Diagnostic(new Range(r.start.line, r.start.character, r.end.line, r.end.character), d.message, Math.max(0, (d.severity || 1) - 1));
+		diag.source = d.source; diag.code = d.code;
+		return diag;
+	};
+
+	/** Calls every selected provider of `kind`, flattening array results. */
+	async function collect(kind, p, call) {
+		const out = [];
+		for (const reg of providersFor(kind, p)) {
+			try {
+				const r = await call(reg.provider, reg);
+				if (Array.isArray(r)) { out.push(...r); } else if (r) { out.push(r); }
+			} catch (e) { console.error(`${kind} provider of ${reg.ext} failed:`, e); }
+		}
+		return out;
+	}
+
+	const sigHelp = h => ({
+		activeSignature: h.activeSignature || 0, activeParameter: h.activeParameter || 0,
+		signatures: (h.signatures || []).map(s => ({
+			label: s.label, documentation: docString(s.documentation), activeParameter: s.activeParameter,
+			parameters: (s.parameters || []).map(pi => ({ label: pi.label, documentation: docString(pi.documentation) })),
+		})),
+	});
+	const symbol = s => (s.location
+		? { name: s.name, kind: (s.kind ?? 12) + 1, detail: s.containerName || '', range: lspRange(s.location.range), selectionRange: lspRange(s.location.range) }
+		: { name: s.name, detail: s.detail || '', kind: (s.kind ?? 12) + 1, range: lspRange(s.range), selectionRange: lspRange(s.selectionRange || s.range), children: (s.children || []).map(symbol) });
+
+	// LSP-shaped result of each feature (`p.feature`) for `provideFeature` requests.
+	const featureCalls = {
+		async signatureHelp(p, doc, pos) {
+			const ctx = { triggerKind: p.triggerKind || 1, triggerCharacter: p.triggerCharacter || undefined, isRetrigger: !!p.isRetrigger, activeSignatureHelp: undefined };
+			const [h] = await collect('signatureHelp', p, pr => pr.provideSignatureHelp(doc, pos, token(), ctx));
+			return h ? sigHelp(h) : null;
+		},
+		async codeActions(p, doc) {
+			const r = p.range;
+			const range = new Range(r.start.line, r.start.character, r.end.line, r.end.character);
+			const ctx = { diagnostics: (p.diagnostics || []).map(toDiagnostic), triggerKind: p.triggerKind || 1, only: p.only ? new types.CodeActionKind(p.only) : undefined };
+			const actions = await collect('codeActions', p, pr => pr.provideCodeActions(doc, range, ctx, token()));
+			return actions.map(a => (typeof a.command === 'string'
+				? { ...cacheCommand(a), title: a.title }
+				: { title: a.title, kind: a.kind ? a.kind.value : '', isPreferred: !!a.isPreferred, disabled: a.disabled, edit: lspWorkspaceEdit(a.edit), command: cacheCommand(a.command) }));
+		},
+		async references(p, doc, pos) {
+			return lspLocations(await collect('references', p, pr => pr.provideReferences(doc, pos, { includeDeclaration: true }, token())));
+		},
+		async typeDefinition(p, doc, pos) { return lspLocations(await collect('typeDefinition', p, pr => pr.provideTypeDefinition(doc, pos, token()))); },
+		async implementation(p, doc, pos) { return lspLocations(await collect('implementation', p, pr => pr.provideImplementation(doc, pos, token()))); },
+		async declaration(p, doc, pos) { return lspLocations(await collect('declaration', p, pr => pr.provideDeclaration(doc, pos, token()))); },
+		async documentHighlight(p, doc, pos) {
+			const [first] = providersFor('documentHighlight', p);
+			if (!first) { return []; }
+			const r = await first.provider.provideDocumentHighlights(doc, pos, token());
+			return (r || []).map(h => ({ range: lspRange(h.range), kind: (h.kind ?? 0) + 1 }));
+		},
+		async documentSymbol(p, doc) { return (await collect('documentSymbol', p, pr => pr.provideDocumentSymbols(doc, token()))).map(symbol); },
+		async rename(p, doc, pos) {
+			const [first] = providersFor('rename', p);
+			return first ? lspWorkspaceEdit(await first.provider.provideRenameEdits(doc, pos, p.newName, token())) : null;
+		},
+		async inlayHints(p, doc) {
+			const range = new Range(0, 0, doc.lineCount, 0);
+			const hints = await collect('inlayHints', p, pr => pr.provideInlayHints(doc, range, token()));
+			return hints.map(h => ({
+				position: lspPos(h.position), kind: h.kind, paddingLeft: !!h.paddingLeft, paddingRight: !!h.paddingRight,
+				label: typeof h.label === 'string' ? h.label : (h.label || []).map(part => ({ value: part.value })),
+			}));
+		},
+		async codeLens(p, doc) {
+			const out = [];
+			for (const reg of providersFor('codeLens', p)) {
+				try {
+					for (let lens of (await reg.provider.provideCodeLenses(doc, token())) || []) {
+						if (!lens.command && reg.provider.resolveCodeLens) { lens = (await reg.provider.resolveCodeLens(lens, token())) || lens; }
+						out.push({ range: lspRange(lens.range), command: cacheCommand(lens.command) });
+					}
+				} catch (e) { console.error(`codeLens provider of ${reg.ext} failed:`, e); }
+			}
+			return out;
+		},
+	};
 
 	// ---- requests from the workbench ----
 	Object.assign(host.featureHandlers, {
@@ -142,6 +261,52 @@ function install(host) {
 			const edits = await reg.provider.provideDocumentFormattingEdits(doc, options, token());
 			return (edits || []).map(e => ({ range: ser(e.range), text: e.newText }));
 		},
+		/** Signature help, code actions, references, highlights, symbols, rename, inlay hints, code lens. */
+		async provideFeature(p) {
+			await host.whenActivated();
+			const call = featureCalls[p.feature];
+			if (!call) { throw new Error(`unknown feature ${p.feature}`); }
+			return call(p, docFor(p), p.line === undefined ? undefined : new Position(p.line, p.character));
+		},
+		async executeCachedCommand(p) {
+			const c = commandCache.get(p.id);
+			if (!c) { throw new Error('command is no longer available'); }
+			const r = await host.executeCommand(c.command, c.arguments || []);
+			return r === undefined ? null : host.toWire(r);
+		},
+		webviewMessage(p) { const w = host.webviews.get(p.handle); if (w) { w.onMessage.fire(p.message); } },
+		webviewDisposed(p) { const w = host.webviews.get(p.handle); if (w && w.onDisposed) { w.onDisposed(); } },
+		webviewViewState(p) { const w = host.webviews.get(p.handle); if (w && w.onViewState) { w.onViewState(!!p.active, !!p.visible); } },
+		/** The workbench shows a `type: webview` view: run its provider's `resolveWebviewView`. */
+		async resolveWebviewView(p) {
+			let reg = host.webviewViewProviders.get(p.viewId);
+			if (!reg) {
+				await host.whenActivated();
+				for (let i = 0; i < 50 && !host.webviewViewProviders.get(p.viewId); i++) { await new Promise(r => setTimeout(r, 100)); }
+				reg = host.webviewViewProviders.get(p.viewId);
+				if (!reg) { return null; }
+			}
+			const handle = host.nextId();
+			const webview = createWebview(reg.ext, handle, reg.options.webviewOptions || {});
+			const disposeEmitter = new EventEmitter(), visibility = new EventEmitter();
+			let title = p.title, description, badge, visible = true;
+			const view = {
+				viewType: p.viewId, webview,
+				get title() { return title; }, set title(v) { title = v; },
+				get description() { return description; }, set description(v) { description = v; },
+				get badge() { return badge; }, set badge(v) { badge = v; },
+				get visible() { return visible; },
+				onDidDispose: disposeEmitter.event, onDidChangeVisibility: visibility.event,
+				show() { rpc.notify('webviewReveal', { handle, preserveFocus: true }); },
+				dispose() { rpc.notify('webviewDispose', { handle }); host.webviews.delete(handle); disposeEmitter.fire(); },
+			};
+			const entry = host.webviews.get(handle);
+			entry.onDisposed = () => { host.webviews.delete(handle); disposeEmitter.fire(); };
+			entry.onViewState = (_active, v) => { if (v !== visible) { visible = v; visibility.fire(); } };
+			rpc.notify('webviewCreate', { handle, kind: 'view', viewId: p.viewId, title: p.title, extension: reg.ext.id, options: webviewOptions(reg.ext, reg.options.webviewOptions || {}) });
+			await reg.provider.resolveWebviewView(view, { state: undefined }, token());
+			return { handle };
+		},
 		async getTreeChildren(p) {
 			let tree = host.trees.get(p.viewId);
 			if (!tree) {
@@ -186,7 +351,11 @@ function install(host) {
 		registerWorkspaceSymbolProvider: provider => register('workspaceSymbol', ext, '*', provider),
 		registerReferenceProvider: (sel, provider) => register('references', ext, sel, provider),
 		registerRenameProvider: (sel, provider) => register('rename', ext, sel, provider),
-		registerSignatureHelpProvider: (sel, provider, ...rest) => register('signatureHelp', ext, sel, provider),
+		registerSignatureHelpProvider: (sel, provider, ...rest) => {
+			// `(selector, provider, ...triggerCharacters)` or `(selector, provider, metadata)`.
+			const meta = rest.length === 1 && rest[0] && typeof rest[0] === 'object' ? rest[0] : { triggerCharacters: rest, retriggerCharacters: [] };
+			return register('signatureHelp', ext, sel, provider, meta.triggerCharacters || [], { retrigger: meta.retriggerCharacters || [] });
+		},
 		registerDocumentHighlightProvider: (sel, provider) => register('documentHighlight', ext, sel, provider),
 		registerDocumentLinkProvider: (sel, provider) => register('documentLink', ext, sel, provider),
 		registerColorProvider: (sel, provider) => register('color', ext, sel, provider),
@@ -254,10 +423,40 @@ function install(host) {
 			registerTreeDataProvider(viewId, provider) { return createTreeView(viewId, { treeDataProvider: provider }); },
 			createTreeView,
 			createWebviewPanel(viewType, title, showOptions, options) {
-				host.warnOnce('webview', `SabiCode: webviews are not rendered yet ('${viewType}' from ${ext.id})`);
-				return webviewPanelStub(viewType, title, options);
+				const handle = host.nextId();
+				const column = typeof showOptions === 'object' && showOptions ? showOptions.viewColumn : showOptions;
+				const preserveFocus = typeof showOptions === 'object' && showOptions ? !!showOptions.preserveFocus : false;
+				const webview = createWebview(ext, handle, options || {});
+				const disposeEmitter = new EventEmitter(), viewState = new EventEmitter();
+				let disposed = false, panelTitle = title, iconPath;
+				const panel = {
+					viewType, webview, options: options || {}, viewColumn: column || 1, active: !preserveFocus, visible: true,
+					get title() { return panelTitle; },
+					set title(v) { panelTitle = String(v); rpc.notify('webviewSetTitle', { handle, title: panelTitle }); },
+					get iconPath() { return iconPath; }, set iconPath(v) { iconPath = v; },
+					onDidDispose: disposeEmitter.event, onDidChangeViewState: viewState.event,
+					reveal(_column, preserve) { rpc.notify('webviewReveal', { handle, preserveFocus: !!preserve }); },
+					dispose() {
+						if (disposed) { return; }
+						disposed = true;
+						rpc.notify('webviewDispose', { handle });
+						host.webviews.delete(handle);
+						disposeEmitter.fire();
+					},
+				};
+				const entry = host.webviews.get(handle);
+				entry.onDisposed = () => { if (!disposed) { disposed = true; host.webviews.delete(handle); disposeEmitter.fire(); } };
+				entry.onViewState = (active, visible) => {
+					if (panel.active !== active || panel.visible !== visible) { panel.active = active; panel.visible = visible; viewState.fire({ webviewPanel: panel }); }
+				};
+				rpc.notify('webviewCreate', { handle, kind: 'panel', viewType, title: String(title), extension: ext.id, viewColumn: column || 1, preserveFocus, options: webviewOptions(ext, options || {}) });
+				return panel;
 			},
-			registerWebviewViewProvider(viewId) { host.warnOnce('webviewView:' + viewId, `SabiCode: webview views are not rendered yet ('${viewId}')`); return new Disposable(() => { }); },
+			registerWebviewViewProvider(viewId, provider, options) {
+				host.webviewViewProviders.set(viewId, { provider, ext, options: options || {} });
+				rpc.notify('registerWebviewView', { viewId, extension: ext.id });
+				return new Disposable(() => host.webviewViewProviders.delete(viewId));
+			},
 			registerWebviewPanelSerializer() { return new Disposable(() => { }); },
 			registerCustomEditorProvider() { return new Disposable(() => { }); },
 		});
@@ -281,19 +480,35 @@ function install(host) {
 		}
 	};
 
-	function webviewPanelStub(viewType, title, options) {
-		const dispose = new EventEmitter();
+	// ---- webviews: the page lives in a native webview of the workbench; this side keeps the API objects ----
+	const origin = () => host.init.webviewOrigin || 'http://sabicode-webview.localhost';
+	/** `localResourceRoots` default to the extension folder and the workspace folders (`WebviewOptions`). */
+	function webviewOptions(ext, o) {
+		const roots = o.localResourceRoots
+			? o.localResourceRoots.map(u => (typeof u === 'string' ? u : u.fsPath))
+			: [ext.location, ...(host.init.workspaceFolders || [])];
+		return { enableScripts: !!o.enableScripts, enableForms: o.enableForms !== false, localResourceRoots: roots };
+	}
+	function createWebview(ext, handle, options) {
+		const onMessage = new EventEmitter();
+		let html = '';
+		let opts = options || {};
+		const [, scheme, authority] = /^([a-z][a-z0-9+.-]*):\/\/([^/]+)/i.exec(origin()) || [];
 		const webview = {
-			html: '', options: options || {}, cspSource: 'vscode-resource:',
-			onDidReceiveMessage: types.noneEvent,
-			postMessage: async () => false,
-			asWebviewUri: uri => uri,
+			get html() { return html; },
+			set html(v) { html = String(v ?? ''); rpc.notify('webviewSetHtml', { handle, html }); },
+			get options() { return opts; },
+			set options(v) { opts = v || {}; rpc.notify('webviewSetOptions', { handle, options: webviewOptions(ext, opts) }); },
+			get cspSource() { return origin(); },
+			onDidReceiveMessage: onMessage.event,
+			async postMessage(message) { rpc.notify('webviewPostMessage', { handle, message }); return true; },
+			asWebviewUri(uri) {
+				const p = uri.fsPath.replace(/\\/g, '/').replace(/^\/+/, '');
+				return Uri.from({ scheme, authority, path: `/${handle}/res/${p}` });
+			},
 		};
-		return {
-			viewType, title, webview, options: options || {}, viewColumn: types.ViewColumn.One, active: false, visible: false, iconPath: undefined,
-			onDidDispose: dispose.event, onDidChangeViewState: types.noneEvent,
-			reveal() { }, dispose() { dispose.fire(); },
-		};
+		host.webviews.set(handle, { webview, onMessage });
+		return webview;
 	}
 
 	host.makeScmApi = ext => ({

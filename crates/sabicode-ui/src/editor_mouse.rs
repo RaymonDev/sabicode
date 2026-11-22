@@ -3,7 +3,7 @@
 //! triple-click selects the line. Columns are hit-tested against the monospace grid with tabs expanded.
 
 use super::*;
-use sabicode_editor::{Cursor, char_column_at_visual};
+use sabicode_editor::{Cursor, char_column_at_visual_with_inlays};
 
 impl SabiWorkbench {
     /// Window-x where the code text of editor group `group_idx` starts.
@@ -28,7 +28,8 @@ impl SabiWorkbench {
         let line = rope.line(line_idx).to_string();
         let line = line.trim_end_matches(['\r', '\n']);
         let vcol = ((x - left) / EDITOR_CHAR_WIDTH_PX).max(0.0);
-        let col = char_column_at_visual(line, vcol, tab.tab_size);
+        let inlays = self.lang_inlay_cells(tab, line_idx);
+        let col = char_column_at_visual_with_inlays(line, vcol, tab.tab_size, &inlays);
         Some(rope.line_to_char(line_idx) + col)
     }
 
@@ -43,6 +44,7 @@ impl SabiWorkbench {
         self.input_focus = InputFocus::Editor;
         self.suggest_open = false;
         self.hover_info = None;
+        self.lang.menu_open = false;
         let Some(pos) = self.editor_hit_test(group_idx, line_idx, f32::from(ev.position.x), window) else {
             return;
         };

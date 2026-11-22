@@ -32,6 +32,13 @@ fn load_settings(config: &ConfigurationService, workspace_root: &Path) -> Vec<St
 
 fn main() {
     sabicode_ui::perf::mark_process_start();
+    // Extension webviews are native child windows (WebView2). GPUI's DirectComposition target is created
+    // `topmost`, which would draw over them; a plain HWND swap chain lets them show.
+    #[cfg(windows)]
+    if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
+        // SAFETY: single-threaded at this point (before GPUI or any worker thread starts).
+        unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
+    }
     let args: Vec<String> = env::args().collect();
     let headless_check = args.iter().any(|a| a == "--check" || a == "--version");
 

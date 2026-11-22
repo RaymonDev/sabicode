@@ -13,6 +13,7 @@
 //! - Diagnostics & Problems Engine (`DiagnosticMarker`, `DiagnosticSeverity`, `analyze_file_diagnostics`, `analyze_workspace_diagnostics`)
 
 pub mod client;
+pub mod features;
 
 use sabicode_core::score_fuzzy;
 use sabicode_search::WorkspaceFileEntry;

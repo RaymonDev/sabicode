@@ -48,6 +48,8 @@ pub mod perf;
 mod tasks_view;
 mod editor_mouse;
 mod exthost_features;
+mod lang_features;
+mod webview_view;
 mod exthost_view;
 mod extensions_view;
 
@@ -199,6 +201,13 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("editor.action.rename", "Editor", "Rename Symbol"),
     ("editor.action.formatDocument", "Editor", "Format Document"),
     ("editor.action.marker.nextInFiles", "Editor", "Go to Next Problem in Files (Error, Warning, Info)"),
+    ("editor.action.quickFix", "Editor", "Quick Fix..."),
+    ("editor.action.triggerParameterHints", "Editor", "Trigger Parameter Hints"),
+    ("editor.action.goToReferences", "Editor", "Go to References"),
+    ("references-view.findReferences", "References", "Find All References"),
+    ("editor.action.goToTypeDefinition", "Editor", "Go to Type Definition"),
+    ("editor.action.goToImplementation", "Editor", "Go to Implementations"),
+    ("editor.action.revealDeclaration", "Editor", "Go to Declaration"),
     ("git.commit", "Git", "Commit"),
     ("perfview.show", "Developer", "Startup Performance"),
     ("workbench.action.tasks.runTask", "Tasks", "Run Task"),
@@ -253,6 +262,8 @@ pub enum QuickInputMode {
     Extension,
     /// `Tasks: Run Task` picker.
     Task,
+    /// References / implementations list (VS Code's peek view).
+    References,
 }
 
 pub struct SabiWorkbench {
@@ -273,6 +284,10 @@ pub struct SabiWorkbench {
     pub dbg: debug_view::DebugState,
     /// Tasks (Phase 7): running tasks, problem matchers, task problems.
     pub tasks: tasks_view::TaskState,
+    /// Signature help, code actions, references, highlights, inlay hints, code lens.
+    pub lang: lang_features::LangState,
+    /// Extension webviews (panels in editor tabs, webview views in the sidebar).
+    pub wv: webview_view::WebviewState,
     /// `workbench.colorTheme` value the current theme was loaded for.
     color_theme_setting: String,
     pub seti_icons: SetiIconTheme,
@@ -340,6 +355,8 @@ pub struct SabiWorkbench {
     completion_incomplete: bool,
     completion_from_lsp: bool,
     pub quick_input_mode: QuickInputMode,
+    /// The query is "selected" (rename box): the first typed character replaces it.
+    pub quick_input_select_all: bool,
     /// Time of the last terminal output not yet followed by an Explorer/git refresh.
     terminal_dirty_since: Option<std::time::Instant>,
     /// Workspace file watcher; changes refresh the Explorer / index / git and reload unmodified editors.
@@ -353,6 +370,11 @@ impl Focusable for SabiWorkbench {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+/// Input text shown selected (e.g. the rename box before the first keystroke).
+fn return_selected(text: String, bg: gpui::Rgba) -> gpui::AnyElement {
+    div().bg(bg).child(SharedString::from(text)).into_any_element()
 }
 
 /// Hover / suggest documentation is markdown; until it is rendered as rich text, drop inline markers
@@ -591,7 +613,26 @@ impl SabiWorkbench {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(33))
                     .await;
+                // Webviews are created between updates: creating a WebView2 runs a nested message loop.
+                if let Ok(Some((parent, pending))) = this.update(cx, |wb: &mut SabiWorkbench, _| wb.webview_take_pending()) {
+                    for p in pending {
+                        match sabicode_webview::build(p, &parent) {
+                            Ok((handle, webview)) => {
+                                let _ = this.update(cx, |wb: &mut SabiWorkbench, cx| {
+                                    wb.wv.host.borrow_mut().attach(handle, webview);
+                                    cx.notify();
+                                });
+                            }
+                            Err(e) => {
+                                let _ = this.update(cx, |wb: &mut SabiWorkbench, _| {
+                                    wb.status_message = format!("Could not create a webview: {e}");
+                                });
+                            }
+                        }
+                    }
+                }
                 let alive = this.update(cx, |wb: &mut SabiWorkbench, cx| {
+                    wb.wv.host.borrow_mut().end_frame();
                     let (changed, _) = wb.terminal_service.poll_all();
                     // Commands run in the terminal may create/delete/modify files (`cargo new`, `git checkout`):
                     // refresh the Explorer, index and git once the terminal has been quiet for a moment.
@@ -605,7 +646,7 @@ impl SabiWorkbench {
                         wb.terminal_dirty_since = None;
                         wb.refresh_tree();
                     }
-                    let fs_changed = wb.handle_fs_events(now) | wb.exthost_pump(cx) | wb.debug_pump() | wb.tasks_pump();
+                    let fs_changed = wb.handle_fs_events(now) | wb.exthost_pump(cx) | wb.debug_pump() | wb.tasks_pump() | wb.lang_pump() | wb.webview_events(cx);
                     let lsp_events = wb.lsp.poll();
                     let lsp_changed = !lsp_events.is_empty() || fs_changed;
                     if lsp_changed {
@@ -701,6 +742,9 @@ impl SabiWorkbench {
             xf: Default::default(),
             dbg: Default::default(),
             tasks: Default::default(),
+            lang: Default::default(),
+            quick_input_select_all: false,
+            wv: Default::default(),
         };
         // Installed extensions: themes, grammars, snippets, keybindings and setting defaults.
         wb.reload_extension_contributions();
@@ -986,6 +1030,9 @@ impl SabiWorkbench {
     pub fn close_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             let closed = self.tabs.remove(idx);
+            if let Some(h) = closed.webview {
+                self.webview_closed(h);
+            }
             if let Some(p) = &closed.file_path
                 && !self.split_tabs.iter().any(|t| t.file_path.as_ref() == Some(p))
             {
@@ -1002,7 +1049,9 @@ impl SabiWorkbench {
 
     pub fn close_split_tab(&mut self, idx: usize) {
         if idx < self.split_tabs.len() {
-            self.split_tabs.remove(idx);
+            if let Some(h) = self.split_tabs.remove(idx).webview {
+                self.webview_closed(h);
+            }
             if self.split_tabs.is_empty() {
                 self.split_editor_active = false;
                 self.focused_group = 0;
@@ -1014,7 +1063,8 @@ impl SabiWorkbench {
     }
 
     pub fn split_editor_right(&mut self) {
-        if let Some(tab) = self.tabs.get(self.active_tab_idx).cloned() {
+        // A webview lives in one place: its tab is not duplicated.
+        if let Some(tab) = self.tabs.get(self.active_tab_idx).filter(|t| t.webview.is_none()).cloned() {
             if !self.split_editor_active {
                 self.split_editor_active = true;
                 self.split_tabs = vec![tab];
@@ -1124,6 +1174,9 @@ impl SabiWorkbench {
 
     /// Extracts all document symbols (`fn`, `struct`, `enum`, `trait`, `const`) from the active editor tab for Outline & `@` Quick Open.
     pub fn active_document_symbols(&self) -> Vec<WorkspaceSymbol> {
+        if let Some(syms) = self.lang_document_symbols() {
+            return syms;
+        }
         let Some(tab) = self.active_tab() else {
             return Vec::new();
         };
@@ -1358,7 +1411,7 @@ impl SabiWorkbench {
 
     /// `F2` Rename Symbol: asks for the new name in the Quick Input box.
     pub fn start_rename(&mut self) {
-        if self.active_lsp_target().is_none() {
+        if self.active_lsp_target().is_none() && !self.lang_has_ext("rename") {
             self.status_message = "Rename requires a language server for this file type.".into();
             return;
         }
@@ -1369,6 +1422,7 @@ impl SabiWorkbench {
         self.quick_input_open = true;
         self.quick_input_mode = QuickInputMode::Rename;
         self.quick_input_query = word;
+        self.quick_input_select_all = true;
         self.quick_input_selected_idx = 0;
         self.input_focus = InputFocus::QuickInput;
     }
@@ -1385,8 +1439,10 @@ impl SabiWorkbench {
             self.lsp_sync_all();
             if let Some(c) = self.lsp.client_for(&lang) {
                 self.pending_rename = Some(c.rename(&path, line, col, &new_name));
+                return;
             }
         }
+        self.lang_ext_rename(&new_name);
     }
 
     /// Diagnostic squiggles for the document at `path` (hints are not underlined, like VS Code's default).
@@ -1440,6 +1496,9 @@ impl SabiWorkbench {
     fn handle_lsp_events(&mut self, events: Vec<LspEvent>) {
         let mut diagnostics_changed = false;
         for ev in events {
+            if self.lang_lsp_event(&ev) {
+                continue;
+            }
             match ev {
                 LspEvent::Diagnostics { path, items } => {
                     if items.is_empty() {
@@ -1668,6 +1727,8 @@ impl SabiWorkbench {
             0
         } else if self.quick_input_mode == QuickInputMode::Extension {
             self.exthost_pick_items().len()
+        } else if self.quick_input_mode == QuickInputMode::References {
+            self.lang_refs_filtered().len()
         } else if self.quick_input_mode == QuickInputMode::Task {
             self.tasks_filtered().len()
         } else if q.starts_with('>') {
@@ -1858,6 +1919,21 @@ impl SabiWorkbench {
             "editor.action.rename" => self.start_rename(),
             "editor.action.formatDocument" => self.format_document(),
             "editor.action.marker.nextInFiles" => self.goto_next_problem(),
+            "editor.action.quickFix" | "editor.action.refactor" | "editor.action.sourceAction" => self.lang_quick_fix(),
+            "editor.action.triggerParameterHints" => self.lang_request_signature(1, None),
+            "closeParameterHints" => self.lang.sig = None,
+            "showNextParameterHint" => self.lang_cycle_signature(1),
+            "showPrevParameterHint" => self.lang_cycle_signature(-1),
+            "editor.action.goToReferences" | "references-view.findReferences" | "editor.action.referenceSearch.trigger" => {
+                self.lang_navigate(lang_features::NavKind::References)
+            }
+            "editor.action.goToTypeDefinition" => self.lang_navigate(lang_features::NavKind::TypeDefinition),
+            "editor.action.goToImplementation" => self.lang_navigate(lang_features::NavKind::Implementation),
+            "editor.action.revealDeclaration" => self.lang_navigate(lang_features::NavKind::Declaration),
+            "selectNextCodeAction" => self.lang_menu_move(1),
+            "selectPrevCodeAction" => self.lang_menu_move(-1),
+            "acceptSelectedCodeAction" => self.lang_apply_action(self.lang.menu_selected),
+            "hideCodeActionWidget" => self.lang.menu_open = false,
             // Views
             "workbench.actions.view.problems" => {
                 self.panel_visible = true;
@@ -1965,6 +2041,10 @@ impl SabiWorkbench {
     }
 
     pub fn accept_quick_input_selection(&mut self) {
+        if self.quick_input_mode == QuickInputMode::References {
+            self.lang_accept_ref();
+            return;
+        }
         if self.quick_input_mode == QuickInputMode::Task {
             self.tasks_accept_pick();
             return;
@@ -2021,6 +2101,9 @@ impl SabiWorkbench {
         ck.set_bool("inQuickOpen", self.quick_input_open);
         ck.set_bool("suggestWidgetVisible", self.suggest_open && editor_text_focus);
         ck.set_bool("editorHoverVisible", self.hover_info.is_some());
+        ck.set_bool("parameterHintsVisible", self.lang.sig.is_some() && editor_text_focus);
+        ck.set_bool("parameterHintsMultipleSignatures", self.lang.sig.as_ref().is_some_and(|h| h.signatures.len() > 1));
+        ck.set_bool("codeActionMenuVisible", self.lang.menu_open && editor_text_focus);
         ck.set_bool("findWidgetVisible", self.active_tab().is_some_and(|t| t.find_open));
         ck.set_bool("findInputFocussed", self.input_focus == InputFocus::EditorFind);
         ck.set_bool("terminalFocus", self.input_focus == InputFocus::Terminal && !self.quick_input_open);
@@ -2110,7 +2193,13 @@ impl SabiWorkbench {
                 }
             }
         }
+        let editor_typing = self.input_focus == InputFocus::Editor && !self.quick_input_open;
         self.handle_text_input(&key, ks.key_char.as_deref(), ctrl, alt, shift);
+        if editor_typing {
+            self.lang.menu_open = false;
+            let typed = Self::printable(ks.key_char.as_deref(), ctrl, alt).map(str::to_string);
+            self.lang_after_input(typed.as_deref());
+        }
         if std::mem::take(&mut self.ext.search_requested) {
             self.ext_search(key != "enter", cx);
         }
@@ -2138,6 +2227,12 @@ impl SabiWorkbench {
         let key_char = if key == "space" && key_char.is_none() { Some(" ") } else { key_char };
         let typed = Self::printable(key_char, ctrl, alt);
         if self.quick_input_open || self.input_focus == InputFocus::QuickInput {
+            if std::mem::take(&mut self.quick_input_select_all) && (key == "backspace" || key == "delete" || typed.is_some()) {
+                self.quick_input_query.clear();
+                if key == "backspace" || key == "delete" {
+                    return;
+                }
+            }
             match key {
                 "backspace" => {
                     self.quick_input_query.pop();
@@ -2264,6 +2359,9 @@ impl SabiWorkbench {
     }
 
     fn handle_editor_input(&mut self, key: &str, typed: Option<&str>, ctrl: bool, shift: bool) {
+        if self.active_tab().is_some_and(|t| t.webview.is_some()) {
+            return;
+        }
         let tab_size = self.config.get_u64("editor.tabSize").unwrap_or(4) as usize;
         let insert_spaces = self.config.get_bool("editor.insertSpaces").unwrap_or(true);
         let Some(tab) = self.active_tab_mut() else {
@@ -2902,7 +3000,15 @@ impl SabiWorkbench {
             .seti_icons
             .icon_for_file(&cur_tab.title, Some(&cur_tab.language.id));
         let squiggles = self.squiggles_for(cur_tab.file_path.as_deref());
-        let visible_lines = cur_tab.visible_decorated_lines(&self.theme, &squiggles);
+        let (lang_hl, lang_inlays) = self.lang_decorations(cur_tab);
+        let visible_lines = cur_tab.visible_lines_with(
+            &self.theme,
+            sabicode_editor::Decorations { squiggles: &squiggles, highlights: &lang_hl, inlays: &lang_inlays },
+        );
+        let lens_lines = self.lang_lenses_by_line(cur_tab);
+        let caret_line = cur_tab.primary_lsp_position().0;
+        let bulb = if is_group_focused { self.lang_lightbulb(cur_tab, caret_line) } else { None };
+        let lens_above = lens_lines.keys().filter(|l| **l >= cur_tab.scroll_top_line && **l <= caret_line).count() as f32;
         let sel_bg = self.c("editor.selectionBackground", 0x264F78);
         let caret_col = self.c("editorCursor.foreground", 0xAEAFAD);
         let find_open = cur_tab.find_open;
@@ -2923,7 +3029,7 @@ impl SabiWorkbench {
         let suggest_pos = {
             let pos = cur_tab.buffer.char_to_position(cur_tab.primary_cursor().head);
             let word_len = cur_tab.prefix_at_primary_cursor().0.chars().count();
-            let row = pos.line.saturating_sub(cur_tab.scroll_top_line) as f32;
+            let row = pos.line.saturating_sub(cur_tab.scroll_top_line) as f32 + lens_above;
             let top_of_code = vscode_layout::EDITOR_TAB_HEIGHT_PX
                 + if find_open { 34.0 } else { vscode_layout::BREADCRUMBS_HEIGHT_PX }
                 + 2.0;
@@ -2942,7 +3048,7 @@ impl SabiWorkbench {
             let col = sabicode_editor::visual_column(&line_text, char_col.saturating_sub(word_len), cur_tab.tab_size) as f32;
             // 64px gutter, minus the icon column so the label lines up with the typed word.
             let left = (vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX + col * EDITOR_CHAR_WIDTH_PX - 30.0).max(4.0);
-            (top, left)
+            (top, left, line_top)
         };
 
         div()
@@ -3033,6 +3139,8 @@ impl SabiWorkbench {
                                             .on_mouse_up(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
+                                                    // Not also a click on the tab (it would select the closed index).
+                                                    cx.stop_propagation();
                                                     if group_idx == 0 {
                                                         this.close_tab(idx);
                                                     } else {
@@ -3252,6 +3360,8 @@ impl SabiWorkbench {
                             .py(px(2.0))
                             .children(visible_lines.iter().map(|vline| {
                                 let line_idx = vline.line_index;
+                                let lens_row = lens_lines.get(&line_idx).map(|l| self.render_lens_row(cur_tab, line_idx, l, cx));
+                                let bulb_here = bulb.filter(|_| line_idx == caret_line);
                                 let bp = bp_lines.get(&(line_idx + 1)).copied();
                                 let is_stop_line = stop_line == Some(line_idx + 1);
                                 let row_bg = if is_stop_line {
@@ -3269,7 +3379,7 @@ impl SabiWorkbench {
                                     rgb(0x6E7681)
                                 };
 
-                                div()
+                                let row = div()
                                     .h(px(19.0))
                                     .w_full()
                                     .bg(row_bg)
@@ -3312,6 +3422,17 @@ impl SabiWorkbench {
                                                     }))
                                                     .children(is_stop_line.then(|| {
                                                         div().absolute().left(px(2.0)).top(px(1.0)).text_color(rgb(0xFFCC00)).child(debug_view_icon("debug-stackframe"))
+                                                    }))
+                                                    // Lightbulb (`lightBulbWidget.ts`, gutter variant): opens the Quick Fix menu.
+                                                    .children(bulb_here.filter(|_| bp.is_none() && !is_stop_line).map(|autofix| {
+                                                        div()
+                                                            .text_color(if autofix { rgb(0x75BEFF) } else { rgb(0xFFCC00) })
+                                                            .child(debug_view_icon(if autofix { "lightbulb-autofix" } else { "lightbulb" }))
+                                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.lang_quick_fix();
+                                                                cx.notify();
+                                                            }))
                                                     }))
                                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
@@ -3388,6 +3509,8 @@ impl SabiWorkbench {
                                                     .text_color(rgba(seg.color.to_u32()))
                                                     .when(seg.italic, |d| d.italic())
                                                     .when(seg.bold, |d| d.font_weight(gpui::FontWeight::BOLD))
+                                                    .when_some(seg.background, |d, c| d.bg(rgba(c.to_u32())))
+                                                    .when(seg.inlay, |d| d.rounded(px(3.0)))
                                                     .when(seg.selected, |d| d.bg(sel_bg))
                                                     .when_some(seg.squiggle, |d, c| {
                                                         d.text_decoration_1()
@@ -3402,7 +3525,8 @@ impl SabiWorkbench {
                                             .children((vline.caret_at_end && is_group_focused).then(|| {
                                                 div().w(px(2.0)).h(px(16.0)).ml(px(-1.0)).bg(caret_col)
                                             })),
-                                    )
+                                    );
+                                div().w_full().flex().flex_col().children(lens_row).child(row)
                             })),
                     )
                     // 96px Minimap
@@ -3615,6 +3739,20 @@ impl SabiWorkbench {
                             )
                     }),
             )
+            // A webview panel covers the editor area below the tab bar.
+            .children(cur_tab.webview.filter(|_| !self.quick_input_open).map(|h| {
+                div()
+                    .absolute()
+                    .top(px(vscode_layout::EDITOR_TAB_HEIGHT_PX))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .bg(ed_bg)
+                    .child(self.webview_slot(h))
+            }))
+            // Parameter hints (above the caret line) and the Quick Fix menu (below it).
+            .children(if is_group_focused && !self.suggest_open { self.render_signature_help(suggest_pos.2, suggest_pos.1 + 22.0, cx) } else { None })
+            .children(if is_group_focused { self.render_code_action_menu(suggest_pos.2 + EDITOR_LINE_HEIGHT_PX, suggest_pos.1 + 22.0, cx) } else { None })
     }
 
     /// Renders the Floating Quick Input Modal (`reference/vscode/src/vs/platform/quickinput/browser/media/quickInput.css`).
@@ -3629,7 +3767,9 @@ impl SabiWorkbench {
         let query_str = self.quick_input_query.clone();
         let seti = self.seti_icons.clone();
 
-        let list_rows: Vec<gpui::Div> = if self.quick_input_mode == QuickInputMode::Task {
+        let list_rows: Vec<gpui::Div> = if self.quick_input_mode == QuickInputMode::References {
+            self.render_ref_rows(cx)
+        } else if self.quick_input_mode == QuickInputMode::Task {
             self.tasks_filtered()
                 .into_iter()
                 .enumerate()
@@ -3930,13 +4070,16 @@ impl SabiWorkbench {
                                 rgb(0xFFFFFF)
                             })
                             .child(if query_str.is_empty() && self.quick_input_mode == QuickInputMode::Task {
-                                SharedString::from("Select the task to run")
+                                SharedString::from("Select the task to run").into_any_element()
+                            } else if query_str.is_empty() && self.quick_input_mode == QuickInputMode::References {
+                                SharedString::from(format!("{} — type to filter, Enter to open", self.lang.refs_title)).into_any_element()
                             } else if query_str.is_empty() {
-                                SharedString::from(
-                                    "Search files by name (append '>' for commands)",
-                                )
+                                SharedString::from("Search files by name (append '>' for commands)").into_any_element()
+                            } else if self.quick_input_select_all {
+                                // Selected text (rename box): typing replaces it.
+                                return_selected(query_str, self.c("editor.selectionBackground", 0x264F78))
                             } else {
-                                SharedString::from(query_str)
+                                SharedString::from(query_str).into_any_element()
                             }),
                     )
                     // `.quick-input-list`
@@ -4675,6 +4818,7 @@ impl SabiWorkbench {
 
 impl Render for SabiWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.webview_begin_frame(window);
         if perf::first_frame().is_none() {
             perf::mark_frame();
             self.output_append("SabiCode", &format!("[perf] {}\n", perf::report()));

@@ -23,6 +23,7 @@ globset.workspace = true
 url.workspace = true
 sabicode-dap.workspace = true
 sabicode-tasks.workspace = true
+sabicode-webview.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

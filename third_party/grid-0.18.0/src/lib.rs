@@ -1,4 +1,6 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery)]
+// SabiCode: vendored as-is; newer rustc lints on this 2018-edition code are not ours to fix here.
+#![allow(mismatched_lifetime_syntaxes)]
 /*!
 # Two Dimensional Grid
 Continuous growable 2D data structure.

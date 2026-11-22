@@ -336,3 +336,22 @@ Platform specifics:
 - `third_party/xattr-0.2.3` (via `[patch.crates-io]`): GPUI's HTTP client pulls `xattr 0.2.3` through `zed-async-tar`; current `libc` has no `ENOATTR` on Linux, so the copy maps it to `ENODATA`. Drop it once GPUI moves to a newer `xattr`.
 - `notify` keeps `default-features = false` but enables `macos_fsevent`: notify always compiles its FSEvents backend on macOS, and its dependencies come only with that feature (macOS-only crates; nothing changes on Windows / Linux).
 - Linux and macOS builds have not been run by hand; CI is where they compile (Windows passed first; Linux failed on `xattr`, macOS on the retired `macos-14` image and then on `notify` features, all fixed).
+
+---
+
+## 8. Files, windows and sessions (`crates/sabicode-ui/src/files_view.rs`, `crates/sabicode-core/src/session.rs`)
+
+| Feature | Commands / keys | Notes |
+| --- | --- | --- |
+| New File | `workbench.action.files.newUntitledFile`, Ctrl+N | `Untitled-N` editor; Ctrl+S on it opens Save As. |
+| Open File... | `workbench.action.files.openFile`, Ctrl+O | Platform dialog (`cx.prompt_for_paths`), multiple selection; files go to the recent list. |
+| Open Folder... | `workbench.action.files.openFolder`, Ctrl+K Ctrl+O | Asks about unsaved editors, saves the session, starts SabiCode on the folder and quits (like VS Code reloading the window; every subsystem starts clean). |
+| New Window | `workbench.action.newWindow`, Ctrl+Shift+N | Picks a folder and opens it in another SabiCode process. |
+| Open Recent | `workbench.action.openRecent`, Ctrl+R | Quick pick (`QuickInputMode::Recent`) of recent folders (replace this window) and files. |
+| Save As / Save All | Ctrl+Shift+S / Ctrl+K S | `cx.prompt_for_new_path`; the editor becomes the new file's (language re-detected, LSP synced, Explorer refreshed). Save All asks a name for each untitled editor in turn. |
+| Close Editor / Close Window / Exit | Ctrl+W, Ctrl+Shift+W, File > Exit, title bar X, Alt+F4 | Unsaved editors: native "Do you want to save...?" (Save / Don't Save / Cancel; "Save All" for several). The window's `on_window_should_close` runs the same check; closing the last window quits. |
+| File menu | Title bar "File" | `FILE_MENU` dropdown with shortcut labels from the keybinding service. |
+| Session | automatic | `<user data>/sessions/<FNV hash of the workspace path>.json`: open file editors (both groups), caret, active one; written whenever that set changes (pump) and on close; restored when the workspace opens without file arguments. |
+| Recent | automatic | `<user data>/recent.json` (20 folders, 20 files). Started without arguments, SabiCode reopens the most recent existing folder. |
+
+Editors are identified by `EditorTab::id` across the asynchronous dialogs. New windows are spawned with `CREATE_BREAKAWAY_FROM_JOB` (the job object allows breakaway) so they outlive the window that opened them. Without session or candidates the editor area shows the watermark (Open Folder, Open Recent entries).

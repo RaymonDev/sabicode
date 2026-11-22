@@ -45,6 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod debug_view;
+mod files_view;
 mod palette;
 pub mod perf;
 mod tasks_view;
@@ -203,6 +204,15 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("workbench.action.nextEditor", "View", "Open Next Editor"),
     ("workbench.action.previousEditor", "View", "Open Previous Editor"),
     ("workbench.action.files.save", "File", "Save"),
+    ("workbench.action.files.saveAs", "File", "Save As..."),
+    ("workbench.action.files.saveAll", "File", "Save All"),
+    ("workbench.action.files.newUntitledFile", "File", "New Untitled Text File"),
+    ("workbench.action.files.openFile", "File", "Open File..."),
+    ("workbench.action.files.openFolder", "File", "Open Folder..."),
+    ("workbench.action.openRecent", "File", "Open Recent..."),
+    ("workbench.action.newWindow", "", "New Window"),
+    ("workbench.action.closeWindow", "", "Close Window"),
+    ("workbench.action.quit", "File", "Exit"),
     ("workbench.action.terminal.new", "Terminal", "Create New Terminal"),
     ("workbench.action.terminal.toggleTerminal", "Terminal", "Toggle Terminal"),
     ("workbench.action.terminal.kill", "Terminal", "Kill the Active Terminal Instance"),
@@ -265,6 +275,13 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
 /// Commands that still reach the workbench while the terminal has focus; every other key goes to the
 /// shell (VS Code's `terminal.integrated.commandsToSkipShell` defaults).
 const COMMANDS_TO_SKIP_SHELL: &[&str] = &[
+    "workbench.action.files.newUntitledFile",
+    "workbench.action.files.openFile",
+    "workbench.action.files.openFolder",
+    "workbench.action.files.saveAs",
+    "workbench.action.files.saveAll",
+    "workbench.action.newWindow",
+    "workbench.action.closeWindow",
     "workbench.action.quickOpen",
     "workbench.action.showCommands",
     "workbench.action.togglePanel",
@@ -297,6 +314,8 @@ pub enum QuickInputMode {
     Task,
     /// References / implementations list (VS Code's peek view).
     References,
+    /// File > Open Recent.
+    Recent,
 }
 
 pub struct SabiWorkbench {
@@ -313,6 +332,7 @@ pub struct SabiWorkbench {
     pub ext: extensions_view::ExtensionsState,
     /// Extension host (Phase 6): commands, status bar items, output, notifications from extensions.
     pub xh: exthost_view::ExtHostState,
+    pub files: files_view::FilesState,
     /// Extension language features, tree views, terminals and source control (Phase 6, Tiers 2–3).
     pub xf: exthost_features::FeatureState,
     /// Debugging (Phase 7): breakpoints, the active debug session, Debug Console, watches.
@@ -597,14 +617,24 @@ impl SabiWorkbench {
         let indexed_files = Vec::new();
 
         let mut tabs = Vec::new();
-        let candidates = if open_files.is_empty() {
+        // Files from the command line, else the editors this workspace had open last time, else a few
+        // likely entry points.
+        let session = open_files
+            .is_empty()
+            .then(|| sabicode_core::session::Session::load(&workspace_root))
+            .flatten()
+            .filter(|s| !s.tabs.is_empty());
+        files_view::remember_folder(workspace_root.clone());
+        let candidates = if !open_files.is_empty() {
+            open_files
+        } else if let Some(s) = &session {
+            s.tabs.iter().map(|t| t.path.clone()).collect()
+        } else {
             vec![
                 workspace_root.join("crates/sabicode/src/main.rs"),
                 workspace_root.join("Cargo.toml"),
                 workspace_root.join("README.md"),
             ]
-        } else {
-            open_files
         };
         for cand in candidates {
             if cand.exists() {
@@ -613,14 +643,17 @@ impl SabiWorkbench {
                 }
             }
         }
-        if tabs.is_empty() {
-            let lang = syntax_registry.detect_language("main.rs");
-            tabs.push(EditorTab::new_untitled(
-                "main.rs",
-                "fn main() {\n    println!(\"Open a folder to get started.\");\n}\n",
-                lang,
-            ));
+        let mut initial_active = 0;
+        if let Some(s) = &session {
+            for tab in &mut tabs {
+                if let Some(st) = s.tabs.iter().find(|st| Some(&st.path) == tab.file_path.as_ref()) {
+                    tab.reveal_line_column(st.line, st.column);
+                }
+            }
+            let active_path = s.tabs.get(s.active).map(|t| &t.path);
+            initial_active = tabs.iter().position(|t| t.file_path.as_ref() == active_path).unwrap_or(0);
         }
+        // Nothing to restore: the editor area shows the watermark (Open Folder, Open Recent, ...).
 
         // The Search viewlet starts empty, like VS Code (no workspace-wide search at startup).
         let initial_pattern = PatternInfo::new("");
@@ -716,6 +749,7 @@ impl SabiWorkbench {
                         wb.handle_lsp_events(lsp_events);
                     }
                     wb.lsp_sync_all();
+                    wb.files_session_tick();
                     if wb.refresh_requested {
                         wb.spawn_workspace_refresh(cx);
                     } else if wb.git_refresh_requested {
@@ -767,7 +801,7 @@ impl SabiWorkbench {
             panel_visible: true,
             active_panel_tab: PanelTab::Terminal,
             tabs,
-            active_tab_idx: 0,
+            active_tab_idx: initial_active,
             split_tabs: Vec::new(),
             active_split_tab_idx: 0,
             split_editor_active: false,
@@ -819,6 +853,7 @@ impl SabiWorkbench {
             deferred_command: None,
             ext: Default::default(),
             xh: Default::default(),
+            files: Default::default(),
             xf: Default::default(),
             dbg: Default::default(),
             tasks: Default::default(),
@@ -1815,6 +1850,8 @@ impl SabiWorkbench {
             self.lang_refs_filtered().len()
         } else if self.quick_input_mode == QuickInputMode::Task {
             self.tasks_filtered().len()
+        } else if self.quick_input_mode == QuickInputMode::Recent {
+            self.recent_count()
         } else if q.starts_with('>') {
             self.filtered_palette_commands().len()
         } else if q.starts_with('@') {
@@ -1851,6 +1888,10 @@ impl SabiWorkbench {
             if self.input_focus == InputFocus::QuickInput {
                 self.input_focus = InputFocus::Editor;
             }
+        }
+        // New / open / save / close: files_view.rs.
+        if self.files_command(id, cx) {
+            return;
         }
         match id {
             // Quick input
@@ -2147,6 +2188,10 @@ impl SabiWorkbench {
         }
         if self.quick_input_mode == QuickInputMode::Task {
             self.tasks_accept_pick();
+            return;
+        }
+        if self.quick_input_mode == QuickInputMode::Recent {
+            self.recent_accept();
             return;
         }
         if self.quick_input_mode == QuickInputMode::Extension {
@@ -3078,6 +3123,8 @@ impl SabiWorkbench {
                                     "workbench.action.showCommands",
                                 ),
                                 ("Go to File", "Ctrl+P", "workbench.action.quickOpen"),
+                                ("Open Folder", "Ctrl+K Ctrl+O", "workbench.action.files.openFolder"),
+                                ("Open Recent", "Ctrl+R", "workbench.action.openRecent"),
                                 ("Find in Files", "Ctrl+Shift+F", "workbench.action.findInFiles"),
                                 ("Toggle Panel", "Ctrl+J", "workbench.action.togglePanel"),
                             ]
@@ -3280,10 +3327,9 @@ impl SabiWorkbench {
                                                 cx.listener(move |this, _, _, cx| {
                                                     // Not also a click on the tab (it would select the closed index).
                                                     cx.stop_propagation();
-                                                    if group_idx == 0 {
-                                                        this.close_tab(idx);
-                                                    } else {
-                                                        this.close_split_tab(idx);
+                                                    let group = if group_idx == 0 { &this.tabs } else { &this.split_tabs };
+                                                    if let Some(id) = group.get(idx).map(|t| t.id) {
+                                                        this.files_request_close_tab(id, cx);
                                                     }
                                                     cx.notify();
                                                 }),
@@ -3928,6 +3974,8 @@ impl SabiWorkbench {
 
         let list_rows: Vec<gpui::Div> = if self.quick_input_mode == QuickInputMode::References {
             self.render_ref_rows(cx)
+        } else if self.quick_input_mode == QuickInputMode::Recent {
+            self.render_recent_rows(cx)
         } else if self.quick_input_mode == QuickInputMode::Task {
             self.tasks_filtered()
                 .into_iter()
@@ -4230,6 +4278,8 @@ impl SabiWorkbench {
                             })
                             .child(if query_str.is_empty() && self.quick_input_mode == QuickInputMode::Task {
                                 SharedString::from("Select the task to run").into_any_element()
+                            } else if query_str.is_empty() && self.quick_input_mode == QuickInputMode::Recent {
+                                SharedString::from("Open a recent folder (replaces this window) or file").into_any_element()
                             } else if query_str.is_empty() && self.quick_input_mode == QuickInputMode::References {
                                 SharedString::from(format!("{} — type to filter, Enter to open", self.lang.refs_title)).into_any_element()
                             } else if query_str.is_empty() {
@@ -5181,6 +5231,15 @@ impl Render for SabiWorkbench {
                                         .text_size(px(13.0))
                                         .text_color(title_fg)
                                         .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
+                                        .when(label == "File", |d| {
+                                            d.on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.files.menu_open = !this.files.menu_open;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })
                                         .child(label)
                                 }),
                             ),
@@ -5367,9 +5426,7 @@ impl Render for SabiWorkbench {
                                     .child(codicon(codicons::CHROME_CLOSE, 16.0))
                                     .on_mouse_up(
                                         MouseButton::Left,
-                                        cx.listener(|_, _, _, cx| {
-                                            cx.quit();
-                                        }),
+                                        cx.listener(|this, _, _, cx| this.files_close_window(cx)),
                                     ),
                             ),
                     ),
@@ -6265,6 +6322,7 @@ impl Render for SabiWorkbench {
             // 4. FLOATING QUICK INPUT MODAL (`Ctrl+P` / `Ctrl+Shift+P` / Command Center)
             // ====================================================================
             .children(quick_input_modal)
+            .children(self.render_file_menu(cx))
             .children(self.render_notifications(cx))
             .children(self.render_debug_toolbar(cx))
     }
@@ -6335,8 +6393,20 @@ pub fn run_workbench_app(workspace_root: PathBuf, startup: impl FnOnce() -> Star
             })
             .detach();
 
+            // Closing the last window (close button, Alt+F4, taskbar) ends SabiCode.
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
             window
                 .update(cx, |view, window, cx| {
+                    view.files.window = Some(window.window_handle());
+                    let workbench = cx.weak_entity();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        workbench.update(cx, |wb, cx| wb.files_should_close(cx)).unwrap_or(true)
+                    });
                     window.focus(&view.focus_handle(cx));
                     cx.activate(true);
                 })

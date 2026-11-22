@@ -62,6 +62,10 @@ fresh, empty profiles for both.
 diff in the gutter and the empty-editor watermark. TextMate highlighting for every language VS Code ships
 a grammar for, plus semantic highlighting from language servers.
 
+**Files and windows.** New, open and save files and folders through the system dialogs, Open Recent
+(`Ctrl+R`), several windows, and a confirmation before anything with unsaved changes closes. Each folder
+reopens with the editors it had, and SabiCode starts in the folder you used last.
+
 **Workbench.** Explorer with Seti file icons, Quick Open (`Ctrl+P`), the Command Palette
 (`Ctrl+Shift+P`), workspace search and replace, the Problems and Output panels, the Outline, and VS Code's
 keybindings, `settings.json` and `keybindings.json`.

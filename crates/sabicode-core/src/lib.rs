@@ -6,6 +6,7 @@ pub mod jsonc;
 pub mod keybinding;
 pub mod manifest;
 pub mod pipe;
+pub mod session;
 pub mod paths;
 pub mod variables;
 pub mod wake;

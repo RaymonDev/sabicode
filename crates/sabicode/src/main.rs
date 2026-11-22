@@ -105,7 +105,8 @@ fn attach_parent_console() {
 #[cfg(windows)]
 fn kill_children_on_exit() {
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -117,7 +118,9 @@ fn kill_children_on_exit() {
             return;
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // BREAKAWAY_OK: other SabiCode windows (File > New Window / Open Folder) are started outside the job
+        // so they outlive this one.
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         let ok = SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,
@@ -187,6 +190,8 @@ fn main() {
         .find(|p| !p.is_file())
         .cloned()
         .or_else(|| open_files.first().and_then(|f| f.parent()).map(Path::to_path_buf))
+        // No arguments: the folder used last (like VS Code reopening its last window).
+        .or_else(|| paths.is_empty().then(|| sabicode_core::session::Recent::load().last_folder().map(Path::to_path_buf)).flatten())
         .unwrap_or_else(default_workspace);
 
     if !headless_check {

@@ -1,0 +1,693 @@
+//! File and window lifecycle (VS Code's `fileActions.ts`, `workspaceActions.ts`, `windowActions.ts` and the
+//! dirty-editor confirmation of `editorClose` / `lifecycleService`):
+//! - New File, Open File..., Open Folder..., Open Recent, New Window, Save As..., Save All, Close Window,
+//!   Exit, and the File menu in the title bar.
+//! - "Do you want to save the changes...?" before an editor or the window closes with unsaved changes.
+//! - The workspace session (open editors, caret) saved as it changes and restored on the next start, and
+//!   the recent folders / files list (`sabicode_core::session`).
+//!
+//! Dialogs are the platform's (GPUI `prompt`, `prompt_for_paths`, `prompt_for_new_path`) and answer
+//! asynchronously, so editors are identified by `EditorTab::id`, not by index. A folder opens in a fresh
+//! SabiCode process (the current one exits when it replaces its own window), like VS Code reloading the
+//! window: every subsystem starts clean for the new workspace.
+
+use std::path::{Path, PathBuf};
+
+use gpui::{AnyWindowHandle, AppContext, Context, MouseButton, PathPromptOptions, PromptLevel, SharedString, div, prelude::*, px};
+use sabicode_core::session::{Recent, Session, SessionTab};
+use sabicode_editor::EditorTab;
+
+use crate::palette::{tc, tk};
+use crate::{InputFocus, QuickInputMode, SabiWorkbench, UI_FONT};
+
+/// Runs after the user answered a dialog (or right away when nothing needs asking).
+type Then = Box<dyn FnOnce(&mut SabiWorkbench, &mut Context<SabiWorkbench>)>;
+/// Like [`Then`], with whether every editor could be saved.
+type ThenSaved = Box<dyn FnOnce(&mut SabiWorkbench, bool, &mut Context<SabiWorkbench>)>;
+
+#[derive(Default)]
+pub struct FilesState {
+    /// The workbench window (for dialogs); set once the window exists.
+    pub window: Option<AnyWindowHandle>,
+    /// The window is closing for good (the dirty check passed or was answered).
+    pub closing: bool,
+    /// File menu in the title bar.
+    pub menu_open: bool,
+    /// File > Open Recent entries while the picker is open.
+    recent: Vec<RecentItem>,
+    /// Entry picked in Open Recent, opened by `sabicode.files.openRecentPick`.
+    pending_recent: Option<RecentItem>,
+    /// Next `Untitled-N` number.
+    untitled: usize,
+    /// Fingerprint of the last saved session (open editors + active one).
+    session_sig: u64,
+}
+
+#[derive(Clone)]
+struct RecentItem {
+    path: PathBuf,
+    folder: bool,
+}
+
+/// File menu entries (`None` = separator).
+const FILE_MENU: &[Option<(&str, &str)>] = &[
+    Some(("New File", "workbench.action.files.newUntitledFile")),
+    Some(("New Window", "workbench.action.newWindow")),
+    None,
+    Some(("Open File...", "workbench.action.files.openFile")),
+    Some(("Open Folder...", "workbench.action.files.openFolder")),
+    Some(("Open Recent...", "workbench.action.openRecent")),
+    None,
+    Some(("Save", "workbench.action.files.save")),
+    Some(("Save As...", "workbench.action.files.saveAs")),
+    Some(("Save All", "workbench.action.files.saveAll")),
+    None,
+    Some(("Close Editor", "workbench.action.closeActiveEditor")),
+    Some(("Close Window", "workbench.action.closeWindow")),
+    None,
+    Some(("Exit", "workbench.action.quit")),
+];
+
+impl SabiWorkbench {
+    // ----------------------------------------------------------------------------------------------
+    // Commands
+    // ----------------------------------------------------------------------------------------------
+
+    /// File commands; returns whether `cmd` was one of them.
+    pub(crate) fn files_command(&mut self, cmd: &str, cx: &mut Context<Self>) -> bool {
+        match cmd {
+            "workbench.action.files.newUntitledFile" => self.files_new_untitled(),
+            "workbench.action.files.openFile" => self.files_open_file(cx),
+            "workbench.action.files.openFolder" => self.files_pick_folder(false, cx),
+            "workbench.action.newWindow" => self.files_pick_folder(true, cx),
+            "workbench.action.openRecent" => self.files_open_recent(),
+            "sabicode.files.openRecentPick" => {
+                if let Some(item) = self.files.pending_recent.take() {
+                    if item.folder {
+                        self.files_open_folder(item.path, false, cx);
+                    } else {
+                        self.files_open_paths(vec![item.path]);
+                    }
+                }
+            }
+            "workbench.action.files.save" => self.files_save_active(cx),
+            "workbench.action.files.saveAs" => {
+                if let Some(id) = self.active_tab().map(|t| t.id) {
+                    self.files_save_as(id, cx, None);
+                }
+            }
+            "workbench.action.files.saveAll" => {
+                let ids = self.dirty_tab_ids();
+                self.files_save_tabs(ids, cx, Box::new(|_, _, _| {}));
+            }
+            "workbench.action.closeActiveEditor" => {
+                if let Some(id) = self.active_tab().map(|t| t.id) {
+                    self.files_request_close_tab(id, cx);
+                }
+            }
+            "workbench.action.closeWindow" | "workbench.action.quit" => self.files_close_window(cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Ctrl+S: saves the active editor, asking for a name when it is untitled.
+    fn files_save_active(&mut self, cx: &mut Context<Self>) {
+        match self.active_tab().map(|t| (t.id, t.file_path.is_none() && t.webview.is_none())) {
+            Some((id, true)) => self.files_save_as(id, cx, None),
+            Some(_) => self.save_active_tab(),
+            None => {}
+        }
+    }
+
+    fn files_new_untitled(&mut self) {
+        self.files.untitled += 1;
+        let language = self.syntax_registry.detect_language("untitled.txt");
+        let tab = EditorTab::new_untitled(format!("Untitled-{}", self.files.untitled), "", language);
+        if self.focused_group == 1 && self.split_editor_active {
+            self.split_tabs.push(tab);
+            self.active_split_tab_idx = self.split_tabs.len() - 1;
+        } else {
+            self.tabs.push(tab);
+            self.active_tab_idx = self.tabs.len() - 1;
+            self.focused_group = 0;
+        }
+        self.ext.details_active = false;
+        self.input_focus = InputFocus::Editor;
+    }
+
+    fn files_open_file(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Open".into()) };
+        self.pick_paths(options, cx, |wb, paths, _| wb.files_open_paths(paths));
+    }
+
+    fn files_open_paths(&mut self, paths: Vec<PathBuf>) {
+        for path in &paths {
+            self.open_or_focus_file(path);
+        }
+        self.input_focus = InputFocus::Editor;
+        remember_files(paths);
+    }
+
+    fn files_pick_folder(&mut self, new_window: bool, cx: &mut Context<Self>) {
+        let prompt = if new_window { "Open in New Window" } else { "Open Folder" };
+        let options = PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(prompt.into()) };
+        self.pick_paths(options, cx, move |wb, paths, cx| {
+            if let Some(folder) = paths.into_iter().next() {
+                wb.files_open_folder(folder, new_window, cx);
+            }
+        });
+    }
+
+    /// Opens `folder` in a new window, or in place of this one (after the unsaved-changes check).
+    fn files_open_folder(&mut self, folder: PathBuf, new_window: bool, cx: &mut Context<Self>) {
+        if new_window {
+            match spawn_window(&folder) {
+                Ok(()) => self.status_message = format!("Opening {} in a new window.", display_name(&folder)),
+                Err(e) => self.status_message = format!("Could not open a new window: {e}"),
+            }
+            return;
+        }
+        if same_path(&folder, &self.workspace_root) {
+            self.status_message = format!("{} is already open.", display_name(&folder));
+            return;
+        }
+        let dirty = self.dirty_tab_ids();
+        self.confirm_unsaved(
+            dirty,
+            cx,
+            Box::new(move |wb, cx| {
+                wb.files_save_session();
+                match spawn_window(&folder) {
+                    Ok(()) => {
+                        wb.files.closing = true;
+                        cx.quit();
+                    }
+                    Err(e) => wb.status_message = format!("Could not open {}: {e}", folder.display()),
+                }
+            }),
+        );
+    }
+
+    // ----------------------------------------------------------------------------------------------
+    // Open Recent
+    // ----------------------------------------------------------------------------------------------
+
+    fn files_open_recent(&mut self) {
+        let recent = Recent::load();
+        let folders = recent
+            .folders
+            .into_iter()
+            .filter(|p| p.is_dir() && !same_path(p, &self.workspace_root))
+            .map(|path| RecentItem { path, folder: true });
+        let files = recent.files.into_iter().filter(|p| p.is_file()).map(|path| RecentItem { path, folder: false });
+        self.files.recent = folders.chain(files).collect();
+        if self.files.recent.is_empty() {
+            self.status_message = "No recently opened folders or files.".into();
+            return;
+        }
+        self.quick_input_mode = QuickInputMode::Recent;
+        self.quick_input_query.clear();
+        self.quick_input_selected_idx = 0;
+        self.quick_input_open = true;
+        self.input_focus = InputFocus::QuickInput;
+    }
+
+    fn recent_filtered(&self) -> Vec<&RecentItem> {
+        let q = self.quick_input_query.trim().to_lowercase();
+        self.files
+            .recent
+            .iter()
+            .filter(|r| q.is_empty() || r.path.to_string_lossy().to_lowercase().contains(&q))
+            .collect()
+    }
+
+    pub(crate) fn recent_count(&self) -> usize {
+        self.recent_filtered().len()
+    }
+
+    /// Enter in Open Recent: the pick opens once the picker has closed.
+    pub(crate) fn recent_accept(&mut self) {
+        let picked = self.recent_filtered().get(self.quick_input_selected_idx).map(|r| (*r).clone());
+        self.quick_input_open = false;
+        self.quick_input_mode = QuickInputMode::Default;
+        self.quick_input_query.clear();
+        self.input_focus = InputFocus::Editor;
+        if picked.is_some() {
+            self.files.pending_recent = picked;
+            self.deferred_command = Some("sabicode.files.openRecentPick".into());
+        }
+    }
+
+    pub(crate) fn render_recent_rows(&self, cx: &mut Context<Self>) -> Vec<gpui::Div> {
+        let selected = self.quick_input_selected_idx;
+        let quick_bg = self.c("quickInput.background", 0x222222);
+        self.recent_filtered()
+            .into_iter()
+            .enumerate()
+            .take(14)
+            .map(|(idx, item)| {
+                let is_sel = idx == selected;
+                let name = display_name(&item.path);
+                let parent = item.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                div()
+                    .h(px(24.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .rounded(px(2.0))
+                    .bg(if is_sel { tc(0x04395E) } else { quick_bg })
+                    .text_color(if is_sel { tc(0xFFFFFF) } else { tc(0xCCCCCC) })
+                    .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(13.0))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.quick_input_selected_idx = idx;
+                            this.recent_accept();
+                            this.run_deferred_command(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(crate::codicon(if item.folder { crate::codicons::FOLDER } else { crate::codicons::FILE }, 14.0))
+                    .child(SharedString::from(name))
+                    .child(div().text_size(px(11.0)).text_color(tc(0x9D9D9D)).overflow_hidden().text_ellipsis().child(SharedString::from(parent)))
+            })
+            .collect()
+    }
+
+    // ----------------------------------------------------------------------------------------------
+    // Saving
+    // ----------------------------------------------------------------------------------------------
+
+    /// Save As: asks for a path, then writes the editor there (it becomes that file's editor).
+    pub(crate) fn files_save_as(&mut self, id: u64, cx: &mut Context<Self>, then: Option<ThenSaved>) {
+        let Some(tab) = self.tab_by_id(id) else { return };
+        let dir = tab
+            .file_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.workspace_root.clone());
+        let name = tab.title.clone();
+        let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let chosen = rx.await.ok().and_then(Result::ok).flatten();
+            let _ = this.update(cx, |wb, cx| {
+                let saved = chosen.is_some_and(|path| wb.save_tab_to(id, path));
+                if let Some(then) = then {
+                    then(wb, saved, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_tab_to(&mut self, id: u64, path: PathBuf) -> bool {
+        let registry = std::sync::Arc::clone(&self.syntax_registry);
+        let Some(tab) = self.tab_by_id_mut(id) else { return false };
+        let previous = tab.file_path.replace(path.clone());
+        let previous_title = std::mem::replace(&mut tab.title, display_name(&path));
+        match tab.save() {
+            Ok(true) => {
+                tab.language = registry.detect_language(&path);
+                tab.attach_syntax(&registry);
+            }
+            Ok(false) => return false,
+            Err(e) => {
+                tab.file_path = previous;
+                tab.title = previous_title;
+                self.status_message = format!("Could not save {}: {e}", path.display());
+                return false;
+            }
+        }
+        self.status_message = format!("Saved {}", display_name(&path));
+        self.lsp_sync_all();
+        self.refresh_tree();
+        self.refresh_git_state();
+        remember_files(vec![path]);
+        true
+    }
+
+    /// Saves editors `ids` in order, asking for a name for untitled ones; `then` learns whether all were
+    /// saved (a cancelled name dialog or a write error stops there).
+    fn files_save_tabs(&mut self, mut ids: Vec<u64>, cx: &mut Context<Self>, then: ThenSaved) {
+        while !ids.is_empty() {
+            let id = ids.remove(0);
+            let Some(tab) = self.tab_by_id(id) else { continue };
+            if tab.file_path.is_none() && tab.webview.is_none() {
+                self.files_save_as(
+                    id,
+                    cx,
+                    Some(Box::new(move |wb, saved, cx| {
+                        if saved {
+                            wb.files_save_tabs(ids, cx, then);
+                        } else {
+                            then(wb, false, cx);
+                        }
+                    })),
+                );
+                return;
+            }
+            if !self.save_tab_in_place(id) {
+                then(self, false, cx);
+                return;
+            }
+        }
+        then(self, true, cx);
+    }
+
+    /// Saves an editor that has a file (or is a custom editor) through the regular save path.
+    fn save_tab_in_place(&mut self, id: u64) -> bool {
+        let saved_active = (self.focused_group, self.active_tab_idx, self.active_split_tab_idx);
+        if !self.activate_tab_by_id(id) {
+            return true;
+        }
+        self.save_active_tab();
+        (self.focused_group, self.active_tab_idx, self.active_split_tab_idx) = saved_active;
+        !self.tab_by_id(id).is_some_and(EditorTab::is_dirty)
+    }
+
+    // ----------------------------------------------------------------------------------------------
+    // Closing editors and the window
+    // ----------------------------------------------------------------------------------------------
+
+    /// Closes an editor the user asked to close, offering to save unsaved changes first.
+    pub(crate) fn files_request_close_tab(&mut self, id: u64, cx: &mut Context<Self>) {
+        let dirty: Vec<u64> = self.tab_by_id(id).filter(|t| t.is_dirty()).map(|t| t.id).into_iter().collect();
+        self.confirm_unsaved(dirty, cx, Box::new(move |wb, _| wb.close_tab_by_id(id)));
+    }
+
+    /// The window's close button, Close Window and Exit.
+    pub(crate) fn files_close_window(&mut self, cx: &mut Context<Self>) {
+        if self.files_should_close(cx) {
+            self.files.closing = true;
+            cx.quit();
+        }
+    }
+
+    /// Whether the window may close now; with unsaved changes it asks first (and closes afterwards).
+    pub(crate) fn files_should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.files.closing {
+            return true;
+        }
+        self.files_save_session();
+        let dirty = self.dirty_tab_ids();
+        if dirty.is_empty() {
+            return true;
+        }
+        self.confirm_unsaved(
+            dirty,
+            cx,
+            Box::new(|wb, cx| {
+                wb.files.closing = true;
+                cx.quit();
+            }),
+        );
+        false
+    }
+
+    /// Runs `proceed` when `dirty` is empty; otherwise asks Save / Don't Save / Cancel first.
+    fn confirm_unsaved(&mut self, dirty: Vec<u64>, cx: &mut Context<Self>, proceed: Then) {
+        if dirty.is_empty() {
+            proceed(self, cx);
+            return;
+        }
+        let titles: Vec<String> = dirty.iter().filter_map(|id| self.tab_by_id(*id)).map(|t| t.title.clone()).collect();
+        let (message, detail, answers) = if titles.len() == 1 {
+            (
+                format!("Do you want to save the changes you made to {}?", titles[0]),
+                "Your changes will be lost if you don't save them.".to_string(),
+                ["Save", "Don't Save", "Cancel"],
+            )
+        } else {
+            (
+                format!("Do you want to save the changes to the following {} files?", titles.len()),
+                format!("{}\n\nYour changes will be lost if you don't save them.", titles.join("\n")),
+                ["Save All", "Don't Save", "Cancel"],
+            )
+        };
+        let Some(window) = self.files.window else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(rx) = cx.update_window(window, |_, window, cx| {
+                window.prompt(PromptLevel::Warning, &message, Some(&detail), &answers, cx)
+            }) else {
+                return;
+            };
+            let Ok(answer) = rx.await else { return };
+            let _ = this.update(cx, |wb, cx| {
+                match answer {
+                    0 => wb.files_save_tabs(
+                        dirty,
+                        cx,
+                        Box::new(move |wb, saved, cx| {
+                            if saved {
+                                proceed(wb, cx);
+                            }
+                        }),
+                    ),
+                    1 => proceed(wb, cx),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ----------------------------------------------------------------------------------------------
+    // Session
+    // ----------------------------------------------------------------------------------------------
+
+    /// The editors to remember for this workspace (file-backed text editors, both groups).
+    fn session_snapshot(&self) -> Session {
+        let mut tabs: Vec<SessionTab> = Vec::new();
+        for tab in self.tabs.iter().chain(self.split_tabs.iter()) {
+            let Some(path) = tab.file_path.clone() else { continue };
+            if tab.webview.is_some() || tabs.iter().any(|t| t.path == path) {
+                continue;
+            }
+            let rope = tab.buffer.rope();
+            let head = tab.primary_cursor().head.min(rope.len_chars());
+            let line = rope.char_to_line(head);
+            tabs.push(SessionTab { path, line, column: head - rope.line_to_char(line) });
+        }
+        let active_path = self.active_tab().and_then(|t| t.file_path.clone());
+        let active = active_path.and_then(|p| tabs.iter().position(|t| t.path == p)).unwrap_or(0);
+        Session { tabs, active }
+    }
+
+    pub(crate) fn files_save_session(&mut self) {
+        let session = self.session_snapshot();
+        self.files.session_sig = session_signature(&session);
+        session.save(&self.workspace_root);
+    }
+
+    /// Called by the background pump: writes the session when the set of editors or the active one changed.
+    pub(crate) fn files_session_tick(&mut self) {
+        let session = self.session_snapshot();
+        let sig = session_signature(&session);
+        if sig != self.files.session_sig {
+            self.files.session_sig = sig;
+            let root = self.workspace_root.clone();
+            std::thread::spawn(move || session.save(&root));
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------
+    // File menu
+    // ----------------------------------------------------------------------------------------------
+
+    pub(crate) fn render_file_menu(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if !self.files.menu_open {
+            return None;
+        }
+        let items = FILE_MENU.iter().map(|entry| match entry {
+            None => div().my(px(4.0)).h(px(1.0)).bg(tk("menu.separatorBackground", 0x454545)),
+            Some((label, cmd)) => {
+                let cmd = *cmd;
+                let shortcut = self.keybindings.label_for_command(cmd).unwrap_or_default();
+                div()
+                    .h(px(26.0))
+                    .px(px(12.0))
+                    .mx(px(4.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(24.0))
+                    .text_color(tk("menu.foreground", 0xCCCCCC))
+                    .hover(|s| s.bg(tk("menu.selectionBackground", 0x0078D4)).cursor_pointer())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.files.menu_open = false;
+                            this.execute_palette_command(cmd, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(SharedString::from(*label))
+                    .child(div().text_size(px(12.0)).text_color(tk("descriptionForeground", 0x9D9D9D)).child(SharedString::from(shortcut)))
+            }
+        });
+        Some(
+            // A full-window layer under the menu closes it on any click outside.
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.files.menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(crate::vscode_layout::TITLE_BAR_HEIGHT_PX - 2.0))
+                        .left(px(38.0))
+                        .min_w(px(260.0))
+                        .py(px(4.0))
+                        .font_family(UI_FONT)
+                        .text_size(px(13.0))
+                        .bg(tk("menu.background", 0x1F1F1F))
+                        .border_1()
+                        .border_color(tk("menu.border", 0x454545))
+                        .rounded(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(items),
+                ),
+        )
+    }
+
+    // ----------------------------------------------------------------------------------------------
+    // Editors by id
+    // ----------------------------------------------------------------------------------------------
+
+    pub(crate) fn dirty_tab_ids(&self) -> Vec<u64> {
+        self.tabs.iter().chain(self.split_tabs.iter()).filter(|t| t.is_dirty()).map(|t| t.id).collect()
+    }
+
+    fn tab_by_id(&self, id: u64) -> Option<&EditorTab> {
+        self.tabs.iter().chain(self.split_tabs.iter()).find(|t| t.id == id)
+    }
+
+    fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut EditorTab> {
+        self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).find(|t| t.id == id)
+    }
+
+    fn activate_tab_by_id(&mut self, id: u64) -> bool {
+        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+            self.focused_group = 0;
+            self.active_tab_idx = i;
+            return true;
+        }
+        if let Some(i) = self.split_tabs.iter().position(|t| t.id == id) {
+            self.focused_group = 1;
+            self.active_split_tab_idx = i;
+            return true;
+        }
+        false
+    }
+
+    fn close_tab_by_id(&mut self, id: u64) {
+        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+            self.close_tab(i);
+        } else if let Some(i) = self.split_tabs.iter().position(|t| t.id == id) {
+            self.close_split_tab(i);
+        }
+    }
+
+    /// Platform file / folder picker; `then` runs with the chosen paths (not when cancelled).
+    fn pick_paths(
+        &mut self,
+        options: PathPromptOptions,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+    ) {
+        let rx = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && !paths.is_empty()
+            {
+                let _ = this.update(cx, |wb, cx| {
+                    then(wb, paths, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+/// Starts another SabiCode process on `folder`. On Windows it leaves this process's job object, which
+/// would otherwise end it together with this window.
+fn spawn_window(folder: &Path) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(folder);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
+    }
+    cmd.spawn().map(|_| ())
+}
+
+fn remember_files(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut recent = Recent::load();
+        for p in paths.iter().rev() {
+            recent.add_file(p);
+        }
+        recent.save();
+    });
+}
+
+/// Records `folder` as the most recent workspace (off the UI thread).
+pub(crate) fn remember_folder(folder: PathBuf) {
+    std::thread::spawn(move || {
+        let mut recent = Recent::load();
+        recent.add_folder(&folder);
+        recent.save();
+    });
+}
+
+fn session_signature(session: &Session) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for t in &session.tabs {
+        t.path.hash(&mut h);
+    }
+    session.active.hash(&mut h);
+    h.finish()
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
+    } else {
+        a == b
+    }
+}

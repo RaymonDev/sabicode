@@ -388,6 +388,8 @@ fn map_offset(p: usize, edits: &[TextEdit]) -> usize {
 
 #[derive(Clone)]
 pub struct EditorTab {
+    /// Stable identity while the tab lives (indexes shift when tabs close; dialogs answer later).
+    pub id: u64,
     pub title: String,
     pub file_path: Option<PathBuf>,
     pub encoding: TextEncoding,
@@ -431,7 +433,9 @@ impl EditorTab {
         language: LanguageInfo,
         buffer: TextBuffer,
     ) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             title,
             file_path,
             encoding,

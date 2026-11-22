@@ -192,8 +192,20 @@ fn make_resource_item(
     }
 }
 
+/// `git`, without a console window on Windows (SabiCode has no console; each call would open one).
+fn git_command() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 fn git_output(workspace_root: &Path, args: &[&str]) -> Option<String> {
-    Command::new("git")
+    git_command()
         .args(args)
         .current_dir(workspace_root)
         .output()
@@ -203,7 +215,7 @@ fn git_output(workspace_root: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn run_git(workspace_root: &Path, args: &[&str]) -> Result<(), String> {
-    let out = Command::new("git")
+    let out = git_command()
         .args(args)
         .current_dir(workspace_root)
         .output()
@@ -359,7 +371,7 @@ pub fn git_commit(workspace_root: &Path, message: &str) -> Result<String, String
     if msg.is_empty() {
         return Err("Commit message cannot be empty".to_string());
     }
-    let out = Command::new("git")
+    let out = git_command()
         .args(["commit", "-m", msg])
         .current_dir(workspace_root)
         .output()
@@ -384,7 +396,7 @@ pub fn git_show_head_file(workspace_root: &Path, file_path: &Path) -> Option<Str
         .replace('\\', "/");
     // `HEAD:./path` is resolved relative to the cwd, so this also works when the workspace is a repo subfolder.
     let spec = format!("HEAD:./{rel}");
-    let out = Command::new("git")
+    let out = git_command()
         .args(["show", &spec])
         .current_dir(workspace_root)
         .output()

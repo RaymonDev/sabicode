@@ -3,9 +3,14 @@
 #   pwsh scripts/bench.ps1 [-Runs 5] [-Folder <workspace>] [-Code <path to Code.exe>]
 #
 # For each run: launch with a fresh, empty profile (scratch user-data and extensions dirs), measure the
-# time until the main process has a top-level window, wait -Settle seconds, then sum the working set and the
-# private bytes of the whole process tree (VS Code = main + GPU + renderer + extension host + utility
-# processes; working set double-counts shared DLL pages, private bytes do not). Reports medians.
+# time from the OS creating the main process until it has a visible top-level window, wait -Settle
+# seconds, then sum the working set and the private bytes of the whole process tree (VS Code = main + GPU +
+# renderer + extension host + utility processes; working set double-counts shared DLL pages, private
+# bytes do not). Reports medians.
+#
+# Both editors are started through cmd.exe, like a shortcut would start them. Antivirus software scans
+# unsigned executables started directly by PowerShell much more thoroughly (measured: +270 ms before
+# `main` for SabiCode with Bitdefender), which is not what users see when they open the app.
 # `cargo run -p xtask -- bench` measures SabiCode's own first-frame time from inside the process.
 
 param(
@@ -35,22 +40,39 @@ function Get-TreeIds([int]$rootId, [datetime]$since) {
     $ids
 }
 
-function Measure-App([string]$name, [scriptblock]$launch) {
+# Starts `$exe $arguments` through cmd.exe (detached, no console window).
+function Start-Detached([string]$exe, [string]$arguments) {
+    $psi = New-Object Diagnostics.ProcessStartInfo 'cmd.exe', "/c start `"`" `"$exe`" $arguments"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    [Diagnostics.Process]::Start($psi) | Out-Null
+}
+
+function Measure-App([string]$name, [string]$exe, [scriptblock]$launch) {
     $times = @(); $mems = @(); $privs = @(); $counts = @()
+    $procName = [IO.Path]::GetFileNameWithoutExtension($exe)
     for ($r = 1; $r -le $Runs; $r++) {
         $scratch = Join-Path ([IO.Path]::GetTempPath()) "sabibench-$name-$r"
         Remove-Item -Recurse -Force $scratch -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force $scratch | Out-Null
-        $since = (Get-Date).AddSeconds(-1)
+        $since = Get-Date
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $p = & $launch $scratch
+        & $launch $scratch
+        # The main process: the first one of this executable created by this launch (other instances, e.g.
+        # the VS Code this script may run in, started earlier).
+        $p = $null
+        while (-not $p -and $sw.ElapsedMilliseconds -lt 60000) {
+            $p = Get-Process -Name $procName -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -eq $exe -and $_.StartTime -ge $since } | Sort-Object StartTime | Select-Object -First 1
+            if (-not $p) { Start-Sleep -Milliseconds 2 }
+        }
         # Both apps' main process owns the top-level window (Electron's browser process / SabiCode itself).
         while ($sw.ElapsedMilliseconds -lt 60000) {
             $p.Refresh()
             if ($p.MainWindowHandle -ne 0) { break }
             Start-Sleep -Milliseconds 5
         }
-        $ms = $sw.ElapsedMilliseconds
+        $ms = [int]((Get-Date) - $p.StartTime).TotalMilliseconds
         Start-Sleep -Seconds $Settle
         $tree = Get-Process -Id (Get-TreeIds $p.Id $since) -ErrorAction SilentlyContinue
         $mb = ($tree | Measure-Object WorkingSet64 -Sum).Sum / 1MB
@@ -87,18 +109,20 @@ $inherited = Get-ChildItem Env: | Where-Object { $_.Name -match '^(ELECTRON_|VSC
 $inherited | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 
 $results = @()
-$results += Measure-App 'SabiCode' {
+$sabi = (Resolve-Path $sabi).Path
+$results += Measure-App 'SabiCode' $sabi {
     param($scratch)
     $env:SABICODE_USER_DATA_DIR = Join-Path $scratch 'data'
     $env:SABICODE_EXTENSIONS_DIR = Join-Path $scratch 'extensions'
-    try { Start-Process $sabi -ArgumentList "`"$Folder`"" -PassThru }
+    try { Start-Detached $sabi "`"$Folder`"" }
     finally { Remove-Item Env:SABICODE_USER_DATA_DIR, Env:SABICODE_EXTENSIONS_DIR }
 }
 if (Test-Path $Code) {
-    $results += Measure-App 'VS Code' {
+    $Code = (Resolve-Path $Code).Path
+    $results += Measure-App 'VS Code' $Code {
         param($scratch)
-        Start-Process $Code -ArgumentList '--new-window', '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes',
-            "--user-data-dir=`"$scratch\data`"", "--extensions-dir=`"$scratch\extensions`"", "`"$Folder`"" -PassThru
+        Start-Detached $Code ("--new-window --disable-workspace-trust --skip-welcome --skip-release-notes " +
+            "--user-data-dir=`"$scratch\data`" --extensions-dir=`"$scratch\extensions`" `"$Folder`"")
     }
 } else {
     Write-Host "VS Code not found at $Code (pass -Code); skipping the comparison"

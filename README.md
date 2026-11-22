@@ -81,10 +81,10 @@ fresh, empty profiles for both.
 
 | | SabiCode 0.1.0 | VS Code 1.147.0 | |
 | --- | ---: | ---: | :-: |
-| Time to window | **419 ms** | 478 ms | 1.1× faster |
-| Private memory, whole process tree | **205 MB** | 1,631 MB | 8.0× less |
-| Working set, whole process tree | **209 MB** | 2,184 MB | 10.4× less |
-| Processes | **4** | 11 | |
+| Time to window | **221 ms** | 460 ms | 2.1× faster |
+| Private memory, whole process tree | **204 MB** | 1,603 MB | 7.9× less |
+| Working set, whole process tree | **202 MB** | 2,190 MB | 10.8× less |
+| Processes | **3** | 11 | |
 | Installed size | **33 MB** | 1,165 MB | 35× smaller |
 | Download | **10.8 MB** zip | | |
 
@@ -94,7 +94,7 @@ xychart-beta
     title "Private memory after startup (MB, lower is better)"
     x-axis ["SabiCode", "VS Code"]
     y-axis "MB" 0 --> 1700
-    bar [205, 1631]
+    bar [204, 1603]
 ```
 
 <details>
@@ -104,12 +104,14 @@ xychart-beta
   1.147.0 (user setup).
 - Each editor is launched 7 times with fresh user-data and extensions folders, on the same workspace.
   Reported values are medians.
-- *Time to window* is measured from outside: from process start until the main process has a visible
-  top-level window. Memory is summed over the whole process tree 5 seconds later (VS Code: main, GPU,
-  renderer, extension host and utility processes).
-- Inside SabiCode the first frame is ready after about 250–300 ms. About 200 ms of that is spent creating
-  the GPU device and the window; everything the editor itself does before the first frame takes about
-  50 ms. An idle editor sleeps until something happens instead of polling.
+- Both editors are started the way a shortcut starts them (through the shell). *Time to window* is
+  measured from outside, from the moment Windows creates the process until it has a visible top-level
+  window. Memory is summed over the whole process tree 5 seconds later (VS Code: main, GPU, renderer,
+  extension host and utility processes; SabiCode: the editor and its integrated terminal's shell).
+- Inside SabiCode the window appears about 150 ms after `main` starts and the first frame is drawn about
+  20 ms later. Most of that time is the GPU device, the window and the system font collection; settings,
+  grammars and themes are read on another thread meanwhile. An idle editor sleeps until something
+  happens instead of polling.
 
 Run it yourself on Windows (VS Code must be installed):
 

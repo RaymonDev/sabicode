@@ -39,6 +39,34 @@ pub fn phase(name: &'static str) {
 /// Call first thing in `main`.
 pub fn mark_process_start() {
     let _ = PROCESS_START.set(Instant::now());
+    let _ = LOADER.set(time_since_process_creation());
+}
+
+static LOADER: OnceLock<Option<Duration>> = OnceLock::new();
+
+/// Time the OS spent between creating the process and `main` (image loading, DLL imports, CRT init).
+fn time_since_process_creation() -> Option<Duration> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: pseudo-handle of this process and valid out-pointers.
+        let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+        if ok == 0 {
+            return None;
+        }
+        // FILETIME: 100 ns ticks since 1601-01-01.
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        let created_unix = Duration::from_nanos(ticks.checked_sub(116_444_736_000_000_000)? * 100);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+        now.checked_sub(created_unix)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// Called from `render`; records the first frame only.
@@ -164,8 +192,9 @@ pub fn report() -> String {
         .lock()
         .map(|p| p.iter().map(|(n, d)| format!("{n}={} ", d.as_millis())).collect())
         .unwrap_or_default();
+    let loader = LOADER.get().copied().flatten().map(|d| format!("loader_ms={} ", d.as_millis())).unwrap_or_default();
     format!(
-        "{phases}first_frame_ms={} first_render_ms={} working_set_mb={}",
+        "{loader}{phases}first_frame_ms={} first_render_ms={} working_set_mb={}",
         first_frame().map(|d| d.as_millis().to_string()).unwrap_or_else(|| "?".into()),
         FIRST_RENDER.get().map(|d| d.as_millis().to_string()).unwrap_or_else(|| "?".into()),
         memory_bytes().map(|b| format!("{:.1}", b as f64 / 1_048_576.0)).unwrap_or_else(|| "?".into())

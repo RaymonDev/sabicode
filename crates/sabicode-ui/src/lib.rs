@@ -579,6 +579,8 @@ impl SabiWorkbench {
         config: Arc<ConfigurationService>,
         cx: &mut Context<Self>,
     ) -> Self {
+        // GPUI shows the window when it creates it, just before building this view.
+        perf::phase("window_shown");
         let mut expanded_dirs = HashSet::new();
         let crates_dir = workspace_root.join("crates");
         let sabicode_dir = crates_dir.join("sabicode");
@@ -6264,13 +6266,18 @@ impl Render for SabiWorkbench {
 }
 
 /// Launches the borderless native GPUI SabiCode Desktop Workbench window with official VS Code Codicon & Seti fonts.
-pub fn run_workbench_app(
-    workspace_root: PathBuf,
-    theme: VsCodeTheme,
-    seti_icons: SetiIconTheme,
-    syntax_registry: Arc<SyntaxRegistry>,
-    config: Arc<ConfigurationService>,
-) {
+/// What `main` prepares for the workbench: settings, the built-in languages and grammars, the color theme
+/// and the file icon theme.
+pub struct StartupData {
+    pub theme: VsCodeTheme,
+    pub seti_icons: SetiIconTheme,
+    pub syntax_registry: Arc<SyntaxRegistry>,
+    pub config: Arc<ConfigurationService>,
+}
+
+/// Runs the workbench. `startup` is called once GPUI's platform is up (creating it takes ~150 ms of GPU,
+/// window and font setup), so `main` can prepare the startup data on another thread meanwhile.
+pub fn run_workbench_app(workspace_root: PathBuf, startup: impl FnOnce() -> StartupData + 'static) {
     // Assets ship with SabiCode, not with the opened workspace: look next to the executable first
     // (packaged builds), then fall back to the source tree (`cargo run`).
     let assets_base = std::env::current_exe()
@@ -6289,6 +6296,8 @@ pub fn run_workbench_app(
             perf::phase("app");
             let _ = cx.text_system().add_fonts(fonts);
             perf::phase("fonts");
+            let StartupData { theme, seti_icons, syntax_registry, config } = startup();
+            perf::phase("startup_data");
 
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             let ws = workspace_root.clone();

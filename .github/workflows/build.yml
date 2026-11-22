@@ -37,7 +37,7 @@ jobs:
             os: ubuntu-24.04
             artifact: SabiCode-linux-x64
           - name: macOS arm64
-            os: macos-14
+            os: macos-latest
             artifact: SabiCode-macos-arm64
 
     steps:

@@ -21,6 +21,8 @@ members = [
     "xtask",
 ]
 default-members = ["crates/sabicode"]
+# Vendored third-party crates used through `[patch.crates-io]` (not workspace members).
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -63,3 +65,8 @@ sabicode-dap = { path = "crates/sabicode-dap" }
 sabicode-tasks = { path = "crates/sabicode-tasks" }
 sabicode-webview = { path = "crates/sabicode-webview" }
 sabicode-ui = { path = "crates/sabicode-ui" }
+
+# xattr 0.2.3 (pulled in by GPUI's HTTP client through zed-async-tar) reads `libc::ENOATTR`, which libc no
+# longer defines on Linux. The local copy maps it to ENODATA there; see third_party/xattr-0.2.3.
+[patch.crates-io]
+xattr = { path = "third_party/xattr-0.2.3" }

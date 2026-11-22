@@ -1,3 +1,7 @@
+// A GUI application on Windows: started from Explorer or the Start menu it must not open a console window
+// (creating one also cost ~300 ms before `main`). Debug builds keep the console for logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use sabicode_core::{ConfigTarget, ConfigurationService, paths};
 use sabicode_git::query_repository_state;
 use sabicode_lsp::LspIntelligenceEngine;
@@ -7,10 +11,79 @@ use sabicode_search::{
 use sabicode_syntax::SyntaxRegistry;
 use sabicode_terminal::TerminalService;
 use sabicode_theme::{DEFAULT_COLOR_THEME, SetiIconTheme, builtin_extensions_dir, load_color_theme, vscode_layout};
-use sabicode_ui::run_workbench_app;
+use sabicode_ui::{StartupData, run_workbench_app};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Loads settings, scans the built-in languages and grammars, and loads the color and file icon themes.
+/// Returns the startup data and the number of linked grammars.
+fn prepare(workspace_root: &Path) -> (StartupData, usize) {
+    let config = Arc::new(ConfigurationService::new());
+    for e in load_settings(&config, workspace_root) {
+        eprintln!("settings: {e}");
+    }
+    sabicode_ui::perf::phase("settings");
+    let mut syntax_reg = SyntaxRegistry::new();
+    let ext_dir = builtin_extensions_dir();
+    let linked_grammars = ext_dir
+        .as_deref()
+        .map(|d| syntax_reg.scan_vscode_extensions_dir(d))
+        .unwrap_or(0);
+    sabicode_ui::perf::phase("grammars");
+    let wanted_theme = config
+        .get_str("workbench.colorTheme")
+        .unwrap_or_else(|| DEFAULT_COLOR_THEME.into());
+    // The default theme is compiled in (same file); others are looked up among the built-in extensions.
+    let theme = if wanted_theme == DEFAULT_COLOR_THEME {
+        sabicode_theme::VsCodeTheme::sabicode_sumi()
+    } else {
+        load_color_theme(&wanted_theme)
+    };
+    sabicode_ui::perf::phase("theme");
+    let seti_icons = ext_dir
+        .as_deref()
+        .map(|d| d.join("theme-seti/icons/vs-seti-icon-theme.json"))
+        .and_then(|p| SetiIconTheme::load_from_file(p).ok())
+        .unwrap_or_default();
+    sabicode_ui::perf::phase("icons");
+    let startup = StartupData { theme, seti_icons, syntax_registry: Arc::new(syntax_reg), config };
+    (startup, linked_grammars)
+}
+
+/// GPUI's text system starts by building DirectWrite's system font collection (~65 ms in a fresh
+/// process), right after creating the Direct3D device (~50 ms). Building it first on a thread of its own
+/// overlaps the two. The factory is DirectWrite's process-wide shared one, which GPUI then gets with the
+/// collection already loaded, so this costs no extra memory.
+#[cfg(windows)]
+fn warm_directwrite() {
+    use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory5};
+    std::thread::spawn(|| {
+        // SAFETY: plain DirectWrite calls; the shared factory is thread-safe.
+        unsafe {
+            if let Ok(factory) = DWriteCreateFactory::<IDWriteFactory5>(DWRITE_FACTORY_TYPE_SHARED) {
+                let mut collection = None;
+                let _ = factory.GetSystemFontCollection(false, &mut collection, true);
+                // Keep the shared factory and its collection alive for GPUI, which uses the same objects.
+                std::mem::forget((factory, collection));
+            }
+        }
+    });
+}
+
+/// Console output (`--version`, `--check`, traces) goes to the terminal SabiCode was started from: a GUI
+/// application has no console of its own. Redirected output (`> file`, pipes) already works and is kept.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
+    // SAFETY: plain Win32 calls without pointers.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if out.is_null() || out == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
 
 /// Puts this process in a Job Object that kills every process in it when SabiCode exits, even when it
 /// crashes or is killed: the extension host, language servers, debug adapters, task and terminal
@@ -73,8 +146,18 @@ fn main() {
         // SAFETY: single-threaded at this point (before GPUI or any worker thread starts).
         unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
     }
+    #[cfg(windows)]
+    warm_directwrite();
     let args: Vec<String> = env::args().collect();
     let headless_check = args.iter().any(|a| a == "--check" || a == "--version");
+    #[cfg(windows)]
+    if headless_check
+        || ["SABICODE_BENCH", "SABICODE_PERF_TRACE", "SABICODE_LSP_TRACE", "SABICODE_EXTHOST_TRACE"]
+            .iter()
+            .any(|v| env::var_os(v).is_some())
+    {
+        attach_parent_console();
+    }
 
     let workspace_root = args
         .iter()
@@ -92,41 +175,19 @@ fn main() {
             }
         });
 
-    let config = Arc::new(ConfigurationService::new());
-    for e in load_settings(&config, &workspace_root) {
-        eprintln!("settings: {e}");
-    }
-    sabicode_ui::perf::phase("settings");
-    let mut syntax_reg = SyntaxRegistry::new();
-    let ext_dir = builtin_extensions_dir();
-    let linked_grammars = ext_dir
-        .as_deref()
-        .map(|d| syntax_reg.scan_vscode_extensions_dir(d))
-        .unwrap_or(0);
-
-    sabicode_ui::perf::phase("grammars");
-    let wanted_theme = config
-        .get_str("workbench.colorTheme")
-        .unwrap_or_else(|| DEFAULT_COLOR_THEME.into());
-    // The default theme is compiled in (same file); others are looked up among the built-in extensions.
-    let theme = if wanted_theme == DEFAULT_COLOR_THEME {
-        sabicode_theme::VsCodeTheme::sabicode_sumi()
-    } else {
-        load_color_theme(&wanted_theme)
-    };
-
-    sabicode_ui::perf::phase("theme");
-    let seti_icons = ext_dir
-        .as_deref()
-        .map(|d| d.join("theme-seti/icons/vs-seti-icon-theme.json"))
-        .and_then(|p| SetiIconTheme::load_from_file(p).ok())
-        .unwrap_or_default();
-
     if !headless_check {
-        sabicode_ui::perf::phase("icons");
-        run_workbench_app(workspace_root, theme, seti_icons, Arc::new(syntax_reg), config);
+        // Settings, grammars and themes are read on a worker thread while GPUI sets up the GPU, the
+        // window and fonts on this one; the workbench joins it once the platform is ready.
+        let root = workspace_root.clone();
+        let worker = std::thread::spawn(move || prepare(&root));
+        run_workbench_app(workspace_root, move || {
+            let (startup, _) = worker.join().expect("startup preparation panicked");
+            startup
+        });
         return;
     }
+    let (startup, linked_grammars) = prepare(&workspace_root);
+    let StartupData { theme, seti_icons: _, syntax_registry: _, config } = startup;
 
     // `--check`: headless smoke test of every subsystem (kept out of the normal startup path).
     let gallery_provider = config

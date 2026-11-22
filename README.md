@@ -5,10 +5,10 @@
   </picture>
 </p>
 
-<h3 align="center">An editor that ages well.</h3>
+<h3 align="center">Forged in Rust</h3>
 
 <p align="center">
-  A native code editor written in Rust.<br>
+  A port of Visual Studio Code to Rust.<br>
   The VS Code workbench and extensions you know, without Electron, telemetry or AI.
 </p>
 
@@ -35,10 +35,10 @@
 aesthetic that finds beauty in simple, honest things and in the patina that use leaves on them. A *sabi*
 object is not old: it has been used, and it is better for it.
 
-SabiCode is a rewrite of VS Code (Code - OSS 1.148.0) as a native application, built on
+SabiCode is a port of VS Code (Code - OSS 1.148.0) to Rust: its subsystems are translated from the VS Code
+sources into a native application built on
 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), the GPU-accelerated UI framework
-behind Zed. The workbench layout, the
-keybindings, the settings files, the color themes, the grammars and the extension API are the ones you
+behind Zed. The workbench layout, the keybindings, the settings files, the color themes, the grammars and the extension API are the ones you
 already know. What changes is what runs underneath:
 
 - **No Chromium.** The interface is drawn by the GPU from Rust. One process instead of a browser.
@@ -155,8 +155,10 @@ detected npm and Cargo tasks, with VS Code's problem matchers feeding the Proble
 
 ## Install
 
-Builds for every commit are produced by [GitHub Actions](https://github.com/RaymonDev/sabicode/actions/workflows/build.yml);
-tagged versions are published on the [Releases](https://github.com/RaymonDev/sabicode/releases) page.
+Numbered versions are published on the [Releases](https://github.com/RaymonDev/sabicode/releases) page.
+The latest build of `main` is always available as the
+[Nightly](https://github.com/RaymonDev/sabicode/releases/tag/nightly) pre-release, replaced on every push;
+it may be unstable.
 
 | Platform | Package |
 | --- | --- |

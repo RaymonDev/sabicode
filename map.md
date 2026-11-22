@@ -324,7 +324,7 @@ Benchmark pitfall: on this machine Bitdefender adds ~270 ms before `main` to uns
 ## 7. CI and packaging
 
 `.github/workflows/build.yml` runs on every push and pull request (matrix: `windows-latest`, `ubuntu-24.04`, `macos-latest` on Apple silicon):
-`bash scripts/fetch-extensions.sh` (VS Code's built-in extensions are not in this repo; the script fetches only `extensions/` of commit `20c481e4c47`, minus the 13 extensions the stripped reference removes) → `cargo run -p xtask -- dist` → upload `dist/*.zip` (the zip keeps Unix permissions; artifact archives do not). Windows also builds an MSI with WiX 5 (`continue-on-error`). Tags `v*` attach every package to a GitHub release.
+`bash scripts/fetch-extensions.sh` (VS Code's built-in extensions are not in this repo; the script fetches only `extensions/` of commit `20c481e4c47`, minus the 13 extensions the stripped reference removes) → `cargo run -p xtask -- dist` → upload `dist/*.zip` (the zip keeps Unix permissions; artifact archives do not). Windows also builds an MSI with WiX 5 (`continue-on-error`). Pushes to `main` recreate the `nightly` pre-release (tag moved to the commit, old assets removed, never marked latest); tags `v*` attach every package to a numbered GitHub release.
 
 Platform specifics:
 - GPUI features are per target in `crates/sabicode-ui/Cargo.toml`: Linux `x11` + `wayland` + `font-kit`, macOS `font-kit` (without them Linux has no platform and macOS no text system). Windows keeps only `windows-manifest`.

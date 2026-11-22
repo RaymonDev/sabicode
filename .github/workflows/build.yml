@@ -1,5 +1,6 @@
 # Builds SabiCode on every push for Windows, Linux and macOS, and uploads the packages as workflow
-# artifacts. Pushing a `v*` tag also publishes them as a GitHub release.
+# artifacts. Pushes to `main` replace the rolling "Nightly" pre-release (tag `nightly`) with the new
+# packages; pushing a `v*` tag publishes a numbered release.
 #
 # Each job: fetch VS Code's built-in extensions (grammars, themes, icons; not stored in this repo),
 # `cargo run -p xtask -- dist` (release build + portable package), upload the zip. Windows also builds an
@@ -111,3 +112,29 @@ jobs:
         with:
           files: packages/*
           generate_release_notes: true
+
+  nightly:
+    name: Publish nightly
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+
+      # Recreated on every push: the `nightly` tag moves to this commit and the old packages go away.
+      # Download links (`releases/download/nightly/<file>`) stay the same while the version does.
+      - name: Replace the nightly pre-release
+        run: |
+          notes="Latest build of main ($(date -u '+%Y-%m-%d %H:%M UTC'), commit ${GITHUB_SHA::7})."
+          notes="$notes Not a numbered release: it is replaced on every push and may be unstable."
+          gh release delete nightly --yes --cleanup-tag || true
+          gh release create nightly packages/* --target "$GITHUB_SHA" --prerelease --latest=false --title "Nightly" --notes "$notes"

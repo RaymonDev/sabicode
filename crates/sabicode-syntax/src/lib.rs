@@ -238,14 +238,22 @@ impl SyntaxRegistry {
 
     /// Scans `reference/vscode/extensions/` to link `.tmLanguage.json` files from the 77 built-in extensions.
     pub fn scan_vscode_extensions_dir(&mut self, extensions_dir: impl AsRef<Path>) -> usize {
-        let dir = extensions_dir.as_ref();
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = fs::read_dir(extensions_dir.as_ref()) else {
             return 0;
         };
+        let mut roots: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        roots.sort();
+        self.scan_extensions(roots, false)
+    }
+
+    /// Registers the `contributes.languages` / `contributes.grammars` of each extension folder in `roots`
+    /// (VS Code's `TMGrammarFactory` + `LanguagesRegistry`). With `override_existing` (user extensions,
+    /// scanned after the built-ins) a grammar replaces an already registered one for the same scope.
+    pub fn scan_extensions(&mut self, roots: impl IntoIterator<Item = PathBuf>, override_existing: bool) -> usize {
         let mut linked = 0;
 
-        for entry in entries.flatten() {
-            let pkg_path = entry.path().join("package.json");
+        for root in roots {
+            let pkg_path = root.join("package.json");
             let Ok(raw) = fs::read_to_string(&pkg_path) else {
                 continue;
             };
@@ -259,14 +267,18 @@ impl SyntaxRegistry {
             let mut grammar_for_lang: HashMap<String, (PathBuf, Option<String>)> = HashMap::new();
             for g in contrib.grammars {
                 let Some(rel_path) = g.path else { continue };
-                let full = entry.path().join(rel_path);
+                let full = root.join(rel_path);
                 if !full.exists() {
                     continue;
                 }
                 // Every grammar is registered by scope name, including embedded-only ones
                 // (e.g. `source.css` inside HTML, fenced code languages inside Markdown).
                 if let Some(scope) = &g.scope_name {
-                    self.grammars_mut().register(scope.clone(), full.clone());
+                    if override_existing {
+                        self.grammars_mut().register_override(scope.clone(), full.clone());
+                    } else {
+                        self.grammars_mut().register(scope.clone(), full.clone());
+                    }
                     if !g.inject_to.is_empty() {
                         self.grammars_mut().register_injection(scope, &g.inject_to);
                     }
@@ -286,7 +298,7 @@ impl SyntaxRegistry {
                 let line_comment = l
                     .configuration
                     .as_deref()
-                    .and_then(|rel| read_line_comment(&entry.path().join(rel)));
+                    .and_then(|rel| read_line_comment(&root.join(rel)));
                 if let Some(existing) = self.by_id.get_mut(&id) {
                     if gpath.is_some() {
                         existing.grammar_path = gpath.clone();
@@ -328,6 +340,13 @@ impl SyntaxRegistry {
             }
         }
         linked
+    }
+
+    /// All known language ids, sorted (`vscode.languages.getLanguages()`).
+    pub fn language_ids(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.by_id.keys().cloned().collect();
+        v.sort();
+        v
     }
 
     pub fn detect_language(&self, path: impl AsRef<Path>) -> LanguageInfo {
@@ -665,6 +684,12 @@ mod textmate_real_grammar_tests {
         assert!(scope_at(&lines, 0, "Title").contains("markup.heading"));
         let fenced = scope_at(&lines, 3, "x");
         assert!(fenced.contains("source.rust") || fenced.contains("meta.embedded"), "{fenced}");
+    }
+
+    #[test]
+    fn test_go_grammar_tokenizes() {
+        let lines = tokenize_all("source.go", "package main\n\nfunc main() {\n\tx := 1\n\tif x > 0 {\n\t\tprintln(x)\n\t}\n}\n");
+        assert!(scope_at(&lines, 2, "func").contains("keyword"), "{}", scope_at(&lines, 2, "func"));
     }
 
     #[test]

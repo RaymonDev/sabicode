@@ -17,3 +17,12 @@ sabicode-terminal.workspace = true
 sabicode-git.workspace = true
 sabicode-lsp.workspace = true
 serde_json.workspace = true
+sabicode-marketplace.workspace = true
+sabicode-exthost.workspace = true
+globset.workspace = true
+url.workspace = true
+sabicode-dap.workspace = true
+sabicode-tasks.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

@@ -1,0 +1,101 @@
+//! Mouse in the code editor (`reference/vscode/src/vs/editor/browser/controller/mouseHandler.ts`):
+//! click places the caret, Shift+click extends the selection, drag selects, double-click selects a word,
+//! triple-click selects the line. Columns are hit-tested against the monospace grid with tabs expanded.
+
+use super::*;
+use sabicode_editor::{Cursor, char_column_at_visual};
+
+impl SabiWorkbench {
+    /// Window-x where the code text of editor group `group_idx` starts.
+    fn editor_code_left(&self, group_idx: usize, window: &Window) -> f32 {
+        let mut left = 1.0 + vscode_layout::ACTIVITY_BAR_WIDTH_PX;
+        if self.sidebar_visible {
+            left += vscode_layout::DEFAULT_SIDEBAR_WIDTH_PX + 1.0;
+        }
+        if group_idx == 1 {
+            let editor_w = f32::from(window.viewport_size().width) - left;
+            left += editor_w / 2.0 + 1.0;
+        }
+        left + vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX
+    }
+
+    /// Char index under the mouse on `line_idx` of the focused group's active editor.
+    fn editor_hit_test(&mut self, group_idx: usize, line_idx: usize, x: f32, window: &Window) -> Option<usize> {
+        let left = self.editor_code_left(group_idx, window);
+        let tab = self.active_tab()?;
+        let rope = tab.buffer.rope();
+        let line_idx = line_idx.min(rope.len_lines().saturating_sub(1));
+        let line = rope.line(line_idx).to_string();
+        let line = line.trim_end_matches(['\r', '\n']);
+        let vcol = ((x - left) / EDITOR_CHAR_WIDTH_PX).max(0.0);
+        let col = char_column_at_visual(line, vcol, tab.tab_size);
+        Some(rope.line_to_char(line_idx) + col)
+    }
+
+    pub(crate) fn editor_mouse_down(
+        &mut self,
+        group_idx: usize,
+        line_idx: usize,
+        ev: &gpui::MouseDownEvent,
+        window: &Window,
+    ) {
+        self.focused_group = group_idx;
+        self.input_focus = InputFocus::Editor;
+        self.suggest_open = false;
+        self.hover_info = None;
+        let Some(pos) = self.editor_hit_test(group_idx, line_idx, f32::from(ev.position.x), window) else {
+            return;
+        };
+        let clicks = ev.click_count;
+        let Some(tab) = self.active_tab_mut() else { return };
+        tab.break_undo_group();
+        let rope = tab.buffer.rope();
+        if clicks >= 3 {
+            // Triple click: the whole line, including its line break.
+            let line = rope.char_to_line(pos);
+            let start = rope.line_to_char(line);
+            let end = if line + 1 < rope.len_lines() { rope.line_to_char(line + 1) } else { rope.len_chars() };
+            tab.cursors = vec![Cursor { anchor: start, head: end }];
+        } else if clicks == 2 {
+            // Double click: the word under the mouse (`getWordAtPosition`).
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let line = rope.char_to_line(pos);
+            let (ls, le) = (rope.line_to_char(line), rope.line_to_char(line) + tab.buffer.line_content_len_chars(line));
+            let mut s = pos;
+            while s > ls && is_word(rope.char(s - 1)) {
+                s -= 1;
+            }
+            let mut e = pos;
+            while e < le && is_word(rope.char(e)) {
+                e += 1;
+            }
+            tab.cursors = vec![Cursor { anchor: s, head: e }];
+        } else if ev.modifiers.shift {
+            let anchor = tab.primary_cursor().anchor;
+            tab.cursors = vec![Cursor { anchor, head: pos }];
+        } else if ev.modifiers.alt {
+            // Alt+click adds a cursor (`editor.multiCursorModifier: alt`).
+            tab.cursors.push(Cursor::new(pos));
+        } else {
+            tab.cursors = vec![Cursor::new(pos)];
+        }
+        self.editor_dragging = clicks == 1 && !ev.modifiers.alt;
+    }
+
+    pub(crate) fn editor_mouse_drag(&mut self, group_idx: usize, line_idx: usize, ev: &gpui::MouseMoveEvent, window: &Window) -> bool {
+        if !self.editor_dragging || ev.pressed_button != Some(MouseButton::Left) {
+            self.editor_dragging = false;
+            return false;
+        }
+        let Some(pos) = self.editor_hit_test(group_idx, line_idx, f32::from(ev.position.x), window) else {
+            return false;
+        };
+        let Some(tab) = self.active_tab_mut() else { return false };
+        let anchor = tab.primary_cursor().anchor;
+        if tab.primary_cursor().head == pos {
+            return false;
+        }
+        tab.cursors = vec![Cursor { anchor, head: pos }];
+        true
+    }
+}

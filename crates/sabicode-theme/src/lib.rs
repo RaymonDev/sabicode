@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Exact VS Code Desktop Workbench pixel dimensions (`src/vs/workbench/browser/layout.ts`)
+pub mod codicon_names;
+pub use codicon_names::codicon_by_name;
+
 pub mod vscode_layout {
     pub const TITLE_BAR_HEIGHT_PX: f32 = 35.0;
     pub const WINDOW_CONTROL_WIDTH_PX: f32 = 46.0;
@@ -70,6 +73,9 @@ pub mod codicons {
     pub const CHROME_RESTORE: &str = "\u{eabb}";
     pub const CLEAR_ALL: &str = "\u{eabf}";
     pub const CLOUD_UPLOAD: &str = "\u{eac3}";
+    pub const CLOUD_DOWNLOAD: &str = "\u{eac2}";
+    pub const STAR_FULL: &str = "\u{eb59}";
+    pub const VERIFIED_FILLED: &str = "\u{ebe9}";
     pub const CODE: &str = "\u{eac4}";
     pub const COLLAPSE_ALL: &str = "\u{eac5}";
     pub const DASH: &str = "\u{eacc}";
@@ -642,13 +648,18 @@ pub fn builtin_extensions_dir() -> Option<PathBuf> {
 
 /// Every color theme contributed by the extensions in `ext_dir` (`theme-defaults`, `theme-monokai`, ...).
 pub fn list_color_themes(ext_dir: &Path) -> Vec<ColorThemeContribution> {
-    let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(ext_dir) else {
-        return out;
+        return Vec::new();
     };
     let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     dirs.sort();
-    for dir in dirs {
+    list_color_themes_in(&dirs)
+}
+
+/// Color themes contributed by each extension folder in `roots` (built-ins and installed user extensions).
+pub fn list_color_themes_in(roots: &[PathBuf]) -> Vec<ColorThemeContribution> {
+    let mut out = Vec::new();
+    for dir in roots {
         let Ok(raw) = fs::read_to_string(dir.join("package.json")) else {
             continue;
         };
@@ -695,7 +706,11 @@ pub fn list_color_themes(ext_dir: &Path) -> Vec<ColorThemeContribution> {
 /// Finds the theme a `workbench.colorTheme` value names: by id or label, also accepting the
 /// `Default ` prefix older VS Code versions used (`Default Dark Modern` -> `Dark Modern`).
 pub fn find_color_theme(ext_dir: &Path, wanted: &str) -> Option<ColorThemeContribution> {
-    let themes = list_color_themes(ext_dir);
+    find_theme_in(&list_color_themes(ext_dir), wanted)
+}
+
+/// Finds a `workbench.colorTheme` value among `themes` (by id or label, accepting the old `Default ` prefix).
+pub fn find_theme_in(themes: &[ColorThemeContribution], wanted: &str) -> Option<ColorThemeContribution> {
     let wanted = wanted.trim();
     let stripped = wanted.strip_prefix("Default ").unwrap_or(wanted);
     [wanted, stripped].into_iter().find_map(|w| {

@@ -1,0 +1,68 @@
+{
+	"name": "hello-ext",
+	"publisher": "sabicode-test",
+	"displayName": "Hello Test Extension",
+	"version": "0.0.1",
+	"engines": {
+		"vscode": "^1.80.0"
+	},
+	"main": "./extension.js",
+	"activationEvents": [
+		"*"
+	],
+	"contributes": {
+		"commands": [
+			{
+				"command": "hello.say",
+				"title": "Say Hello",
+				"category": "Hello"
+			},
+			{
+				"command": "hello.upper",
+				"title": "Uppercase Selection",
+				"category": "Hello"
+			},
+			{
+				"command": "hello.builtin",
+				"title": "Toggle Sidebar via Extension",
+				"category": "Hello"
+			},
+			{
+				"command": "hello.term",
+				"title": "Open Hello Terminal",
+				"category": "Hello"
+			}
+		],
+		"configuration": {
+			"properties": {
+				"hello.greeting": {
+					"type": "string",
+					"default": "Hi"
+				}
+			}
+		},
+		"views": {
+			"explorer": [
+				{
+					"id": "helloTree",
+					"name": "Hello Tree"
+				}
+			],
+			"hello-container": [
+				{
+					"id": "helloTree2",
+					"name": "Hello Items"
+				}
+			]
+		},
+		"viewsContainers": {
+			"activitybar": [
+				{
+					"id": "hello-container",
+					"title": "Hello",
+					"icon": "$(smiley)"
+				}
+			]
+		}
+	}
+}

@@ -8,3 +8,4 @@ license.workspace = true
 encoding_rs.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+notify = { version = "8", default-features = false }

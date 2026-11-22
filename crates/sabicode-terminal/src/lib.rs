@@ -113,6 +113,75 @@ impl ShellProfile {
     }
 }
 
+/// Terminal output → plain lines for problem matching, like VS Code's task `LineDecoder` (lines end at
+/// `\r\n`, `\r` or `\n`) + `removeAnsiEscapeCodes`. ConPTY repaints with cursor-positioning sequences
+/// instead of newlines, so `CSI … H` / `f` / `E` also end a line.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    let newline = |out: &mut String| {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    };
+    while let Some(c) = it.next() {
+        match c {
+            '\x1b' => match it.next() {
+                Some('[') => {
+                    for n in it.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            if matches!(n, 'H' | 'f' | 'E') {
+                                newline(&mut out);
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(n) = it.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' && it.peek() == Some(&'\\') {
+                            it.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\r' => {
+                if it.peek() != Some(&'\n') {
+                    newline(&mut out);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::strip_ansi;
+
+    #[test]
+    fn test_progress_bar_and_cursor_moves_end_lines() {
+        let raw = "    Building [      ] 0/1: x(bin)\r\x1b[Kerror[E0425]: oops\r\n --> src\\main.rs:3:25\r\n  not found\x1b[19;1HFor more\x1b[31m!\x1b[0m\n";
+        assert_eq!(strip_ansi(raw), "    Building [      ] 0/1: x(bin)\nerror[E0425]: oops\n --> src\\main.rs:3:25\n  not found\nFor more!\n");
+    }
+}
+
+/// Launch options of an extension-created terminal (`TerminalOptions`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomLaunch {
+    pub name: Option<String>,
+    /// `shellPath`; `None` = the default shell.
+    pub program: Option<String>,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSpan {
     pub text: String,
@@ -429,6 +498,10 @@ pub struct TerminalSession {
     pub exit_code: Option<u32>,
     /// Error shown instead of a terminal when the shell could not be started.
     pub spawn_error: Option<String>,
+    /// Custom program / name / env for extension-created terminals.
+    launch: Option<CustomLaunch>,
+    /// Plain-text copy of the output (ANSI stripped) for task problem matchers; `None` = not captured.
+    pub capture: Option<String>,
 }
 
 impl TerminalSession {
@@ -437,6 +510,12 @@ impl TerminalSession {
     }
 
     pub fn with_size(id: usize, profile: ShellProfile, cwd: PathBuf, rows: u16, cols: u16) -> Self {
+        Self::with_launch(id, profile, cwd, rows, cols, None)
+    }
+
+    /// Like [`Self::with_size`], optionally running a specific program (`vscode.window.createTerminal`
+    /// with `shellPath` / `shellArgs` / `env`) instead of the profile's shell.
+    pub fn with_launch(id: usize, profile: ShellProfile, cwd: PathBuf, rows: u16, cols: u16, launch: Option<CustomLaunch>) -> Self {
         let rows = rows.max(2);
         let cols = cols.max(10);
         let mut session = Self {
@@ -455,7 +534,12 @@ impl TerminalSession {
             cols,
             exit_code: None,
             spawn_error: None,
+            launch,
+            capture: None,
         };
+        if let Some(name) = session.launch.as_ref().and_then(|l| l.name.clone()) {
+            session.title = name;
+        }
         if let Err(e) = session.spawn() {
             session.spawn_error = Some(e.to_string());
             let msg = format!("\x1b[31mThe terminal process failed to launch: {e}\x1b[0m\r\n");
@@ -480,7 +564,19 @@ impl TerminalSession {
                 pixel_height: 0,
             })
             .map_err(anyhow_like::err)?;
-        let mut cmd = self.profile.command();
+        let mut cmd = match self.launch.as_ref().and_then(|l| l.program.as_ref().map(|p| (p, &l.args))) {
+            Some((program, args)) => {
+                let mut c = CommandBuilder::new(program);
+                c.args(args);
+                c
+            }
+            None => self.profile.command(),
+        };
+        if let Some(l) = &self.launch {
+            for (k, v) in &l.env {
+                cmd.env(k, v);
+            }
+        }
         cmd.cwd(&self.cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -512,6 +608,12 @@ impl TerminalSession {
             output: Mutex::new(rx),
         });
         Ok(())
+    }
+
+    /// Writes text to the screen only (not to the process), e.g. VS Code's
+    /// "Terminal will be reused by tasks, press any key to close it." after a task.
+    pub fn print_local(&mut self, text: &str) {
+        self.parser.process(text.replace('\n', "\r\n").as_bytes());
     }
 
     pub fn is_running(&self) -> bool {
@@ -636,14 +738,20 @@ impl TerminalSession {
         let changed = !chunks.is_empty() || exited_now;
         let keep_scroll = self.parser.screen().scrollback();
         for c in chunks {
+            if let Some(cap) = &mut self.capture {
+                cap.push_str(&strip_ansi(&String::from_utf8_lossy(&c)));
+            }
             self.parser.process(&c);
         }
         let replies = std::mem::take(&mut self.parser.callbacks_mut().replies);
         if !replies.is_empty() {
             self.write_raw(&replies);
         }
+        // A name given by an extension (`createTerminal({ name })`) is kept, like VS Code's fixed titles.
+        let fixed_name = self.launch.as_ref().is_some_and(|l| l.name.is_some());
         if let Some(t) = self.parser.callbacks_mut().title.take()
             && !t.trim().is_empty()
+            && !fixed_name
         {
             self.title = t;
         }
@@ -714,6 +822,22 @@ impl TerminalService {
             rows: 10,
             cols: 120,
         }
+    }
+
+    /// Creates a terminal with a custom name / program (extension terminals). Returns its index.
+    pub fn create_custom_terminal(&mut self, launch: CustomLaunch, cwd: PathBuf) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sessions.push(TerminalSession::with_launch(
+            id,
+            ShellProfile::default_for_os(),
+            cwd,
+            self.rows,
+            self.cols,
+            Some(launch),
+        ));
+        self.active_idx = self.sessions.len() - 1;
+        self.active_idx
     }
 
     pub fn create_terminal(&mut self, profile: ShellProfile, cwd: PathBuf) -> usize {

@@ -90,6 +90,26 @@ pub struct Squiggle {
     pub color: Rgba,
 }
 
+/// Visual column of char column `char_col` in `line` (tabs expand to the next multiple of `tab_size`).
+pub fn visual_column(line: &str, char_col: usize, tab_size: usize) -> usize {
+    let tab_size = tab_size.max(1);
+    line.chars().take(char_col).fold(0, |v, c| if c == '\t' { v + tab_size - v % tab_size } else { v + 1 })
+}
+
+/// Char column whose cell contains visual column `vcol` (clicks land on the nearest char boundary).
+pub fn char_column_at_visual(line: &str, vcol: f32, tab_size: usize) -> usize {
+    let tab_size = tab_size.max(1);
+    let mut v = 0usize;
+    for (i, c) in line.chars().enumerate() {
+        let w = if c == '\t' { tab_size - v % tab_size } else { 1 };
+        if vcol < v as f32 + w as f32 / 2.0 {
+            return i;
+        }
+        v += w;
+    }
+    line.chars().count()
+}
+
 /// Line-local char column of a UTF-16 column in `line`.
 fn utf16_col_to_char(line: &str, col16: usize) -> usize {
     let mut units = 0;
@@ -108,7 +128,11 @@ fn build_segments(
     carets: &[usize],
     selections: &[Range<usize>],
     squiggles: &[(Range<usize>, Rgba)],
+    tab_size: usize,
 ) -> Vec<LineSegment> {
+    let tab_size = tab_size.max(1);
+    // Visual column, for expanding `	` to the next tab stop.
+    let mut vcol = 0usize;
     let mut cuts: Vec<usize> = carets.to_vec();
     for r in selections {
         cuts.extend([r.start, r.end]);
@@ -129,8 +153,19 @@ fn build_segments(
         for piece_end in inner.chain(std::iter::once(end)) {
             if piece_end > piece_start {
                 let a = piece_start;
+                let mut text = String::with_capacity(piece_end - a);
+                for &ch in &chars[a - start..piece_end - start] {
+                    if ch == '\t' {
+                        let n = tab_size - vcol % tab_size;
+                        text.extend(std::iter::repeat_n(' ', n));
+                        vcol += n;
+                    } else {
+                        text.push(ch);
+                        vcol += 1;
+                    }
+                }
                 out.push(LineSegment {
-                    text: chars[a - start..piece_end - start].iter().collect(),
+                    text,
                     color: span.color,
                     italic: span.italic,
                     bold: span.bold,
@@ -187,6 +222,43 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// `EditOperationType` of `reference/vscode/src/vs/editor/common/cursor/cursorTypeEditOperations.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    TypingOther,
+    TypingFirstSpace,
+    TypingConsecutiveSpace,
+    DeletingLeft,
+    DeletingRight,
+}
+
+impl EditKind {
+    fn is_typing(self) -> bool {
+        matches!(self, Self::TypingOther | Self::TypingFirstSpace | Self::TypingConsecutiveSpace)
+    }
+
+    /// `normalizeOperationType`: both space kinds count as "space".
+    fn normalized(self) -> u8 {
+        match self {
+            Self::TypingFirstSpace | Self::TypingConsecutiveSpace => 0,
+            Self::TypingOther => 1,
+            Self::DeletingLeft => 2,
+            Self::DeletingRight => 3,
+        }
+    }
+}
+
+/// `shouldPushStackElementBetween`: whether an undo stop separates two consecutive operations.
+fn should_push_stack_element_between(prev: EditKind, cur: EditKind) -> bool {
+    if prev.is_typing() && !cur.is_typing() {
+        return true;
+    }
+    if prev == EditKind::TypingFirstSpace {
+        return false;
+    }
+    prev.normalized() != cur.normalized()
+}
+
 /// Maps a char offset in the pre-edit document to the post-edit document.
 /// `edits` must be sorted by start, non-overlapping, and expressed against the pre-edit document.
 /// An insertion exactly at `p` pushes `p` after the inserted text.
@@ -228,6 +300,13 @@ pub struct EditorTab {
     syntax: Option<(Arc<GrammarRegistry>, String)>,
     token_cache: RefCell<Option<TokenizationCache>>,
     tokenization_pending: Cell<bool>,
+    /// Kind of the edit about to be applied (set by typing / deleting, consumed by `apply_cursor_edits`).
+    next_edit_kind: Option<EditKind>,
+    /// Kind, buffer version and cursors right after the last typing edit: the next edit of a compatible
+    /// kind joins its undo transaction if nothing changed in between (no cursor move, no other edit).
+    last_edit: Option<(EditKind, u64, Vec<Cursor>)>,
+    /// `editor.tabSize`: tabs render up to the next multiple of it.
+    pub tab_size: usize,
 }
 
 impl EditorTab {
@@ -256,6 +335,9 @@ impl EditorTab {
             syntax: None,
             token_cache: RefCell::new(None),
             tokenization_pending: Cell::new(false),
+            next_edit_kind: None,
+            last_edit: None,
+            tab_size: 4,
         }
     }
 
@@ -387,6 +469,13 @@ impl EditorTab {
     /// Applies one edit per cursor as a single undoable transaction and maps every cursor through it.
     /// When `collapse` is set, each cursor ends up as a caret after its own edit.
     fn apply_cursor_edits(&mut self, edits: Vec<TextEdit>, collapse: bool) {
+        let kind = self.next_edit_kind.take();
+        let merge = match (kind, &self.last_edit) {
+            (Some(k), Some((pk, version, cursors))) => {
+                *version == self.buffer.version() && *cursors == self.cursors && !should_push_stack_element_between(*pk, k)
+            }
+            _ => false,
+        };
         let mut sorted = edits;
         sorted.sort_by_key(|e| e.range.start);
         // Drop overlapping edits (can only happen with overlapping cursors, which dedup prevents).
@@ -405,7 +494,7 @@ impl EditorTab {
                 Cursor { head, anchor }
             };
         }
-        self.buffer.apply_edits(non_overlapping);
+        self.buffer.apply_edits_with_undo(non_overlapping, merge);
         let max = self.buffer.len_chars();
         for c in &mut self.cursors {
             c.head = c.head.min(max);
@@ -413,6 +502,7 @@ impl EditorTab {
         }
         self.dedup_cursors();
         self.ensure_primary_cursor_visible();
+        self.last_edit = kind.map(|k| (k, self.buffer.version(), self.cursors.clone()));
     }
 
     /// Converts an LSP position (`line`, UTF-16 column) to a char index.
@@ -522,6 +612,17 @@ impl EditorTab {
     /// Inserts text at all active cursors (replacing selections) as a single undoable transaction.
     pub fn insert_text(&mut self, text: &str) {
         self.dedup_cursors();
+        // `getTypingOperation`: single typed characters group into one undo step.
+        let all_empty = self.cursors.iter().all(Cursor::is_empty);
+        let prev = self.last_edit.as_ref().map(|(k, ..)| *k);
+        self.next_edit_kind = match text {
+            " " if all_empty => Some(match prev {
+                Some(EditKind::TypingFirstSpace | EditKind::TypingConsecutiveSpace) => EditKind::TypingConsecutiveSpace,
+                _ => EditKind::TypingFirstSpace,
+            }),
+            t if all_empty && t.chars().count() == 1 && !t.contains(['\n', '\r']) => Some(EditKind::TypingOther),
+            _ => None,
+        };
         let edits = self
             .cursors
             .iter()
@@ -556,6 +657,7 @@ impl EditorTab {
 
     pub fn backspace(&mut self) {
         self.dedup_cursors();
+        self.next_edit_kind = self.cursors.iter().all(Cursor::is_empty).then_some(EditKind::DeletingLeft);
         let edits = self
             .cursors
             .iter()
@@ -681,6 +783,11 @@ impl EditorTab {
         self.apply_cursor_edits(edits, false);
     }
 
+    /// Cursor moves end the current typing undo group (VS Code pushes an undo stop on cursor change).
+    pub fn break_undo_group(&mut self) {
+        self.last_edit = None;
+    }
+
     /// Undo (`Ctrl+Z`), placing a single caret at the restored location.
     pub fn undo(&mut self) -> bool {
         match self.buffer.undo() {
@@ -747,6 +854,7 @@ impl EditorTab {
     }
 
     pub fn move_left(&mut self) {
+        self.break_undo_group();
         let moved: Vec<Cursor> = self
             .cursors
             .iter()
@@ -764,6 +872,7 @@ impl EditorTab {
     }
 
     pub fn move_right(&mut self) {
+        self.break_undo_group();
         let moved: Vec<Cursor> = self
             .cursors
             .iter()
@@ -781,6 +890,7 @@ impl EditorTab {
     }
 
     fn move_vertical(&mut self, down: bool) {
+        self.break_undo_group();
         let last_line = self.buffer.len_lines().saturating_sub(1);
         let moved: Vec<Cursor> = self
             .cursors
@@ -825,6 +935,7 @@ impl EditorTab {
     /// Moves every cursor with `target(head) -> new head`. With `extend` (Shift held) the anchor stays put,
     /// growing the selection; otherwise the selection collapses.
     fn move_cursors_with(&mut self, extend: bool, target: impl Fn(&Self, &Cursor) -> usize) {
+        self.break_undo_group();
         let moved: Vec<Cursor> = self
             .cursors
             .iter()
@@ -927,6 +1038,7 @@ impl EditorTab {
     /// `deleteRight` (Delete key): deletes the selection, or the character after each caret (`\r\n` as one).
     pub fn delete_forward(&mut self) {
         self.dedup_cursors();
+        self.next_edit_kind = self.cursors.iter().all(Cursor::is_empty).then_some(EditKind::DeletingRight);
         let edits = self
             .cursors
             .iter()
@@ -1214,7 +1326,7 @@ impl EditorTab {
                     Some((s..e, q.color))
                 })
                 .collect();
-            let segments = build_segments(&spans, &carets, &selections, &line_squiggles);
+            let segments = build_segments(&spans, &carets, &selections, &line_squiggles, self.tab_size);
             let caret_at_end = carets.contains(&line_len);
 
             out.push(VisibleLine {
@@ -1428,5 +1540,48 @@ mod tests {
         assert!(lines[0].eol_selected);
         assert!(lines[1].caret_at_end);
         assert!(lines[1].segments.iter().all(|s| s.selected));
+    }
+
+    #[test]
+    fn test_typing_is_undone_as_a_unit_like_vscode() {
+        let mut tab = rust_tab("");
+        for ch in "hello world".chars() {
+            tab.insert_text(&ch.to_string());
+        }
+        assert_eq!(tab.buffer.text(), "hello world");
+        // Word-sized steps: a stop before the first space (`hello| world`), the space joins the next word.
+        tab.undo();
+        assert_eq!(tab.buffer.text(), "hello");
+        assert_eq!(tab.primary_cursor().head, 5);
+        tab.undo();
+        assert_eq!(tab.buffer.text(), "");
+        assert_eq!(tab.primary_cursor().head, 0);
+
+        // A cursor move starts a new undo step.
+        let mut tab = rust_tab("");
+        for ch in "abc".chars() {
+            tab.insert_text(&ch.to_string());
+        }
+        tab.move_left();
+        tab.move_right();
+        tab.insert_text("d");
+        tab.undo();
+        assert_eq!(tab.buffer.text(), "abc");
+
+        // Typing then deleting are separate steps; consecutive backspaces group.
+        let mut tab = rust_tab("");
+        for ch in "abcd".chars() {
+            tab.insert_text(&ch.to_string());
+        }
+        tab.backspace();
+        tab.backspace();
+        assert_eq!(tab.buffer.text(), "ab");
+        tab.undo();
+        assert_eq!(tab.buffer.text(), "abcd");
+        assert_eq!(tab.primary_cursor().head, 4);
+        tab.undo();
+        assert_eq!(tab.buffer.text(), "");
+        tab.redo();
+        assert_eq!(tab.buffer.text(), "abcd");
     }
 }

@@ -42,3 +42,6 @@ flamegraph*.svg
 Thumbs.db
 desktop.ini
 $RECYCLE.BIN/
+
+# Build output of `cargo run -p xtask -- dist`
+/dist/

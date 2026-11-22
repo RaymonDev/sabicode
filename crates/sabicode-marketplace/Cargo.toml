@@ -1,0 +1,18 @@
+[package]
+name = "sabicode-marketplace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sabicode-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Blocking HTTP with the OS TLS stack (SChannel on Windows, Security.framework on macOS, OpenSSL on Linux):
+# no C toolchain needed on Windows, unlike rustls' `ring` / `aws-lc-rs` backends.
+ureq = { version = "2.12", default-features = false, features = ["native-tls", "gzip", "json"] }
+native-tls = "0.2"
+# Pure-Rust deflate only (no bzip2 / zstd C libraries).
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+pulldown-cmark = { version = "0.13", default-features = false }

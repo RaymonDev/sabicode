@@ -51,6 +51,18 @@ impl ConfigurationService {
         }
     }
 
+    /// Effective settings (defaults < user < workspace) as flat dotted keys, for the extension host.
+    pub fn snapshot(&self) -> Map<String, Value> {
+        let mut out = self.defaults.read().clone();
+        for (k, v) in self.user.read().iter() {
+            out.insert(k.clone(), v.clone());
+        }
+        for (k, v) in self.workspace.read().iter() {
+            out.insert(k.clone(), v.clone());
+        }
+        out
+    }
+
     pub fn load_jsonc(&self, target: ConfigTarget, jsonc_str: &str) -> Result<(), serde_json::Error> {
         let parsed: Map<String, Value> = parse_jsonc(jsonc_str)?;
         match target {

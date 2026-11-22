@@ -1102,8 +1102,11 @@ impl CompiledGrammar {
                     let scopes = Arc::clone(&top.name_scopes);
                     self.emit_captures(full, &caps, end_captures, &scopes, ms, me, out, is_first_line);
                     frames.pop();
-                    if me == ms && top.enter_pos == Some(pos) {
-                        // Pushed and popped without advancing: bail out of this line (vscode-textmate does the same).
+                    // vscode-textmate: `hasAdvanced = captureIndices[0].end > linePos`. Only a rule pushed and
+                    // popped at this very position without consuming anything bails out of the line; a zero-width
+                    // `end` (`$`) after the rule's content is a normal pop (comparing `me == ms` here duplicated
+                    // the rest of the line for every `begin`/`end: "$"` comment rule).
+                    if me <= pos && top.enter_pos == Some(pos) {
                         let rest = frames.last().map_or(top.content_scopes, |f| Arc::clone(&f.content_scopes));
                         emit(out, pos, text.len(), &rest);
                         break;
@@ -1274,6 +1277,15 @@ impl GrammarRegistry {
         self.paths.entry(scope_name.into()).or_insert(path);
     }
 
+    /// Registers `path` for `scope_name`, replacing an earlier registration (user extensions over built-ins).
+    pub fn register_override(&mut self, scope_name: impl Into<String>, path: PathBuf) {
+        let scope = scope_name.into();
+        if let Ok(mut c) = self.compiled.lock() {
+            c.clear();
+        }
+        self.paths.insert(scope, path);
+    }
+
     /// Registers `injector` (an injection grammar) to be injected into each of `targets`.
     pub fn register_injection(&mut self, injector: &str, targets: &[String]) {
         for t in targets {
@@ -1393,6 +1405,22 @@ mod tests {
         let (_, s5) = g.tokenize_line("EOT", &s4, false);
         let (t, _) = g.tokenize_line("fn code", &s5, false);
         assert_eq!(scopes_of(&t, "fn code", "code"), ["source.test", "entity.name.function"]);
+    }
+
+    #[test]
+    fn test_zero_width_end_does_not_duplicate_text() {
+        // Zig's line comment: `{ "begin": "//", "end": "$" }`.
+        let g = grammar(json!({
+            "scopeName": "source.test",
+            "patterns": [{ "name": "comment.line", "begin": "//", "end": "$" }, { "match": "\\bconst\\b", "name": "keyword" }]
+        }));
+        for line in ["// entry point", "const x; // trailing", "//"] {
+            let (tokens, state) = g.tokenize_line(line, &g.initial_state(), true);
+            let covered: usize = tokens.iter().map(|t| t.end - t.start).sum();
+            assert_eq!(covered, line.len(), "tokens must tile {line:?} exactly once: {tokens:?}");
+            assert!(tokens.windows(2).all(|w| w[0].end <= w[1].start), "{tokens:?}");
+            assert_eq!(state.depth(), 1, "comment closed at end of line");
+        }
     }
 
     #[test]

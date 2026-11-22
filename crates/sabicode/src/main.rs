@@ -31,6 +31,7 @@ fn load_settings(config: &ConfigurationService, workspace_root: &Path) -> Vec<St
 }
 
 fn main() {
+    sabicode_ui::perf::mark_process_start();
     let args: Vec<String> = env::args().collect();
     let headless_check = args.iter().any(|a| a == "--check" || a == "--version");
 

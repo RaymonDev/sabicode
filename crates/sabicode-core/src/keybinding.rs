@@ -193,6 +193,13 @@ impl KeybindingService {
         ("ctrl+f", "actions.find", Some("editorFocus")),
         ("f3", "editor.action.nextMatchFindAction", Some("editorFocus")),
         ("enter", "editor.action.nextMatchFindAction", Some("findInputFocussed")),
+        ("ctrl+a", "editor.action.selectAll", Some("editorTextFocus")),
+        ("ctrl+c", "editor.action.clipboardCopyAction", Some("editorTextFocus")),
+        ("ctrl+insert", "editor.action.clipboardCopyAction", Some("editorTextFocus")),
+        ("ctrl+x", "editor.action.clipboardCutAction", Some("editorTextFocus")),
+        ("shift+delete", "editor.action.clipboardCutAction", Some("editorTextFocus")),
+        ("ctrl+v", "editor.action.clipboardPasteAction", Some("editorTextFocus")),
+        ("shift+insert", "editor.action.clipboardPasteAction", Some("editorTextFocus")),
         ("ctrl+z", "undo", Some("editorTextFocus")),
         ("ctrl+y", "redo", Some("editorTextFocus")),
         ("ctrl+shift+z", "redo", Some("editorTextFocus")),
@@ -206,6 +213,18 @@ impl KeybindingService {
         ("f2", "editor.action.rename", Some("editorTextFocus")),
         ("shift+alt+f", "editor.action.formatDocument", Some("editorTextFocus")),
         ("f8", "editor.action.marker.nextInFiles", Some("editorFocus")),
+        // Tasks
+        ("ctrl+shift+b", "workbench.action.tasks.build", None),
+        // Debug
+        ("f5", "workbench.action.debug.start", None),
+        ("ctrl+f5", "workbench.action.debug.run", None),
+        ("shift+f5", "workbench.action.debug.stop", Some("inDebugMode")),
+        ("ctrl+shift+f5", "workbench.action.debug.restart", Some("inDebugMode")),
+        ("f6", "workbench.action.debug.pause", Some("inDebugMode")),
+        ("f10", "workbench.action.debug.stepOver", Some("inDebugMode")),
+        ("f11", "workbench.action.debug.stepInto", Some("inDebugMode")),
+        ("shift+f11", "workbench.action.debug.stepOut", Some("inDebugMode")),
+        ("f9", "editor.debug.action.toggleBreakpoint", Some("editorTextFocus")),
         // Suggest widget
         ("down", "selectNextSuggestion", Some("suggestWidgetVisible")),
         ("up", "selectPrevSuggestion", Some("suggestWidgetVisible")),
@@ -290,6 +309,17 @@ impl KeybindingService {
                 user,
             });
         }
+    }
+
+    /// Adds extension-contributed rules (`contributes.keybindings`). They rank like defaults: after the
+    /// built-ins and before user `keybindings.json` rules (`KeybindingWeight.ExternalExtension`).
+    pub fn add_extension_rules(&self, rules: impl IntoIterator<Item = KeybindingRule>) {
+        use std::sync::atomic::Ordering;
+        let was = self.loading_defaults.swap(true, Ordering::Relaxed);
+        for r in rules {
+            self.add_rule(r);
+        }
+        self.loading_defaults.store(was, Ordering::Relaxed);
     }
 
     pub fn load_jsonc(&self, jsonc_str: &str) -> Result<(), serde_json::Error> {

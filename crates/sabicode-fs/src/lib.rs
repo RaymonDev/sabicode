@@ -228,3 +228,87 @@ mod tests {
         let _ = fs::remove_file(&tmp);
     }
 }
+
+/// Recursive workspace file watcher (VS Code's `ParcelWatcher` / `files.watcherExclude`), built on `notify`
+/// (ReadDirectoryChangesW / inotify / FSEvents). Events are collected on notify's thread and drained by the UI.
+pub struct WorkspaceWatcher {
+    _watcher: notify::RecommendedWatcher,
+    rx: std::sync::mpsc::Receiver<PathBuf>,
+}
+
+/// Paths whose changes never matter to the workbench: VCS internals (except `HEAD` / `index`, which drive
+/// the Source Control view), dependency and build output folders (`files.watcherExclude` defaults + `target`).
+pub fn is_watch_excluded(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return true;
+    };
+    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    match parts.first().map(String::as_str) {
+        Some(".git") => !(parts.len() == 2 && (parts[1] == "HEAD" || parts[1] == "index")),
+        Some("target") => parts.len() > 1,
+        _ => parts.iter().any(|p| p == "node_modules" || p == ".hg"),
+    }
+}
+
+impl WorkspaceWatcher {
+    pub fn new(root: &Path) -> Option<Self> {
+        use notify::Watcher;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root_owned = root.to_path_buf();
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res {
+                if matches!(ev.kind, notify::EventKind::Access(_)) {
+                    return;
+                }
+                for p in ev.paths {
+                    if !is_watch_excluded(&root_owned, &p) {
+                        let _ = tx.send(p);
+                    }
+                }
+            }
+        })
+        .ok()?;
+        watcher.watch(root, notify::RecursiveMode::Recursive).ok()?;
+        Some(Self { _watcher: watcher, rx })
+    }
+
+    /// Changed paths since the last call (deduplicated).
+    pub fn drain(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self.rx.try_iter().collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+
+    #[test]
+    fn test_watcher_reports_new_files_and_excludes_noise() {
+        let root = std::env::temp_dir().join(format!("sabicode_watch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        assert!(is_watch_excluded(&root, &root.join(".git/objects/ab/cd")));
+        assert!(!is_watch_excluded(&root, &root.join(".git/HEAD")));
+        assert!(is_watch_excluded(&root, &root.join("target/debug/x.o")));
+        assert!(!is_watch_excluded(&root, &root.join("src/main.rs")));
+
+        let w = WorkspaceWatcher::new(&root).expect("watcher");
+        std::fs::write(root.join("new.txt"), "hi").unwrap();
+        std::fs::write(root.join("target/debug/noise.o"), "x").unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..50 {
+            seen.extend(w.drain());
+            if seen.iter().any(|p| p.ends_with("new.txt")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(seen.iter().any(|p| p.ends_with("new.txt")), "{seen:?}");
+        assert!(!seen.iter().any(|p| p.ends_with("noise.o")), "{seen:?}");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

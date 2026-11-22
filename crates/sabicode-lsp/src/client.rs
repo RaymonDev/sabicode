@@ -265,6 +265,93 @@ pub fn split_hover_markdown(md: &str) -> (String, String, String) {
     (signature, docs.join("\n").trim().to_string(), blocks.join("\n"))
 }
 
+/// Resolves snippet variables (`$TM_FILENAME`, `${TM_SELECTED_TEXT:default}`, ...) like VS Code's
+/// `SnippetParser` + `snippetVariables.ts`: `resolve(name)` returns `Some(value)` for a known variable
+/// (an empty value falls back to the `:default`), `None` for an unknown one, which (as in VS Code) is
+/// inserted as its name. Values are escaped so tab stops in them are not re-interpreted.
+pub fn resolve_snippet_variables(snippet: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
+    let chars: Vec<char> = snippet.chars().collect();
+    let escape = |v: &str| v.replace('\\', "\\\\").replace('$', "\\$").replace('}', "\\}");
+    let is_start = |c: char| c.is_ascii_alphabetic() || c == '_';
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(snippet.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            out.push(c);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '$' && chars.get(i + 1).is_some_and(|&n| is_start(n)) {
+            let mut j = i + 1;
+            while j < chars.len() && is_name(chars[j]) {
+                j += 1;
+            }
+            let name: String = chars[i + 1..j].iter().collect();
+            out.push_str(&match resolve(&name) {
+                Some(v) => escape(&v),
+                None => name,
+            });
+            i = j;
+            continue;
+        }
+        if c == '$' && chars.get(i + 1) == Some(&'{') && chars.get(i + 2).is_some_and(|&n| is_start(n)) {
+            let mut j = i + 2;
+            while j < chars.len() && is_name(chars[j]) {
+                j += 1;
+            }
+            let name: String = chars[i + 2..j].iter().collect();
+            // Matching `}` (defaults may contain nested placeholders).
+            let mut depth = 1;
+            let mut k = j;
+            while k < chars.len() {
+                match chars[k] {
+                    '\\' => k += 1,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            let inner: String = chars[j..k.min(chars.len())].iter().collect();
+            // `${NAME:default}`; `${NAME/regex/format/}` transforms keep the plain value.
+            let default = inner.strip_prefix(':').map(|d| resolve_snippet_variables(d, resolve));
+            out.push_str(&match resolve(&name) {
+                Some(v) if !v.is_empty() => escape(&v),
+                Some(_) => default.unwrap_or_default(),
+                None => default.unwrap_or(name),
+            });
+            i = k + 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// `SnippetSession.adjustWhitespace`: every line after the first gets the current line's leading
+/// whitespace, and leading tabs are normalized to the editor's indentation unit.
+pub fn adjust_snippet_whitespace(snippet: &str, line_leading_ws: &str, indent_unit: &str) -> String {
+    let normalize = |line: &str| -> String {
+        let tabs = line.chars().take_while(|c| *c == '\t').count();
+        format!("{}{}", indent_unit.repeat(tabs), &line[tabs..])
+    };
+    snippet
+        .split('\n')
+        .enumerate()
+        .map(|(i, l)| if i == 0 { normalize(l) } else { format!("{line_leading_ws}{}", normalize(l)) })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Converts snippet syntax (`foo(${1:arg})$0`) to plain text and the caret offset (chars) of the first
 /// tab stop, so accepting a completion leaves the caret where VS Code would.
 pub fn snippet_to_text(snippet: &str) -> (String, Option<usize>) {
@@ -1276,6 +1363,26 @@ impl Drop for LspManager {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn test_snippet_variables_and_whitespace() {
+        let resolve = |n: &str| -> Option<String> {
+            match n {
+                "TM_FILENAME" => Some("a$b.ts".into()),
+                "TM_SELECTED_TEXT" => Some(String::new()),
+                _ => None,
+            }
+        };
+        assert_eq!(resolve_snippet_variables("// $TM_FILENAME", &resolve), "// a\\$b.ts");
+        assert_eq!(resolve_snippet_variables("x${TM_SELECTED_TEXT:${1:def}}y", &resolve), "x${1:def}y");
+        assert_eq!(resolve_snippet_variables("${UNKNOWN_VAR} \\$HOME $1", &resolve), "UNKNOWN_VAR \\$HOME $1");
+        let body = resolve_snippet_variables("for (x) {\n\t$TM_SELECTED_TEXT$0\n}", &resolve);
+        let adjusted = adjust_snippet_whitespace(&body, "    ", "    ");
+        assert_eq!(adjusted, "for (x) {\n        $0\n    }");
+        let (text, caret) = snippet_to_text(&adjusted);
+        assert_eq!(text, "for (x) {\n        \n    }");
+        assert_eq!(caret, Some("for (x) {\n        ".chars().count()));
+    }
 
     #[test]
     fn test_snippet_conversion_places_caret_at_first_tabstop() {

@@ -119,3 +119,152 @@ mod tests {
         assert_eq!(val["nested"]["a"], true);
     }
 }
+
+/// Byte spans of the top-level properties of a JSONC object: `(key, key_start, value_start, value_end)`.
+/// Comments and strings are skipped; returns `None` if `text` is not an object.
+fn top_level_properties(text: &str) -> Option<(usize, usize, Vec<(String, usize, usize, usize)>)> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    let skip_ws = |i: &mut usize| {
+        while *i < b.len() {
+            if b[*i].is_ascii_whitespace() {
+                *i += 1;
+            } else if b[*i] == b'/' && b.get(*i + 1) == Some(&b'/') {
+                while *i < b.len() && b[*i] != b'\n' {
+                    *i += 1;
+                }
+            } else if b[*i] == b'/' && b.get(*i + 1) == Some(&b'*') {
+                *i += 2;
+                while *i + 1 < b.len() && !(b[*i] == b'*' && b[*i + 1] == b'/') {
+                    *i += 1;
+                }
+                *i = (*i + 2).min(b.len());
+            } else {
+                break;
+            }
+        }
+    };
+    let skip_string = |i: &mut usize| {
+        *i += 1;
+        while *i < b.len() && b[*i] != b'"' {
+            if b[*i] == b'\\' {
+                *i += 1;
+            }
+            *i += 1;
+        }
+        *i = (*i + 1).min(b.len());
+    };
+    skip_ws(&mut i);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    let open = i;
+    i += 1;
+    let mut props = Vec::new();
+    loop {
+        skip_ws(&mut i);
+        match b.get(i) {
+            Some(b'}') => return Some((open, i, props)),
+            Some(b',') => {
+                i += 1;
+                continue;
+            }
+            Some(b'"') => {}
+            _ => return None,
+        }
+        let key_start = i;
+        skip_string(&mut i);
+        let key: String = serde_json::from_str(&text[key_start..i]).ok()?;
+        skip_ws(&mut i);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let value_start = i;
+        let mut depth = 0i32;
+        while i < b.len() {
+            match b[i] {
+                b'"' => {
+                    skip_string(&mut i);
+                    continue;
+                }
+                b'/' if matches!(b.get(i + 1), Some(b'/') | Some(b'*')) => {
+                    if depth == 0 {
+                        break;
+                    }
+                    skip_ws(&mut i);
+                    continue;
+                }
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' if depth == 0 => break,
+                b'}' | b']' => depth -= 1,
+                b',' if depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        let value_end = text[..i].trim_end().len().max(value_start);
+        props.push((key, key_start, value_start, value_end));
+    }
+}
+
+/// Sets top-level property `key` of a JSONC object to `value`, keeping comments and formatting elsewhere
+/// (like VS Code's `jsonc-parser` `modify()` used when the Settings UI writes `settings.json`).
+/// An empty or invalid document is replaced by `{ "key": value }`.
+pub fn set_jsonc_property(text: &str, key: &str, value: &serde_json::Value) -> String {
+    let rendered = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
+    let quoted_key = serde_json::to_string(key).unwrap_or_default();
+    let Some((_open, close, props)) = top_level_properties(text) else {
+        return format!("{{\n    {quoted_key}: {rendered}\n}}\n");
+    };
+    if let Some((_, _, vs, ve)) = props.iter().find(|(k, ..)| k == key) {
+        return format!("{}{}{}", &text[..*vs], rendered, &text[*ve..]);
+    }
+    // Insert after the last property (or as the first one), indented like the file.
+    let indent = props
+        .first()
+        .map(|(_, ks, ..)| {
+            let line_start = text[..*ks].rfind('\n').map_or(0, |p| p + 1);
+            text[line_start..*ks].to_string()
+        })
+        .filter(|s| s.chars().all(char::is_whitespace) && !s.is_empty())
+        .unwrap_or_else(|| "    ".into());
+    match props.last() {
+        Some((_, _, _, ve)) => {
+            format!("{},\n{indent}{quoted_key}: {rendered}{}", &text[..*ve], &text[*ve..])
+        }
+        None => {
+            let before = text[..close].trim_end();
+            format!("{before}\n{indent}{quoted_key}: {rendered}\n{}", &text[close..])
+        }
+    }
+}
+
+#[cfg(test)]
+mod set_property_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_set_jsonc_property_keeps_comments() {
+        let src = "{\n    // my theme\n    \"workbench.colorTheme\": \"Default Dark Modern\", // trailing\n    \"editor.tabSize\": 2\n}\n";
+        let out = set_jsonc_property(src, "workbench.colorTheme", &json!("Dracula"));
+        assert!(out.contains("// my theme") && out.contains("// trailing"));
+        assert!(out.contains("\"workbench.colorTheme\": \"Dracula\","), "{out}");
+
+        let out = set_jsonc_property(src, "editor.fontSize", &json!(15));
+        let v: serde_json::Value = parse_jsonc(&out).unwrap();
+        assert_eq!(v["editor.fontSize"], 15);
+        assert_eq!(v["editor.tabSize"], 2);
+        assert!(out.contains("\n    \"editor.fontSize\": 15\n}"), "{out}");
+
+        let out = set_jsonc_property("{}", "a.b", &json!(true));
+        assert_eq!(parse_jsonc::<serde_json::Value>(&out).unwrap()["a.b"], true);
+        let out = set_jsonc_property("", "a", &json!([1, {"x": "}"}]));
+        assert_eq!(parse_jsonc::<serde_json::Value>(&out).unwrap()["a"][1]["x"], "}");
+        let nested = "{ \"x\": { \"y\": [1, 2] }, \"z\": 1 }";
+        let out = set_jsonc_property(nested, "x", &json!(0));
+        assert_eq!(out, "{ \"x\": 0, \"z\": 1 }");
+    }
+}

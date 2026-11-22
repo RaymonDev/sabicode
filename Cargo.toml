@@ -11,8 +11,13 @@ members = [
     "crates/sabicode-terminal",
     "crates/sabicode-git",
     "crates/sabicode-lsp",
+    "crates/sabicode-marketplace",
+    "crates/sabicode-exthost",
+    "crates/sabicode-dap",
+    "crates/sabicode-tasks",
     "crates/sabicode-ui",
     "crates/sabicode",
+    "xtask",
 ]
 default-members = ["crates/sabicode"]
 
@@ -50,4 +55,8 @@ sabicode-search = { path = "crates/sabicode-search" }
 sabicode-terminal = { path = "crates/sabicode-terminal" }
 sabicode-git = { path = "crates/sabicode-git" }
 sabicode-lsp = { path = "crates/sabicode-lsp" }
+sabicode-marketplace = { path = "crates/sabicode-marketplace" }
+sabicode-exthost = { path = "crates/sabicode-exthost" }
+sabicode-dap = { path = "crates/sabicode-dap" }
+sabicode-tasks = { path = "crates/sabicode-tasks" }
 sabicode-ui = { path = "crates/sabicode-ui" }

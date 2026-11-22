@@ -199,7 +199,13 @@ impl TextBuffer {
     }
 
     /// Applies a batch of char-range edits (e.g. multi-cursor or LSP `WorkspaceEdit`) as a single undoable transaction.
-    pub fn apply_edits(&mut self, mut edits: Vec<TextEdit>) {
+    pub fn apply_edits(&mut self, edits: Vec<TextEdit>) {
+        self.apply_edits_with_undo(edits, false);
+    }
+
+    /// Like [`Self::apply_edits`]; with `merge` the edits join the previous undo transaction instead of
+    /// starting a new one (consecutive typing undone as a unit, like VS Code's undo stops).
+    pub fn apply_edits_with_undo(&mut self, mut edits: Vec<TextEdit>, merge: bool) {
         if edits.is_empty() {
             return;
         }
@@ -243,12 +249,24 @@ impl TextBuffer {
         self.alt_version = self.version;
         let first = forward_edits.last().map_or(0, |e| e.range.start);
         self.record_change(first);
-        self.undo_stack.push(UndoEntry {
-            inverse_edits,
-            forward_edits,
-            alt_version_before,
-            alt_version_after: self.alt_version,
-        });
+        if merge
+            && self.redo_stack.is_empty()
+            && let Some(prev) = self.undo_stack.last_mut()
+        {
+            // Undo applies the newer inverses first; redo replays the older forward edits first.
+            let mut inv = inverse_edits;
+            inv.append(&mut prev.inverse_edits);
+            prev.inverse_edits = inv;
+            prev.forward_edits.append(&mut forward_edits);
+            prev.alt_version_after = self.alt_version;
+        } else {
+            self.undo_stack.push(UndoEntry {
+                inverse_edits,
+                forward_edits,
+                alt_version_before,
+                alt_version_after: self.alt_version,
+            });
+        }
         self.redo_stack.clear();
     }
 
@@ -258,9 +276,10 @@ impl TextBuffer {
         for edit in &entry.inverse_edits {
             self.apply_raw(edit);
         }
+        // The last inverse applied restores the oldest edit: the caret goes where that edit started.
         let caret = entry
             .inverse_edits
-            .first()
+            .last()
             .map(|e| e.range.start + e.new_text.chars().count());
         self.version += 1;
         self.alt_version = entry.alt_version_before;

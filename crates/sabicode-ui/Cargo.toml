@@ -28,3 +28,12 @@ sabicode-webview.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+# GPUI's default features are off workspace-wide (Windows needs none of them). Linux needs a windowing
+# backend (X11 and Wayland) and macOS the Core Text system behind `font-kit`; without them there is no
+# platform / no text rendering.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { workspace = true, features = ["x11", "wayland", "font-kit"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { workspace = true, features = ["font-kit"] }

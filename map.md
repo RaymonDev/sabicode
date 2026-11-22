@@ -11,7 +11,12 @@ SabiCode/
 ├── Cargo.toml                          # Rust workspace root (11 crates; default-members = ["crates/sabicode"])
 ├── .gitignore                          # Excludes /target/, *.rs.bk, *.sabicode-tmp
 ├── map.md                              # THIS FILE: Complete architectural & source code map of SabiCode
-├── README.md                           # Project overview, crate inventory, build & run instructions
+├── README.md                           # Public overview: principles, benchmarks, features, install, build, configuration
+├── LICENSE                             # MIT (SabiCode contributors) + the Code - OSS MIT notice
+├── .github/workflows/build.yml         # CI: Windows / Linux / macOS packages on every push; `v*` tags publish a release
+├── scripts/
+│   ├── bench.ps1                       # SabiCode vs. VS Code startup + memory benchmark
+│   └── fetch-extensions.sh             # Sparse download of VS Code's `extensions/` (pinned commit) into reference/vscode
 ├── assets/                             # Runtime assets served by `SabiAssets` (next to the exe in packages)
 │   ├── brand/                          # SabiCode logo SVGs (torii mark, lockup, wordmark, seal, app icons) — see §5
 │   └── fonts/
@@ -74,6 +79,7 @@ SabiCode/
 │       └── src/lib.rs
 ├── docs/
 │   ├── brand/png/                      # Brand PNGs 16–1024 px + lockups, for README / web
+│   ├── images/screenshot-{sumi,washi}.png  # README screenshots (dark / light theme)
 │   ├── rust-rewrite-map.md             # 7-phase Rust rewrite blueprint
 │   └── strip-map.md                    # Reference VS Code stripping report (-71.1% files, -76.8% size, 2.69x faster)
 └── reference/vscode/                   # Stripped VS Code 1.148.0 reference baseline (branch `sabicode-stripped`)
@@ -242,7 +248,7 @@ SabiCode/
 | **Dual Extension Store (OpenVSX + MS Marketplace)** | `src/vs/platform/extensionManagement/common/{extensionGalleryService.ts,extensionGalleryManifestService.ts}`, `product.json` | `crates/sabicode-marketplace` + `crates/sabicode-ui/src/extensions_view.rs` | **In progress (Phase 5)**: gallery search, VSIX install/update/uninstall/disable, details editor + README, native themes, grammars, snippets, keybindings, setting defaults. Pending: file icon themes. |
 | **VS Code Extension Host Sidecar (`vscode.*` API)** | `src/vs/workbench/api/{common,node}/`, `src/vs/workbench/services/extensions/` | `crates/sabicode-exthost` + `exthost-runtime/` + `crates/sabicode-ui/src/exthost_view.rs` | **Mostly done (Phase 6)**: Node sidecar (thin JS shim: RPC, `require`/ESM `import 'vscode'` hooks, API objects); activation planning, document-selector matching and provider selection in Rust (`ActivationPlan`, `ProviderRegistry`); commands, messages, status bar, output, configuration, workspace, documents/editors, quick pick / input box, diagnostics, completion / hover / definition / formatting providers, tree views + contributed view containers, extension terminals, SCM providers. Verified with Tyriar.sort-lines and esbenp.prettier-vscode 12 (ESM). Webviews (panels as editor tabs, `type: webview` views in the sidebar) render in native child webviews (`crates/sabicode-webview`, wry/WebView2) with `acquireVsCodeApi`, messaging, `asWebviewUri` resources limited to `localResourceRoots`, theme CSS variables. Language features shared by LSP servers and extension providers (`sabicode-lsp/src/features.rs`, `sabicode-ui/src/lang_features.rs`): signature help, code actions + lightbulb (`Ctrl+.`), references / type definition / implementation / declaration, document highlights, document symbols (Outline, `@`), inlay hints, code lens (incl. rust-analyzer Run), rename via extensions. Also semantic tokens (theme `semanticTokenColors` + `tokenClassificationRegistry` scope probes, in `sabicode-theme`), provider folding ranges, smart select (`Shift+Alt+→/←`), linked editing, inline completions (ghost text, `Tab`), call / type hierarchy (References view, `Shift+Alt+H`), custom editors (text-based and custom documents, `Reopen Editor With...`), webview panel restore (`WebviewPanelSerializer`) — `sabicode-ui/src/{lang_extra,hierarchy_view,webview_view}.rs`. Pending: semantic token deltas / range requests, custom document undo/revert/backup, notebooks. |
 | **Debug Adapter Protocol (DAP) & Task Runner** | `src/vs/workbench/contrib/{debug,tasks}/` | `crates/sabicode-dap`, `crates/sabicode-tasks`, `crates/sabicode-ui/src/{debug_view,tasks_view}.rs`, `crates/sabicode-core/src/variables.rs` | **Done (Phase 7)**: DAP client (launch.json + `${…}` variables, contributed debuggers, debugpy / lldb-dap defaults), breakpoint gutter (persisted per workspace), Run and Debug view (variables, watch, call stack, breakpoints), debug toolbar, Debug Console, `runInTerminal`, F5/F9/F10/F11 keys. Tasks: `tasks.json` 2.0.0 + detected npm/cargo tasks, Run Task / Run Build Task pickers, ported problem matchers (`$tsc`, `$rustc`, `$eslint-*`, …, plus contributed ones) feeding Problems. Verified with debugpy and `cargo check`. |
-| **Startup performance & packaging** | `src/vs/workbench/contrib/performance/`, `build/gulpfile.vscode*.js` | `crates/sabicode-ui/src/perf.rs`, `xtask/`, `scripts/bench.ps1` | **Done (Phase 7)**: `Developer: Startup Performance`, `SABICODE_BENCH=1`; `cargo run -p xtask -- bench` / `scripts/bench.ps1` (vs. VS Code, clean profiles, same workspace); `cargo run -p xtask -- dist` → portable folder + zip (≈9 MB) and WiX `.wxs` (MSI when `wix` is installed). Measured 2026-11-21: SabiCode first frame ≈350 ms, window ≈545 ms, 197 MB private across 4 processes vs. VS Code window ≈435 ms, ≈1.6 GB private across 11 processes. Re-measured 2026-11-22 on AC power after the optimization pass: SabiCode window 398 ms, 204 MB private, 4 processes vs. VS Code 468 ms, 1.6 GB private, 11 processes; first frame ≈250–300 ms, of which ≈200 ms is GPUI platform + window creation. `SABICODE_BENCH=1` reports startup phases (`perf::phase`: settings, grammars, theme, icons, app, fonts, workbench_init, ext_* inside `reload_extension_contributions`, contributions) and `first_render_ms`; `SABICODE_PERF_TRACE=1` prints renders / pump ticks every 5 s. Pending: `.dmg` / `.AppImage`, typing-latency and scroll benchmarks. |
+| **Startup performance & packaging** | `src/vs/workbench/contrib/performance/`, `build/gulpfile.vscode*.js` | `crates/sabicode-ui/src/perf.rs`, `xtask/`, `scripts/bench.ps1` | **Done (Phase 7)**: `Developer: Startup Performance`, `SABICODE_BENCH=1`; `cargo run -p xtask -- bench` / `scripts/bench.ps1` (vs. VS Code, clean profiles, same workspace); `cargo run -p xtask -- dist` → portable folder + zip (≈9 MB) and WiX `.wxs` (MSI when `wix` is installed). Measured 2026-11-21: SabiCode first frame ≈350 ms, window ≈545 ms, 197 MB private across 4 processes vs. VS Code window ≈435 ms, ≈1.6 GB private across 11 processes. Re-measured 2026-11-22 on AC power after the optimization pass (7 runs, medians, as published in the README): SabiCode window 419 ms, 205 MB private / 209 MB working set, 4 processes vs. VS Code 1.147.0 478 ms, 1,631 MB private / 2,184 MB working set, 11 processes; first frame ≈250–300 ms, of which ≈200 ms is GPUI platform + window creation. `SABICODE_BENCH=1` reports startup phases (`perf::phase`: settings, grammars, theme, icons, app, fonts, workbench_init, ext_* inside `reload_extension_contributions`, contributions) and `first_render_ms`; `SABICODE_PERF_TRACE=1` prints renders / pump ticks every 5 s. Pending: `.dmg` / `.AppImage`, typing-latency and scroll benchmarks. |
 
 ---
 
@@ -307,3 +313,17 @@ README lockup that follows the GitHub light/dark theme:
 | Palette | `palette.rs` `by_literal` | `tc()` is one hash lookup (table built per theme). |
 
 Tried and rejected: pre-tokenizing the open editors on a background thread before the first frame (−5 ms first render, +30 MB working set).
+
+---
+
+## 7. CI and packaging
+
+`.github/workflows/build.yml` runs on every push and pull request (matrix: `windows-latest`, `ubuntu-24.04`, `macos-14`):
+`bash scripts/fetch-extensions.sh` (VS Code's built-in extensions are not in this repo; the script fetches only `extensions/` of commit `20c481e4c47`, minus the 13 extensions the stripped reference removes) → `cargo run -p xtask -- dist` → upload `dist/*.zip` (the zip keeps Unix permissions; artifact archives do not). Windows also builds an MSI with WiX 5 (`continue-on-error`). Tags `v*` attach every package to a GitHub release.
+
+Platform specifics:
+- GPUI features are per target in `crates/sabicode-ui/Cargo.toml`: Linux `x11` + `wayland` + `font-kit`, macOS `font-kit` (without them Linux has no platform and macOS no text system). Windows keeps only `windows-manifest`.
+- `xtask dist`: macOS wraps the package into `SabiCode.app` (`Contents/MacOS` = the portable folder, `Info.plist`, `Resources/sabicode.icns`); Linux adds `sabicode.png` and `sabicode.desktop`.
+- Linux: `sabicode_webview::build` returns an error instead of creating webviews (wry's child webviews need GTK initialized and pumped on the UI thread plus an X11 parent, and panic otherwise).
+- `main.rs`: launched from Finder / a desktop launcher (working directory `/`), SabiCode opens the home folder.
+- Linux and macOS builds have not been run by hand yet; the first CI runs are their first compile.

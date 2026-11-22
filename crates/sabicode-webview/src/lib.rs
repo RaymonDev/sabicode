@@ -14,6 +14,9 @@
 //! Creating a WebView2 pumps the Win32 message loop, so the workbench creates webviews outside of
 //! GPUI updates: [`WebviewHost::take_pending`] + [`build`] + [`WebviewHost::attach`].
 
+// Linux builds keep the webview plumbing but cannot create webviews yet (see `build`).
+#![cfg_attr(target_os = "linux", allow(dead_code, unused_imports))]
+
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -301,6 +304,17 @@ impl WebviewHost {
 }
 
 /// Creates the webview of `p` as a child of `parent`. Pumps the platform message loop on Windows.
+///
+/// Linux: wry's child webviews are WebKitGTK widgets that need GTK initialized and pumped on the UI
+/// thread (and an X11 parent); GPUI runs neither, and wry panics without them. Until that is wired up,
+/// webviews report an error there instead of taking the editor down.
+#[cfg(target_os = "linux")]
+pub fn build(_p: PendingWebview, _parent: &ParentWindow) -> Result<(u64, WebView), String> {
+    Err("extension webviews are not available on Linux yet".into())
+}
+
+/// Creates the webview of `p` as a child of `parent`. Pumps the platform message loop on Windows.
+#[cfg(not(target_os = "linux"))]
 pub fn build(p: PendingWebview, parent: &ParentWindow) -> Result<(u64, WebView), String> {
     let handle = p.handle;
     let shared = p.shared.clone();

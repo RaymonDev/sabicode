@@ -81,7 +81,16 @@ fn main() {
         .skip(1)
         .find(|a| !a.starts_with('-'))
         .map(PathBuf::from)
-        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        .unwrap_or_else(|| {
+            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            // Started from Finder or a desktop launcher, the working directory is the filesystem root,
+            // not a project: open the home folder instead of indexing the whole disk.
+            if cwd.parent().is_none() {
+                env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or(cwd)
+            } else {
+                cwd
+            }
+        });
 
     let config = Arc::new(ConfigurationService::new());
     for e in load_settings(&config, &workspace_root) {

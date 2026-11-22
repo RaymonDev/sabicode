@@ -87,6 +87,13 @@ fn zip_dir(dir: &Path, zip_path: &Path) -> Result<(), String> {
                 continue;
             }
             let name = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            // Keep Unix permissions, so the Linux / macOS executable stays executable after unzipping.
+            #[cfg(unix)]
+            let opts = {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&p).map(|m| m.permissions().mode()).unwrap_or(0o644);
+                opts.clone().unix_permissions(mode & 0o777)
+            };
             zip.start_file(name, opts).map_err(|e| e.to_string())?;
             zip.write_all(&fs::read(&p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         }
@@ -180,15 +187,18 @@ fn dist() -> Result<(), String> {
     };
     // SabiCode's own built-in extensions (the Sumi / Washi color themes) merge into the same folder.
     let ext_bytes = ext_bytes + copy_dir(&root.join("extensions"), &stage.join("extensions"), &all).map_err(|e| e.to_string())?;
-    // Platform icon for desktop entries / app bundles (Windows embeds it in the exe instead).
-    if !cfg!(windows) {
-        let (src, dst) = if cfg!(target_os = "macos") { ("resources/darwin/sabicode.icns", "sabicode.icns") } else { ("resources/linux/sabicode.png", "sabicode.png") };
-        fs::copy(root.join(src), stage.join(dst)).map_err(|e| format!("copy icon: {e}"))?;
+    // Platform icon and launcher (Windows embeds the icon in the exe instead).
+    if cfg!(target_os = "linux") {
+        fs::copy(root.join("resources/linux/sabicode.png"), stage.join("sabicode.png")).map_err(|e| format!("copy icon: {e}"))?;
+        fs::write(stage.join("sabicode.desktop"), LINUX_DESKTOP_ENTRY).map_err(|e| e.to_string())?;
     }
     println!("staged {} (built-in extensions: {:.1} MB)", stage.display(), ext_bytes as f64 / 1_048_576.0);
 
+    // macOS: the portable folder becomes `SabiCode.app/Contents/MacOS` (assets stay next to the executable,
+    // where SabiCode looks for them) with the icon and `Info.plist` around it.
+    let packaged = if cfg!(target_os = "macos") { mac_app_bundle(&stage, &out, &version)? } else { stage.clone() };
     let zip_path = out.join(format!("{name}.zip"));
-    zip_dir(&stage, &zip_path)?;
+    zip_dir(&packaged, &zip_path)?;
     let size = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
     println!("portable zip: {} ({:.1} MB)", zip_path.display(), size as f64 / 1_048_576.0);
 
@@ -214,6 +224,52 @@ fn dist() -> Result<(), String> {
         println!("installers: .dmg / .AppImage / .deb need platform tools; use the portable zip on this platform");
     }
     Ok(())
+}
+
+const LINUX_DESKTOP_ENTRY: &str = "[Desktop Entry]
+Type=Application
+Name=SabiCode
+GenericName=Code Editor
+Comment=An editor that ages well.
+Exec=sabicode %F
+Icon=sabicode
+Terminal=false
+Categories=Development;TextEditor;IDE;
+MimeType=text/plain;inode/directory;
+StartupWMClass=sabicode
+";
+
+/// Wraps the staged folder into `dist/SabiCode.app` and returns the bundle's path.
+fn mac_app_bundle(stage: &Path, out: &Path, version: &str) -> Result<PathBuf, String> {
+    let app = out.join("SabiCode.app");
+    let _ = fs::remove_dir_all(&app);
+    let contents = app.join("Contents");
+    fs::create_dir_all(contents.join("Resources")).map_err(|e| e.to_string())?;
+    fs::rename(stage, contents.join("MacOS")).map_err(|e| format!("bundle: {e}"))?;
+    fs::copy(root().join("resources/darwin/sabicode.icns"), contents.join("Resources/sabicode.icns"))
+        .map_err(|e| format!("copy icon: {e}"))?;
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>SabiCode</string>
+  <key>CFBundleDisplayName</key><string>SabiCode</string>
+  <key>CFBundleIdentifier</key><string>dev.sabicode.SabiCode</string>
+  <key>CFBundleVersion</key><string>{version}</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleExecutable</key><string>sabicode</string>
+  <key>CFBundleIconFile</key><string>sabicode</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+"#
+    );
+    fs::write(contents.join("Info.plist"), plist).map_err(|e| e.to_string())?;
+    Ok(app)
 }
 
 fn bench(runs: usize) -> Result<(), String> {

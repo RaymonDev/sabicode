@@ -147,7 +147,7 @@ SabiCode/
 - **File:** `crates/sabicode-editor/src/lib.rs`
 - **VS Code Origin:** `viewModelImpl.ts`, `multicursor.ts`, `dirtydiffDecorator.ts`, `suggestController.ts`
 - **Key `EditorTab` Methods:**
-  - Editing & navigation: `insert_text`, `backspace`, `insert_newline_auto_indent`, `move_{left,right,up,down}`, `reveal_line_column`, `add_cursor_next_occurrence` (`Ctrl+D`), `toggle_line_comment` (`Ctrl+/`), `toggle_fold_at_line`, `find_next`.
+  - Editing & navigation: `insert_text`, `backspace`, `insert_newline_auto_indent`, `move_{left,right,up,down}`, `reveal_line_column`, `add_cursor_next_occurrence` (`Ctrl+D`), `toggle_line_comment` (`Ctrl+/`), `toggle_fold_at_line`, `find_next`; `commands.rs`: copy / move lines, duplicate selection, block comment, cursors above / below / at line ends, previous and all occurrences, find previous, replace one / all, go to bracket, next / previous change.
   - Phase 3 Quick Diff: `git_head_text: Option<String>` -> `VisibleLine.gutter_diff: Option<GutterDiffKind>`.
   - Phase 4 LSP Helpers: `word_at_primary_cursor(&self)`, `prefix_at_primary_cursor(&self)`, `accept_completion(&mut self, insert_text: &str)`.
 
@@ -201,7 +201,7 @@ SabiCode/
 
 | Workbench Region | Method in `crates/sabicode-ui/src/lib.rs` | VS Code CSS & TS Origin in `reference/vscode/src/vs/` | Key Dimensions, Colors & Behavior |
 | :--- | :--- | :--- | :--- |
-| **1. Custom 35px Titlebar** | `Render::render` section 1 | `titlebarpart.css`, `menubarControl.css`, `commandCenterControl.ts` | `35px` height, `#181818` bg. Left: `vscode-icon.svg` + Menubar. Center: nav arrows + `420x22px` Command Center pill. Right: layout toggles + `3 x 46px` Windows caption controls. |
+| **1. Custom 35px Titlebar** | `Render::render` section 1 | `titlebarpart.css`, `menubarControl.css`, `commandCenterControl.ts` | `35px` height, `#181818` bg. Left: torii mark + menu bar (§9, `menubar.rs`). Center: Go Back / Go Forward arrows (`nav_history.rs`) + `420x22px` Command Center pill. Right: layout toggles + `3 x 46px` Windows caption controls. The empty space between the three groups drags the window (`render_title_drag_area`); under 900 px wide the Command Center pill hides. |
 | **2a. 48px Activity Bar + SCM Badge** | `Render::render` section 2a | `activitybarpart.css`, `activityaction.css` | `48px` width, `24px` `"codicon"` icons, `2px solid #0078D4` active left border, live `#0078D4` changes count badge on Source Control icon. |
 | **2b. 260px Sidebar — Explorer + Interactive `OUTLINE` (Phase 4)** | `Render::render` section 2b | `explorerviewlet.css`, `outlinePane.ts` | File tree (`22px` rows, Seti file icons) + interactive collapsible **`OUTLINE`** pane at the bottom displaying live document symbols (`fn`, `struct`, `enum`, `trait`, `const`) with authentic Dark Modern symbol icon colors; clicking any symbol jumps to its line. |
 | **2b. 260px Sidebar — Search & Replace Viewlet** | `SabiWorkbench::render_search_viewlet` | `searchview.css`, `searchView.ts` | `18px` toggle-replace button, `26px` Search input with `Aa`/`ab`/`.*` toggles, Replace input + Replace All button, expandable `FileSearchMatch` & clickable `LineSearchMatch` rows. |
@@ -210,7 +210,7 @@ SabiCode/
 | **2c. Editor Group(s), Gutter Quick Diff, Suggest Widget & Hover Card (Phase 4)** | `SabiWorkbench::render_editor_group` | `editorgroupview.css`, `findWidget.css`, `suggest.css`, `hover.css`, `dirtydiffDecorator.ts` | Side-by-side Split Editor Groups, `35px` Tabs, `22px` Breadcrumbs, `Ctrl+F` Find Widget, `64px` Gutter with fold chevrons + `3px` Quick Diff bars, `96px` Minimap, Empty Editor Watermark (one-ink torii `brand/sabicode-mark-mono.svg` + motto in Shippori Mincho), **Floating `430px` Suggest/Autocomplete Widget (`Ctrl+Space`)**, and **Floating `460px` Hover Documentation Card (`Alt+H`)** with clickable `"Go to Definition (F12)"`. |
 | **Bottom 185px Panel — Interactive Terminal & `PROBLEMS` Panel (Phase 4)** | `render_terminal_panel` + `render_problems_panel` | `panelpart.css`, `terminal.css`, `markers.css` | `35px` panel header (`PROBLEMS`, `OUTPUT`, `DEBUG CONSOLE`, `TERMINAL`, `PORTS`). `TERMINAL` renders ANSI-colored scrollback, live shell prompt, and multi-session tab list. `PROBLEMS` renders `DiagnosticMarker` rows with severity Codicons (`\u{ea87}`, `\u{ea6c}`, `\u{ea74}`, colored by `editorError/Warning/Info.foreground`) that jump to file/line on click. |
 | **3. 22px Status Bar** | `Render::render` section 3 | `statusbarpart.css` | Left: `34px` `#0078D4` Remote indicator, live Git branch (`main*`), Sync, live **Error & Warning counters** from `sabicode-lsp` (click opens `PROBLEMS`), status notifications. Right: `Ln/Col`, `Spaces: 4`, encoding, EOL, language, Bell. |
-| **4. Floating 600px Quick Input Modal (`Ctrl+P` / `>` / `@`)** | `SabiWorkbench::render_quick_input_modal` | `quickInput.css`, `quickInputController.ts` | Supports **File Quick Open (`Ctrl+P`)**, **Command Palette (`>` / `Ctrl+Shift+P` / `F1`)**, and **Go to Symbol in Editor (`@` / `Ctrl+Shift+O`)** with colored symbol Codicons! |
+| **4. Floating 600px Quick Input Modal (`Ctrl+P` / `>` / `@` / `:` / `#`)** | `SabiWorkbench::render_quick_input_modal` | `quickInput.css`, `quickInputController.ts` | Supports **File Quick Open (`Ctrl+P`)**, **Command Palette (`>` / `Ctrl+Shift+P` / `F1`)**, and **Go to Symbol in Editor (`@` / `Ctrl+Shift+O`)** with colored symbol Codicons, **Go to Line/Column (`:` / `Ctrl+G`)** and **Go to Symbol in Workspace (`#` / `Ctrl+T`)** (`menu_commands.rs`). |
 
 ---
 
@@ -350,8 +350,23 @@ Platform specifics:
 | Open Recent | `workbench.action.openRecent`, Ctrl+R | Quick pick (`QuickInputMode::Recent`) of recent folders (replace this window) and files. |
 | Save As / Save All | Ctrl+Shift+S / Ctrl+K S | `cx.prompt_for_new_path`; the editor becomes the new file's (language re-detected, LSP synced, Explorer refreshed). Save All asks a name for each untitled editor in turn. |
 | Close Editor / Close Window / Exit | Ctrl+W, Ctrl+Shift+W, File > Exit, title bar X, Alt+F4 | Unsaved editors: native "Do you want to save...?" (Save / Don't Save / Cancel; "Save All" for several). The window's `on_window_should_close` runs the same check; closing the last window quits. |
-| File menu | Title bar "File" | `FILE_MENU` dropdown with shortcut labels from the keybinding service. |
+| Reopen Closed Editor / Revert File / Clear Recently Opened | Ctrl+Shift+T, File menu | Last 20 closed editors with their caret; Revert reloads the file from disk. The File menu (Open Recent submenu included) is part of the menu bar, §9. |
 | Session | automatic | `<user data>/sessions/<FNV hash of the workspace path>.json`: open file editors (both groups), caret, active one; written whenever that set changes (pump) and on close; restored when the workspace opens without file arguments. |
 | Recent | automatic | `<user data>/recent.json` (20 folders, 20 files). Started without arguments, SabiCode reopens the most recent existing folder. |
 
 Editors are identified by `EditorTab::id` across the asynchronous dialogs. New windows are spawned with `CREATE_BREAKAWAY_FROM_JOB` (the job object allows breakaway) so they outlive the window that opened them. Without session or candidates the editor area shows the watermark (Open Folder, Open Recent entries).
+
+---
+
+## 9. Menu bar (`crates/sabicode-ui/src/menubar.rs`, `menu_commands.rs`, `nav_history.rs`)
+
+File, Edit, Selection, View, Go, Run, Terminal and Help, ported from `menubar.ts` and the `MenuId.Menubar*Menu` contributions.
+
+- `MENUS` holds the entries as data (`cmd`, `when`, `toggle`, submenus; `&&` marks the mnemonic). `when` (precondition) and `toggled` are context key expressions; shortcuts come from the keybinding service, so user keybindings show up. An entry exists only if its command does: `every_entry_has_a_command` fails otherwise. Open Recent is built when the File menu opens.
+- Mouse: a title opens on mouse down (press, drag, release works), pointing at another title switches, a click outside only closes (`render_menubar_backdrop`). Keyboard: Alt+letter (a key binding wins, and the terminal keeps its Alt keys), arrows, Home / End, Enter, Escape, mnemonics.
+- Keys reach the menu in the root's `on_key_down` (`menubar_key`), which stops them there: no shortcut, no text, no system beep.
+- The open menu is a `deferred` element under its title. GPUI does not allow `deferred` inside `deferred`, so the submenu is an absolute child of the same element. Webviews are hidden while a menu is open (native child windows draw above GPUI).
+- New commands go to `menu_command` (workbench) or `sabicode-editor/src/commands.rs` (editing), plus `WORKBENCH_COMMANDS` for the palette and `DEFAULT_KEYBINDINGS` for the key.
+- `nav_tick` runs every frame and records the caret: another file, or 10 or more lines away, adds a Go Back location; smaller moves update the current one.
+- Window frame: areas with a `WindowControlArea` (drag, maximize) and the top resize edge must `occlude()`. The root's `track_focus` prevents the default action of any mouse down it sees, and on Windows that action is the native drag / resize / maximize. The initial window fits the primary display minus 60 px per side (`initial_bounds`; GPUI only reports the whole display).
+- Not in the menus yet, because SabiCode does not have them: Auto Save, Word Wrap, zoom, Zen Mode, column selection, split terminal, conditional / function breakpoints, Emmet, Copy As.

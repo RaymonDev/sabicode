@@ -1,7 +1,7 @@
 //! File and window lifecycle (VS Code's `fileActions.ts`, `workspaceActions.ts`, `windowActions.ts` and the
 //! dirty-editor confirmation of `editorClose` / `lifecycleService`):
 //! - New File, Open File..., Open Folder..., Open Recent, New Window, Save As..., Save All, Close Window,
-//!   Exit, and the File menu in the title bar.
+//!   Exit, Reopen Closed Editor, Revert File and the Open Recent submenu (the menus are in `menubar.rs`).
 //! - "Do you want to save the changes...?" before an editor or the window closes with unsaved changes.
 //! - The workspace session (open editors, caret) saved as it changes and restored on the next start, and
 //!   the recent folders / files list (`sabicode_core::session`).
@@ -17,8 +17,8 @@ use gpui::{AnyWindowHandle, AppContext, Context, MouseButton, PathPromptOptions,
 use sabicode_core::session::{Recent, Session, SessionTab};
 use sabicode_editor::EditorTab;
 
-use crate::palette::{tc, tk};
-use crate::{InputFocus, QuickInputMode, SabiWorkbench, UI_FONT};
+use crate::palette::tc;
+use crate::{InputFocus, QuickInputMode, SabiWorkbench};
 
 /// Runs after the user answered a dialog (or right away when nothing needs asking).
 type Then = Box<dyn FnOnce(&mut SabiWorkbench, &mut Context<SabiWorkbench>)>;
@@ -31,8 +31,10 @@ pub struct FilesState {
     pub window: Option<AnyWindowHandle>,
     /// The window is closing for good (the dirty check passed or was answered).
     pub closing: bool,
-    /// File menu in the title bar.
-    pub menu_open: bool,
+    /// Editors closed in this session, the last one at the end (Reopen Closed Editor).
+    closed: Vec<SessionTab>,
+    /// Open Recent submenu, loaded when the File menu opens.
+    menu_recent: Vec<RecentItem>,
     /// File > Open Recent entries while the picker is open.
     recent: Vec<RecentItem>,
     /// Entry picked in Open Recent, opened by `sabicode.files.openRecentPick`.
@@ -43,30 +45,38 @@ pub struct FilesState {
     session_sig: u64,
 }
 
+/// How many closed editors can be reopened, and entries per group of the Open Recent submenu
+/// (`MenubarControl.MAX_MENU_RECENT_ENTRIES`).
+const MAX_CLOSED: usize = 20;
+const MAX_MENU_RECENT: usize = 10;
+
 #[derive(Clone)]
 struct RecentItem {
     path: PathBuf,
     folder: bool,
 }
 
-/// File menu entries (`None` = separator).
-const FILE_MENU: &[Option<(&str, &str)>] = &[
-    Some(("New File", "workbench.action.files.newUntitledFile")),
-    Some(("New Window", "workbench.action.newWindow")),
-    None,
-    Some(("Open File...", "workbench.action.files.openFile")),
-    Some(("Open Folder...", "workbench.action.files.openFolder")),
-    Some(("Open Recent...", "workbench.action.openRecent")),
-    None,
-    Some(("Save", "workbench.action.files.save")),
-    Some(("Save As...", "workbench.action.files.saveAs")),
-    Some(("Save All", "workbench.action.files.saveAll")),
-    None,
-    Some(("Close Editor", "workbench.action.closeActiveEditor")),
-    Some(("Close Window", "workbench.action.closeWindow")),
-    None,
-    Some(("Exit", "workbench.action.quit")),
-];
+impl FilesState {
+    /// Remembers an editor that is about to close.
+    pub(crate) fn note_closed(&mut self, tab: &EditorTab) {
+        let Some(path) = tab.file_path.clone().filter(|_| tab.webview.is_none()) else { return };
+        let position = tab.buffer.char_to_position(tab.primary_cursor().head.min(tab.buffer.len_chars()));
+        self.closed.retain(|c| c.path != path);
+        self.closed.push(SessionTab { path, line: position.line, column: position.character_utf16 });
+        if self.closed.len() > MAX_CLOSED {
+            self.closed.remove(0);
+        }
+    }
+
+    pub(crate) fn has_closed(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    pub(crate) fn has_menu_recent(&self) -> bool {
+        !self.menu_recent.is_empty()
+    }
+}
+
 
 impl SabiWorkbench {
     // ----------------------------------------------------------------------------------------------
@@ -83,13 +93,23 @@ impl SabiWorkbench {
             "workbench.action.openRecent" => self.files_open_recent(),
             "sabicode.files.openRecentPick" => {
                 if let Some(item) = self.files.pending_recent.take() {
-                    if item.folder {
-                        self.files_open_folder(item.path, false, cx);
-                    } else {
-                        self.files_open_paths(vec![item.path]);
+                    self.open_recent_item(item, cx);
+                }
+            }
+            "workbench.action.reopenClosedEditor" => {
+                while let Some(c) = self.files.closed.pop() {
+                    if c.path.is_file() {
+                        self.open_file_at_location(&c.path, c.line, c.column);
+                        break;
                     }
                 }
             }
+            "workbench.action.clearRecentFiles" => {
+                Recent::default().save();
+                self.files.menu_recent.clear();
+                self.status_message = "Recently opened cleared.".into();
+            }
+            "workbench.action.files.revert" => self.files_revert(),
             "workbench.action.files.save" => self.files_save_active(cx),
             "workbench.action.files.saveAs" => {
                 if let Some(id) = self.active_tab().map(|t| t.id) {
@@ -117,6 +137,27 @@ impl SabiWorkbench {
             Some((id, true)) => self.files_save_as(id, cx, None),
             Some(_) => self.save_active_tab(),
             None => {}
+        }
+    }
+
+    /// Revert File: drops the unsaved changes and loads the file from disk again.
+    fn files_revert(&mut self) {
+        let registry = std::sync::Arc::clone(&self.syntax_registry);
+        let Some(tab) = self.active_tab_mut().filter(|t| t.webview.is_none()) else { return };
+        let Some(path) = tab.file_path.clone() else { return };
+        match sabicode_fs::read_text_file(&path) {
+            Ok(decoded) => {
+                let position = tab.buffer.char_to_position(tab.primary_cursor().head.min(tab.buffer.len_chars()));
+                tab.buffer = sabicode_buffer::TextBuffer::from_text(&decoded.text);
+                tab.encoding = decoded.encoding;
+                tab.break_undo_group();
+                tab.attach_syntax(&registry);
+                tab.reveal_line_column(position.line, position.character_utf16);
+                self.status_message = format!("Reverted {}", display_name(&path));
+                self.lsp_sync_all();
+                self.refresh_git_state();
+            }
+            Err(e) => self.status_message = format!("Could not revert {}: {e}", path.display()),
         }
     }
 
@@ -193,7 +234,8 @@ impl SabiWorkbench {
     // Open Recent
     // ----------------------------------------------------------------------------------------------
 
-    fn files_open_recent(&mut self) {
+    /// Recently opened folders (except this one), then files, that still exist.
+    fn recent_items(&self) -> Vec<RecentItem> {
         let recent = Recent::load();
         let folders = recent
             .folders
@@ -201,7 +243,35 @@ impl SabiWorkbench {
             .filter(|p| p.is_dir() && !same_path(p, &self.workspace_root))
             .map(|path| RecentItem { path, folder: true });
         let files = recent.files.into_iter().filter(|p| p.is_file()).map(|path| RecentItem { path, folder: false });
-        self.files.recent = folders.chain(files).collect();
+        folders.chain(files).collect()
+    }
+
+    pub(crate) fn load_recent_for_menu(&mut self) {
+        self.files.menu_recent = self.recent_items();
+    }
+
+    /// Folders (or files) of the Open Recent submenu: index for [`Self::open_recent_from_menu`] and path.
+    pub(crate) fn recent_for_menu(&self, folders: bool) -> Vec<(usize, String)> {
+        let items = self.files.menu_recent.iter().enumerate().filter(|(_, r)| r.folder == folders);
+        items.take(MAX_MENU_RECENT).map(|(i, r)| (i, r.path.display().to_string())).collect()
+    }
+
+    pub(crate) fn open_recent_from_menu(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(item) = self.files.menu_recent.get(index).cloned() {
+            self.open_recent_item(item, cx);
+        }
+    }
+
+    fn open_recent_item(&mut self, item: RecentItem, cx: &mut Context<Self>) {
+        if item.folder {
+            self.files_open_folder(item.path, false, cx);
+        } else {
+            self.files_open_paths(vec![item.path]);
+        }
+    }
+
+    fn files_open_recent(&mut self) {
+        self.files.recent = self.recent_items();
         if self.files.recent.is_empty() {
             self.status_message = "No recently opened folders or files.".into();
             return;
@@ -498,79 +568,6 @@ impl SabiWorkbench {
             let root = self.workspace_root.clone();
             std::thread::spawn(move || session.save(&root));
         }
-    }
-
-    // ----------------------------------------------------------------------------------------------
-    // File menu
-    // ----------------------------------------------------------------------------------------------
-
-    pub(crate) fn render_file_menu(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if !self.files.menu_open {
-            return None;
-        }
-        let items = FILE_MENU.iter().map(|entry| match entry {
-            None => div().my(px(4.0)).h(px(1.0)).bg(tk("menu.separatorBackground", 0x454545)),
-            Some((label, cmd)) => {
-                let cmd = *cmd;
-                let shortcut = self.keybindings.label_for_command(cmd).unwrap_or_default();
-                div()
-                    .h(px(26.0))
-                    .px(px(12.0))
-                    .mx(px(4.0))
-                    .rounded(px(4.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(24.0))
-                    .text_color(tk("menu.foreground", 0xCCCCCC))
-                    .hover(|s| s.bg(tk("menu.selectionBackground", 0x0078D4)).cursor_pointer())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.files.menu_open = false;
-                            this.execute_palette_command(cmd, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .child(SharedString::from(*label))
-                    .child(div().text_size(px(12.0)).text_color(tk("descriptionForeground", 0x9D9D9D)).child(SharedString::from(shortcut)))
-            }
-        });
-        Some(
-            // A full-window layer under the menu closes it on any click outside.
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.files.menu_open = false;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(crate::vscode_layout::TITLE_BAR_HEIGHT_PX - 2.0))
-                        .left(px(38.0))
-                        .min_w(px(260.0))
-                        .py(px(4.0))
-                        .font_family(UI_FONT)
-                        .text_size(px(13.0))
-                        .bg(tk("menu.background", 0x1F1F1F))
-                        .border_1()
-                        .border_color(tk("menu.border", 0x454545))
-                        .rounded(px(4.0))
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .children(items),
-                ),
-        )
     }
 
     // ----------------------------------------------------------------------------------------------

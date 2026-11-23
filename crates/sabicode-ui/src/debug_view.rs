@@ -82,6 +82,22 @@ impl SabiWorkbench {
         self.status_message = format!("{} breakpoint at line {line_1based}", if added { "Added" } else { "Removed" });
     }
 
+    /// Enables, disables (`Some`) or removes (`None`) every breakpoint.
+    pub fn change_all_breakpoints(&mut self, enabled: Option<bool>) {
+        let files: Vec<PathBuf> = self.dbg.breakpoints.files().map(|(p, _)| p.clone()).collect();
+        match enabled {
+            Some(enabled) => self.dbg.breakpoints.set_all_enabled(enabled),
+            None => self.dbg.breakpoints.remove_all(),
+        }
+        self.save_breakpoints();
+        for f in files {
+            let list = self.dbg.breakpoints.for_file(&f).to_vec();
+            if let Some(s) = &mut self.dbg.session {
+                s.set_breakpoints(&f, &list);
+            }
+        }
+    }
+
     pub fn toggle_breakpoint_at_cursor(&mut self) {
         let Some(t) = self.active_tab() else { return };
         let Some(path) = t.file_path.clone() else { return };

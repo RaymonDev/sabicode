@@ -63,6 +63,10 @@ impl BreakpointStore {
         }
     }
 
+    pub fn set_all_enabled(&mut self, enabled: bool) {
+        self.files.values_mut().flatten().for_each(|b| b.enabled = enabled);
+    }
+
     pub fn remove_all(&mut self) {
         self.files.clear();
     }
@@ -110,6 +114,9 @@ mod tests {
         assert!(s.toggle(f, 1));
         assert_eq!(s.for_file(f).iter().map(|b| b.line).collect::<Vec<_>>(), [1, 3]);
         assert!(!s.toggle(f, 1));
+        s.set_all_enabled(false);
+        assert!(!s.for_file(f)[0].enabled);
+        s.set_all_enabled(true);
         s.shift_lines(f, 2, 2);
         assert_eq!(s.for_file(f)[0].line, 5);
         let dir = std::env::temp_dir().join(format!("sabicode_bp_{}", std::process::id()));

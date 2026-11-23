@@ -412,24 +412,9 @@ impl SabiWorkbench {
 
     /// Writes `workbench.colorTheme` to user `settings.json` (keeping its comments) and applies it.
     pub fn set_color_theme(&mut self, theme_id: &str) {
-        let Some(path) = paths::user_settings_path() else { return };
-        let current = fs::read_to_string(&path).unwrap_or_default();
-        let updated = sabicode_core::set_jsonc_property(&current, "workbench.colorTheme", &serde_json::json!(theme_id));
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if self.write_user_setting("workbench.colorTheme", serde_json::json!(theme_id)) {
+            self.apply_color_theme_setting();
         }
-        if let Err(e) = fs::write(&path, &updated) {
-            self.status_message = format!("Could not write settings.json: {e}");
-            return;
-        }
-        // Keep an open settings.json editor in sync.
-        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
-            if tab.file_path.as_deref() == Some(path.as_path()) && !tab.buffer.is_dirty() {
-                tab.buffer = sabicode_buffer::TextBuffer::from_text(&updated);
-            }
-        }
-        let _ = self.config.load_jsonc(ConfigTarget::User, &updated);
-        self.apply_color_theme_setting();
     }
 
     /// Opens the details editor for an extension, loading its README in the background.

@@ -12,6 +12,8 @@ use sabicode_syntax::{
     HighlightSpan, LanguageInfo, SyntaxRegistry, compute_fold_regions, highlight_line, spans_from_tokens,
 };
 use sabicode_theme::{ResolvedTokenStyle, Rgba, VsCodeTheme};
+mod commands;
+
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -402,6 +404,8 @@ pub struct EditorTab {
     pub find_query: String,
     pub replace_text: String,
     pub find_open: bool,
+    /// The find widget shows its replace row.
+    pub replace_open: bool,
     pub git_head_text: Option<String>,
     view_cache: RefCell<Option<DocumentViewCache>>,
     /// TextMate grammar registry + root scope for this document's language, if it has a grammar.
@@ -448,6 +452,7 @@ impl EditorTab {
             find_query: String::new(),
             replace_text: String::new(),
             find_open: false,
+            replace_open: false,
             git_head_text: None,
             view_cache: RefCell::new(None),
             syntax: None,

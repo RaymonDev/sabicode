@@ -169,12 +169,24 @@ impl KeybindingService {
         ("ctrl+k ctrl+o", "workbench.action.files.openFolder", None),
         ("ctrl+r", "workbench.action.openRecent", None),
         ("ctrl+shift+w", "workbench.action.closeWindow", None),
+        ("ctrl+shift+t", "workbench.action.reopenClosedEditor", None),
         ("ctrl+w", "workbench.action.closeActiveEditor", None),
         ("ctrl+f4", "workbench.action.closeActiveEditor", None),
         ("ctrl+\\", "workbench.action.splitEditor", None),
         ("ctrl+tab", "workbench.action.nextEditor", None),
         ("ctrl+pagedown", "workbench.action.nextEditor", None),
         ("ctrl+pageup", "workbench.action.previousEditor", None),
+        ("ctrl+1", "workbench.action.focusFirstEditorGroup", None),
+        ("ctrl+2", "workbench.action.focusSecondEditorGroup", None),
+        // Navigation
+        ("alt+left", "workbench.action.navigateBack", None),
+        ("alt+right", "workbench.action.navigateForward", None),
+        ("ctrl+k ctrl+q", "workbench.action.navigateToLastEditLocation", None),
+        ("ctrl+g", "workbench.action.gotoLine", None),
+        ("ctrl+t", "workbench.action.showAllSymbols", None),
+        ("shift+f8", "editor.action.marker.prevInFiles", Some("editorFocus")),
+        ("alt+f5", "workbench.action.editor.nextChange", Some("editorTextFocus")),
+        ("shift+alt+f5", "workbench.action.editor.previousChange", Some("editorTextFocus")),
         // Quick input
         ("ctrl+p", "workbench.action.quickOpen", None),
         ("ctrl+e", "workbench.action.quickOpen", None),
@@ -190,6 +202,10 @@ impl KeybindingService {
         ("ctrl+shift+h", "workbench.action.replaceInFiles", None),
         ("ctrl+shift+g", "workbench.view.scm", None),
         ("ctrl+shift+x", "workbench.view.extensions", None),
+        ("ctrl+shift+d", "workbench.view.debug", None),
+        ("ctrl+shift+u", "workbench.action.output.toggleOutput", None),
+        ("ctrl+shift+y", "workbench.debug.action.toggleRepl", None),
+        ("f11", "workbench.action.toggleFullScreen", None),
         ("ctrl+shift+m", "workbench.actions.view.problems", None),
         ("ctrl+b", "workbench.action.toggleSidebarVisibility", None),
         ("ctrl+j", "workbench.action.togglePanel", None),
@@ -197,10 +213,28 @@ impl KeybindingService {
         ("ctrl+shift+`", "workbench.action.terminal.new", None),
         ("ctrl+k ctrl+s", "workbench.action.openGlobalKeybindings", None),
         ("ctrl+,", "workbench.action.openSettingsJson", None),
+        ("ctrl+k ctrl+t", "workbench.action.selectTheme", None),
         // Editor
         ("ctrl+f", "actions.find", Some("editorFocus")),
         ("f3", "editor.action.nextMatchFindAction", Some("editorFocus")),
         ("enter", "editor.action.nextMatchFindAction", Some("findInputFocussed")),
+        ("shift+f3", "editor.action.previousMatchFindAction", Some("editorFocus")),
+        ("shift+enter", "editor.action.previousMatchFindAction", Some("findInputFocussed")),
+        ("ctrl+h", "editor.action.startFindReplaceAction", Some("editorFocus")),
+        ("enter", "editor.action.replaceOne", Some("replaceInputFocussed")),
+        ("ctrl+shift+1", "editor.action.replaceOne", Some("editorFocus && findWidgetVisible")),
+        ("ctrl+alt+enter", "editor.action.replaceAll", Some("editorFocus && findWidgetVisible")),
+        // Lines and cursors (`linesOperations.ts`, `multicursor.ts`, `comment.ts`, `bracketMatching.ts`)
+        ("shift+alt+up", "editor.action.copyLinesUpAction", Some("editorTextFocus")),
+        ("shift+alt+down", "editor.action.copyLinesDownAction", Some("editorTextFocus")),
+        ("alt+up", "editor.action.moveLinesUpAction", Some("editorTextFocus")),
+        ("alt+down", "editor.action.moveLinesDownAction", Some("editorTextFocus")),
+        ("ctrl+alt+up", "editor.action.insertCursorAbove", Some("editorTextFocus")),
+        ("ctrl+alt+down", "editor.action.insertCursorBelow", Some("editorTextFocus")),
+        ("shift+alt+i", "editor.action.insertCursorAtEndOfEachLineSelected", Some("editorTextFocus")),
+        ("ctrl+shift+l", "editor.action.selectHighlights", Some("editorFocus")),
+        ("shift+alt+a", "editor.action.blockComment", Some("editorTextFocus")),
+        ("ctrl+shift+\\", "editor.action.jumpToBracket", Some("editorTextFocus")),
         ("ctrl+a", "editor.action.selectAll", Some("editorTextFocus")),
         ("ctrl+c", "editor.action.clipboardCopyAction", Some("editorTextFocus")),
         ("ctrl+insert", "editor.action.clipboardCopyAction", Some("editorTextFocus")),
@@ -208,6 +242,8 @@ impl KeybindingService {
         ("shift+delete", "editor.action.clipboardCutAction", Some("editorTextFocus")),
         ("ctrl+v", "editor.action.clipboardPasteAction", Some("editorTextFocus")),
         ("shift+insert", "editor.action.clipboardPasteAction", Some("editorTextFocus")),
+        ("ctrl+v", "editor.action.clipboardPasteAction", Some("inputFocus")),
+        ("shift+insert", "editor.action.clipboardPasteAction", Some("inputFocus")),
         ("ctrl+z", "undo", Some("editorTextFocus")),
         ("ctrl+y", "redo", Some("editorTextFocus")),
         ("ctrl+shift+z", "redo", Some("editorTextFocus")),
@@ -292,6 +328,11 @@ impl KeybindingService {
             .find(|r| r.user && r.command == command)
             .or_else(|| rules.iter().find(|r| !r.user && r.command == command))
             .map(|r| r.chord.label())
+    }
+
+    /// Whether pressing `stroke` now would run a command or start a chord.
+    pub fn is_bound(&self, stroke: &Keystroke, ctx: &ContextKeyService) -> bool {
+        self.rules.read().iter().any(|r| r.chord.0.first() == Some(stroke) && ctx.matches(r.when.as_deref()))
     }
 
     /// True while the first stroke(s) of a multi-stroke chord have been pressed.
@@ -454,6 +495,10 @@ mod tests {
         );
         assert_eq!(kb.label_for_command("workbench.action.showCommands").as_deref(), Some("Ctrl+Shift+P"));
         assert_eq!(kb.label_for_command("workbench.action.openGlobalKeybindings").as_deref(), Some("Ctrl+K Ctrl+S"));
+        // `is_bound` looks without starting a chord.
+        assert!(kb.is_bound(&Keystroke::parse("ctrl+k").unwrap(), &ctx));
+        assert!(!kb.is_bound(&Keystroke::parse("alt+f").unwrap(), &ctx));
+        assert!(!kb.has_pending_chord());
         kb.load_jsonc(r#"[{ "key": "f1", "command": "workbench.action.quickOpen" }]"#).unwrap();
         assert_eq!(kb.label_for_command("workbench.action.quickOpen").as_deref(), Some("F1"));
     }

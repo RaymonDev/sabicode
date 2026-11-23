@@ -46,6 +46,9 @@ use std::sync::Arc;
 
 mod debug_view;
 mod files_view;
+mod menu_commands;
+mod menubar;
+mod nav_history;
 mod palette;
 pub mod perf;
 mod tasks_view;
@@ -168,6 +171,7 @@ pub enum InputFocus {
     SearchQuery,
     SearchReplace,
     EditorFind,
+    EditorReplace,
     ScmCommitMessage,
     Terminal,
     ExtensionsSearch,
@@ -213,6 +217,36 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("workbench.action.newWindow", "", "New Window"),
     ("workbench.action.closeWindow", "", "Close Window"),
     ("workbench.action.quit", "File", "Exit"),
+    ("workbench.action.files.revert", "File", "Revert File"),
+    ("workbench.action.clearRecentFiles", "File", "Clear Recently Opened..."),
+    ("workbench.action.reopenClosedEditor", "View", "Reopen Closed Editor"),
+    ("workbench.view.search", "View", "Show Search"),
+    ("workbench.view.debug", "View", "Show Run and Debug"),
+    ("workbench.action.output.toggleOutput", "View", "Toggle Output"),
+    ("workbench.debug.action.toggleRepl", "View", "Debug Console"),
+    ("workbench.action.toggleFullScreen", "View", "Toggle Full Screen"),
+    ("workbench.action.toggleStatusbarVisibility", "View", "Toggle Status Bar Visibility"),
+    ("workbench.action.editorLayoutSingle", "View", "Single Column Editor Layout"),
+    ("workbench.action.editorLayoutTwoColumns", "View", "Two Columns Editor Layout"),
+    ("workbench.action.focusFirstEditorGroup", "View", "Focus First Editor Group"),
+    ("workbench.action.focusSecondEditorGroup", "View", "Focus Second Editor Group"),
+    ("workbench.action.focusNextGroup", "View", "Focus Next Editor Group"),
+    ("workbench.action.focusPreviousGroup", "View", "Focus Previous Editor Group"),
+    ("workbench.action.navigateBack", "Go", "Go Back"),
+    ("workbench.action.navigateForward", "Go", "Go Forward"),
+    ("workbench.action.navigateToLastEditLocation", "Go", "Go to Last Edit Location"),
+    ("workbench.action.showAllSymbols", "Go", "Go to Symbol in Workspace..."),
+    ("workbench.action.gotoLine", "Go", "Go to Line/Column..."),
+    ("workbench.action.editor.nextChange", "Go", "Go to Next Change"),
+    ("workbench.action.editor.previousChange", "Go", "Go to Previous Change"),
+    ("workbench.action.selectTheme", "Preferences", "Color Theme"),
+    ("workbench.action.terminal.runActiveFile", "Terminal", "Run Active File In Active Terminal"),
+    ("workbench.action.terminal.runSelectedText", "Terminal", "Run Selected Text In Active Terminal"),
+    ("workbench.action.openDocumentationUrl", "Help", "Documentation"),
+    ("update.showCurrentReleaseNotes", "Help", "Show Release Notes"),
+    ("workbench.action.openIssueReporter", "Help", "Report Issue..."),
+    ("workbench.action.openLicenseUrl", "Help", "View License"),
+    ("workbench.action.showAboutDialog", "Help", "About"),
     ("workbench.action.terminal.new", "Terminal", "Create New Terminal"),
     ("workbench.action.terminal.toggleTerminal", "Terminal", "Toggle Terminal"),
     ("workbench.action.terminal.kill", "Terminal", "Kill the Active Terminal Instance"),
@@ -228,6 +262,24 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("editor.action.selectAll", "Selection", "Select All"),
     ("editor.action.commentLine", "Edit", "Toggle Line Comment"),
     ("editor.action.addSelectionToNextFindMatch", "Selection", "Add Selection To Next Find Match"),
+    ("editor.action.addSelectionToPreviousFindMatch", "Selection", "Add Selection to Previous Find Match"),
+    ("editor.action.selectHighlights", "Selection", "Select All Occurrences of Find Match"),
+    ("editor.action.insertCursorAbove", "Selection", "Add Cursor Above"),
+    ("editor.action.insertCursorBelow", "Selection", "Add Cursor Below"),
+    ("editor.action.insertCursorAtEndOfEachLineSelected", "Selection", "Add Cursors to Line Ends"),
+    ("editor.action.copyLinesUpAction", "Editor", "Copy Line Up"),
+    ("editor.action.copyLinesDownAction", "Editor", "Copy Line Down"),
+    ("editor.action.moveLinesUpAction", "Editor", "Move Line Up"),
+    ("editor.action.moveLinesDownAction", "Editor", "Move Line Down"),
+    ("editor.action.duplicateSelection", "Editor", "Duplicate Selection"),
+    ("editor.action.blockComment", "Edit", "Toggle Block Comment"),
+    ("editor.action.startFindReplaceAction", "Edit", "Replace"),
+    ("editor.action.nextMatchFindAction", "Edit", "Find Next"),
+    ("editor.action.previousMatchFindAction", "Edit", "Find Previous"),
+    ("editor.action.replaceOne", "Edit", "Replace Next Match"),
+    ("editor.action.replaceAll", "Edit", "Replace All Matches"),
+    ("editor.action.jumpToBracket", "Editor", "Go to Bracket"),
+    ("editor.action.marker.prevInFiles", "Editor", "Go to Previous Problem in Files (Error, Warning, Info)"),
     ("editor.action.triggerSuggest", "Editor", "Trigger Suggest"),
     ("editor.action.showHover", "Editor", "Show or Focus Hover"),
     ("editor.action.revealDefinition", "Editor", "Go to Definition"),
@@ -270,6 +322,11 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("editor.debug.action.toggleBreakpoint", "Debug", "Toggle Breakpoint"),
     ("workbench.debug.viewlet.action.removeAllBreakpoints", "Debug", "Remove All Breakpoints"),
     ("debug.addConfiguration", "Debug", "Add Configuration..."),
+    ("workbench.action.debug.configure", "Debug", "Open launch.json"),
+    ("workbench.action.debug.continue", "Debug", "Continue"),
+    ("workbench.debug.viewlet.action.enableAllBreakpoints", "Debug", "Enable All Breakpoints"),
+    ("workbench.debug.viewlet.action.disableAllBreakpoints", "Debug", "Disable All Breakpoints"),
+    ("debug.installAdditionalDebuggers", "Debug", "Install Additional Debuggers..."),
 ];
 
 /// Commands that still reach the workbench while the terminal has focus; every other key goes to the
@@ -316,6 +373,8 @@ pub enum QuickInputMode {
     References,
     /// File > Open Recent.
     Recent,
+    /// Preferences: Color Theme.
+    Theme,
 }
 
 pub struct SabiWorkbench {
@@ -333,6 +392,11 @@ pub struct SabiWorkbench {
     /// Extension host (Phase 6): commands, status bar items, output, notifications from extensions.
     pub xh: exthost_view::ExtHostState,
     pub files: files_view::FilesState,
+    /// Title bar menus, and the color themes of the theme picker.
+    pub menubar: menubar::MenubarState,
+    theme_pick: Vec<sabicode_theme::ColorThemeContribution>,
+    /// Go Back / Go Forward.
+    nav: nav_history::NavHistory,
     /// Extension language features, tree views, terminals and source control (Phase 6, Tiers 2–3).
     pub xf: exthost_features::FeatureState,
     /// Debugging (Phase 7): breakpoints, the active debug session, Debug Console, watches.
@@ -854,6 +918,9 @@ impl SabiWorkbench {
             ext: Default::default(),
             xh: Default::default(),
             files: Default::default(),
+            menubar: Default::default(),
+            theme_pick: Vec::new(),
+            nav: Default::default(),
             xf: Default::default(),
             dbg: Default::default(),
             tasks: Default::default(),
@@ -1150,6 +1217,7 @@ impl SabiWorkbench {
     pub fn close_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             let closed = self.tabs.remove(idx);
+            self.files.note_closed(&closed);
             if let Some(h) = closed.webview {
                 self.webview_closed(h);
             }
@@ -1169,7 +1237,9 @@ impl SabiWorkbench {
 
     pub fn close_split_tab(&mut self, idx: usize) {
         if idx < self.split_tabs.len() {
-            if let Some(h) = self.split_tabs.remove(idx).webview {
+            let closed = self.split_tabs.remove(idx);
+            self.files.note_closed(&closed);
+            if let Some(h) = closed.webview {
                 self.webview_closed(h);
             }
             if self.split_tabs.is_empty() {
@@ -1590,8 +1660,8 @@ impl SabiWorkbench {
             .collect()
     }
 
-    /// `F8` Go to Next Problem in Files.
-    fn goto_next_problem(&mut self) {
+    /// `F8` / `Shift+F8`: Go to Next / Previous Problem in Files.
+    pub(crate) fn goto_problem(&mut self, forward: bool) {
         let mut all = self.lsp_engine.diagnostics.clone();
         if all.is_empty() {
             self.status_message = "No problems have been detected in the workspace.".into();
@@ -1603,11 +1673,10 @@ impl SabiWorkbench {
             .and_then(|t| t.file_path.clone().map(|p| (p, t.primary_lsp_position())));
         let next = cur
             .and_then(|(p, (l, c))| {
-                all.iter()
-                    .find(|d| (&d.file_path, d.line, d.column) > (&p, l, c))
-                    .cloned()
+                let at = |d: &&DiagnosticMarker| (&d.file_path, d.line, d.column).cmp(&(&p, l, c));
+                if forward { all.iter().find(|d| at(d).is_gt()) } else { all.iter().rev().find(|d| at(d).is_lt()) }.cloned()
             })
-            .unwrap_or_else(|| all[0].clone());
+            .unwrap_or_else(|| if forward { all[0].clone() } else { all[all.len() - 1].clone() });
         self.status_message = format!("{}: {}", next.file_name, next.message);
         self.open_file_at_location(&next.file_path, next.line, next.column);
     }
@@ -1852,6 +1921,12 @@ impl SabiWorkbench {
             self.tasks_filtered().len()
         } else if self.quick_input_mode == QuickInputMode::Recent {
             self.recent_count()
+        } else if self.quick_input_mode == QuickInputMode::Theme {
+            self.themes_filtered().len()
+        } else if q.starts_with(':') {
+            1
+        } else if q.starts_with('#') {
+            self.filtered_workspace_symbols().len()
         } else if q.starts_with('>') {
             self.filtered_palette_commands().len()
         } else if q.starts_with('@') {
@@ -1881,6 +1956,7 @@ impl SabiWorkbench {
             "workbench.action.quickOpenSelectNext"
                 | "workbench.action.quickOpenSelectPrevious"
                 | "workbench.action.acceptSelectedQuickOpenItem"
+                | "editor.action.clipboardPasteAction"
         );
         if !keeps_quick_input && self.quick_input_open {
             self.quick_input_open = false;
@@ -1891,6 +1967,10 @@ impl SabiWorkbench {
         }
         // New / open / save / close: files_view.rs.
         if self.files_command(id, cx) {
+            return;
+        }
+        // Commands of the menu bar: menu_commands.rs.
+        if self.menu_command(id, cx) {
             return;
         }
         match id {
@@ -1929,15 +2009,6 @@ impl SabiWorkbench {
             "workbench.action.debug.stepOut" => self.debug_step("out"),
             "editor.debug.action.toggleBreakpoint" => self.toggle_breakpoint_at_cursor(),
             "debug.addConfiguration" => self.open_launch_json(),
-            "workbench.debug.viewlet.action.removeAllBreakpoints" => {
-                let files: Vec<PathBuf> = self.dbg.breakpoints.files().map(|(p, _)| p.clone()).collect();
-                self.dbg.breakpoints.remove_all();
-                if let Some(s) = &mut self.dbg.session {
-                    for f in files {
-                        s.set_breakpoints(&f, &[]);
-                    }
-                }
-            }
             "workbench.action.closeQuickOpen" => {
                 if self.quick_input_mode == QuickInputMode::Extension {
                     self.exthost_cancel_quick();
@@ -1976,11 +2047,13 @@ impl SabiWorkbench {
             "closeFindWidget" => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.find_open = false;
+                    tab.replace_open = false;
                 }
                 self.input_focus = InputFocus::Editor;
             }
             "actions.find" => {
                 if let Some(tab) = self.active_tab_mut() {
+                    tab.seed_find_from_selection();
                     tab.find_open = true;
                     self.input_focus = InputFocus::EditorFind;
                 }
@@ -2032,6 +2105,7 @@ impl SabiWorkbench {
             }
             "editor.action.clipboardPasteAction" => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                    && !self.paste_into_focused_input(&text, cx)
                     && let Some(tab) = self.active_tab_mut()
                 {
                     tab.insert_text(&text);
@@ -2043,7 +2117,7 @@ impl SabiWorkbench {
             "editor.action.revealDefinition" => self.trigger_go_to_definition(),
             "editor.action.rename" => self.start_rename(),
             "editor.action.formatDocument" => self.format_document(),
-            "editor.action.marker.nextInFiles" => self.goto_next_problem(),
+            "editor.action.marker.nextInFiles" => self.goto_problem(true),
             "editor.action.quickFix" | "editor.action.refactor" | "editor.action.sourceAction" => self.lang_quick_fix(),
             "editor.action.triggerParameterHints" => self.lang_request_signature(1, None),
             "closeParameterHints" => self.lang.sig = None,
@@ -2142,14 +2216,6 @@ impl SabiWorkbench {
             }
             // Editors & files
             "workbench.action.splitEditor" => self.split_editor_right(),
-            "workbench.action.files.save" => self.save_active_tab(),
-            "workbench.action.closeActiveEditor" => {
-                if self.focused_group == 1 && self.split_editor_active {
-                    self.close_split_tab(self.active_split_tab_idx);
-                } else {
-                    self.close_tab(self.active_tab_idx);
-                }
-            }
             "workbench.action.nextEditor" | "workbench.action.previousEditor" => {
                 let forward = id == "workbench.action.nextEditor";
                 let (len, idx) = if self.focused_group == 1 && self.split_editor_active {
@@ -2194,6 +2260,10 @@ impl SabiWorkbench {
             self.recent_accept();
             return;
         }
+        if self.quick_input_mode == QuickInputMode::Theme {
+            self.accept_theme();
+            return;
+        }
         if self.quick_input_mode == QuickInputMode::Extension {
             self.exthost_accept_quick();
             return;
@@ -2222,6 +2292,10 @@ impl SabiWorkbench {
                     tab.reveal_line_column(line, col);
                 }
             }
+        } else if trimmed.starts_with(':') {
+            self.accept_goto_line();
+        } else if trimmed.starts_with('#') {
+            self.accept_workspace_symbol();
         } else {
             let files = self.filtered_quick_open_files();
             if let Some(fm) = files.get(self.quick_input_selected_idx) {
@@ -2240,7 +2314,7 @@ impl SabiWorkbench {
         let editor_text_focus = has_tab && !self.quick_input_open && self.input_focus == InputFocus::Editor;
         let editor_focus = has_tab
             && !self.quick_input_open
-            && matches!(self.input_focus, InputFocus::Editor | InputFocus::EditorFind);
+            && matches!(self.input_focus, InputFocus::Editor | InputFocus::EditorFind | InputFocus::EditorReplace);
         ck.set_bool("editorTextFocus", editor_text_focus);
         ck.set_bool("editorFocus", editor_focus);
         ck.set_bool("inQuickOpen", self.quick_input_open);
@@ -2252,6 +2326,7 @@ impl SabiWorkbench {
         ck.set_bool("inlineSuggestionVisible", editor_text_focus && self.extra_ghost_visible());
         ck.set_bool("findWidgetVisible", self.active_tab().is_some_and(|t| t.find_open));
         ck.set_bool("findInputFocussed", self.input_focus == InputFocus::EditorFind);
+        ck.set_bool("replaceInputFocussed", self.input_focus == InputFocus::EditorReplace && !self.quick_input_open);
         ck.set_bool("terminalFocus", self.input_focus == InputFocus::Terminal && !self.quick_input_open);
         ck.set_bool("scmInputFocus", self.input_focus == InputFocus::ScmCommitMessage);
         ck.set_bool(
@@ -2264,6 +2339,30 @@ impl SabiWorkbench {
         );
         ck.set_bool("sideBarVisible", self.sidebar_visible);
         ck.set_bool("panelVisible", self.panel_visible);
+        ck.set_bool("statusBarVisible", self.status_bar_visible());
+        ck.set_bool("isFullscreen", self.menubar.fullscreen);
+        ck.set_bool("editorIsOpen", has_tab);
+        let active_editor = match self.active_tab() {
+            _ if self.ext.details_active && self.ext.details.is_some() && self.focused_group == 0 => "workbench.editor.extension",
+            Some(t) if t.webview.is_some() => "WebviewEditor",
+            Some(_) => menubar::TEXT_EDITOR,
+            None => "",
+        };
+        ck.set_str("activeEditor", active_editor);
+        ck.set_bool("activeEditorHasFile", self.active_tab().is_some_and(|t| t.file_path.is_some()));
+        ck.set_bool(
+            "activeEditorCanRevert",
+            self.active_tab().is_some_and(|t| t.file_path.is_some() && t.webview.is_none() && t.is_dirty()),
+        );
+        ck.set_bool("dirtyWorkingCopies", self.tabs.iter().chain(&self.split_tabs).any(EditorTab::is_dirty));
+        ck.set_bool("multipleEditorGroups", self.split_editor_active);
+        ck.set_bool("canReopenClosedEditor", self.files.has_closed());
+        ck.set_bool("recentlyOpened", self.files.has_menu_recent());
+        ck.set_bool("canNavigateBack", self.nav.can_go_back());
+        ck.set_bool("canNavigateForward", self.nav.can_go_forward());
+        ck.set_bool("canNavigateToLastEditLocation", self.nav.has_last_edit());
+        ck.set_bool("taskRunning", !self.tasks.running.is_empty());
+        ck.set_bool("breakpointsExist", !self.dbg.breakpoints.is_empty());
         ck.set_bool("inDebugMode", self.dbg.session.is_some());
         ck.set("debugState", sabicode_core::ContextValue::String(self.debug_state_label().to_string()));
         if let Some(tab) = self.active_tab() {
@@ -2296,6 +2395,10 @@ impl SabiWorkbench {
             key.as_str(),
             "" | "shift" | "control" | "alt" | "platform" | "function" | "capslock"
         ) {
+            return;
+        }
+        // Usually done before (the root's key handler), except for keys coming from a webview.
+        if self.menubar_key(ks, cx) {
             return;
         }
         self.update_context_keys();
@@ -2431,10 +2534,27 @@ impl SabiWorkbench {
                         tab.find_query.pop();
                         tab.find_next();
                     }
+                    "tab" if tab.replace_open => self.input_focus = InputFocus::EditorReplace,
                     _ => {
                         if let Some(ch) = typed {
                             tab.find_query.push_str(ch);
                             tab.find_next();
+                        }
+                    }
+                }
+            }
+            InputFocus::EditorReplace => {
+                let Some(tab) = self.active_tab_mut() else {
+                    return;
+                };
+                match key {
+                    "backspace" => {
+                        tab.replace_text.pop();
+                    }
+                    "tab" => self.input_focus = InputFocus::EditorFind,
+                    _ => {
+                        if let Some(ch) = typed {
+                            tab.replace_text.push_str(ch);
                         }
                     }
                 }
@@ -3064,7 +3184,6 @@ impl SabiWorkbench {
         let tab_active_top = self.c("tab.activeBorderTop", 0x0078D4);
         let tab_inactive_bg = self.c("tab.inactiveBackground", 0x181818);
         let tab_inactive_fg = self.c("tab.inactiveForeground", 0x9D9D9D);
-        let act_border = self.c("activityBar.activeBorder", 0x0078D4);
 
         let (group_tabs, active_idx) = if group_idx == 0 {
             (&self.tabs, self.active_tab_idx)
@@ -3197,8 +3316,8 @@ impl SabiWorkbench {
         let lens_above = lens_lines.keys().filter(|l| **l >= cur_tab.scroll_top_line && **l <= caret_line).count() as f32;
         let sel_bg = self.c("editor.selectionBackground", 0x264F78);
         let caret_col = self.c("editorCursor.foreground", 0xAEAFAD);
-        let find_open = cur_tab.find_open;
-        let find_query = cur_tab.find_query.clone();
+        let find_bar_height = menu_commands::find_bar_height(cur_tab);
+        let find_widget = cur_tab.find_open.then(|| self.render_find_widget(group_idx, cur_tab, cx));
 
         // Breakpoints and the current stack frame of this editor (glyph margin decorations).
         let cur_path = cur_tab.file_path.clone();
@@ -3217,7 +3336,7 @@ impl SabiWorkbench {
             let word_len = cur_tab.prefix_at_primary_cursor().0.chars().count();
             let row = pos.line.saturating_sub(cur_tab.scroll_top_line) as f32 + lens_above;
             let top_of_code = vscode_layout::EDITOR_TAB_HEIGHT_PX
-                + if find_open { 34.0 } else { vscode_layout::BREADCRUMBS_HEIGHT_PX }
+                + find_bar_height
                 + 2.0;
             let line_top = top_of_code + row * EDITOR_LINE_HEIGHT_PX;
             let rows = self.suggest_items.len().min(12) as f32;
@@ -3394,22 +3513,18 @@ impl SabiWorkbench {
             // 22px Breadcrumbs Bar (breadcrumbscontrol.css) + In-Editor Find Widget (`findWidget.css`)
             .child(
                 div()
-                    .h(if find_open {
-                        px(34.0)
-                    } else {
-                        px(vscode_layout::BREADCRUMBS_HEIGHT_PX)
-                    })
+                    .h(px(find_bar_height))
                     .w_full()
                     .bg(ed_bg)
                     .px(px(16.0))
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .text_size(px(12.0))
                     .text_color(tc(0x9D9D9D))
                     .child(
-                        div().flex().flex_row().items_center().gap(px(4.0)).children(
+                        div().h(px(find_bar_height.min(34.0))).flex().flex_row().items_center().gap(px(4.0)).children(
                             breadcrumb_segments.iter().enumerate().map(|(i, seg)| {
                                 let is_last = i + 1 == breadcrumb_segments.len();
                                 let f_icon = active_file_icon.clone();
@@ -3427,95 +3542,7 @@ impl SabiWorkbench {
                             }),
                         ),
                     )
-                    // In-Editor Find Widget (`findWidget.css` - 32px height, `#202020` bg, `1px solid #454545` border)
-                    .children(find_open.then(|| {
-                        let find_focused = self.input_focus == InputFocus::EditorFind;
-                        div()
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .bg(tc(0x202020))
-                            .border_1()
-                            .border_color(tc(0x454545))
-                            .rounded(px(4.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_color(tc(0xCCCCCC))
-                            .child(codicon(codicons::SEARCH, 14.0))
-                            .child(
-                                div()
-                                    .w(px(160.0))
-                                    .h(px(22.0))
-                                    .px(px(6.0))
-                                    .bg(tc(0x313131))
-                                    .border_1()
-                                    .border_color(if find_focused {
-                                        act_border
-                                    } else {
-                                        tc(0x3C3C3C)
-                                    })
-                                    .rounded(px(2.0))
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.focused_group = group_idx;
-                                            this.input_focus = InputFocus::EditorFind;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(if find_query.is_empty() {
-                                        SharedString::from("Find")
-                                    } else {
-                                        SharedString::from(find_query)
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(2.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
-                                    .child(codicon(codicons::ARROW_RIGHT, 14.0))
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.focused_group = group_idx;
-                                            if let Some(t) = this.active_tab_mut() {
-                                                t.find_next();
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(2.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
-                                    .child(codicon(codicons::CLOSE, 14.0))
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.focused_group = group_idx;
-                                            if let Some(t) = this.active_tab_mut() {
-                                                t.find_open = false;
-                                            }
-                                            this.input_focus = InputFocus::Editor;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                    })),
+                    .children(find_widget),
             )
             // Code Editor Surface ("Consolas" 14px, 19px line height) + Minimap
             .child(
@@ -3945,7 +3972,7 @@ impl SabiWorkbench {
                     }),
             )
             // A webview panel covers the editor area below the tab bar.
-            .children(cur_tab.webview.filter(|_| !self.quick_input_open).map(|h| {
+            .children(cur_tab.webview.filter(|_| !self.quick_input_open && !self.menubar.is_open()).map(|h| {
                 div()
                     .absolute()
                     .top(px(vscode_layout::EDITOR_TAB_HEIGHT_PX))
@@ -3972,7 +3999,9 @@ impl SabiWorkbench {
         let query_str = self.quick_input_query.clone();
         let seti = self.seti_icons.clone();
 
-        let list_rows: Vec<gpui::Div> = if self.quick_input_mode == QuickInputMode::References {
+        let list_rows: Vec<gpui::Div> = if let Some(rows) = self.render_menu_pick_rows(cx) {
+            rows
+        } else if self.quick_input_mode == QuickInputMode::References {
             self.render_ref_rows(cx)
         } else if self.quick_input_mode == QuickInputMode::Recent {
             self.render_recent_rows(cx)
@@ -4278,6 +4307,8 @@ impl SabiWorkbench {
                             })
                             .child(if query_str.is_empty() && self.quick_input_mode == QuickInputMode::Task {
                                 SharedString::from("Select the task to run").into_any_element()
+                            } else if query_str.is_empty() && self.quick_input_mode == QuickInputMode::Theme {
+                                SharedString::from("Select Color Theme").into_any_element()
                             } else if query_str.is_empty() && self.quick_input_mode == QuickInputMode::Recent {
                                 SharedString::from("Open a recent folder (replaces this window) or file").into_any_element()
                             } else if query_str.is_empty() && self.quick_input_mode == QuickInputMode::References {
@@ -5031,6 +5062,8 @@ impl Render for SabiWorkbench {
         let _first = perf::first_render();
         perf::note_render();
         self.webview_begin_frame(window);
+        self.menubar.fullscreen = window.is_fullscreen();
+        self.nav_tick();
         if perf::first_frame().is_none() {
             perf::mark_frame();
             self.output_append("SabiCode", &format!("[perf] {}\n", perf::report()));
@@ -5168,6 +5201,13 @@ impl Render for SabiWorkbench {
         div()
             .track_focus(&self.focus_handle(cx))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.webview_blur()))
+            // Menu bar keys (Alt+F, arrows in a menu...) stop here: no shortcut, no text, no system beep.
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if this.menubar_key(&ev.keystroke, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .relative()
             .size_full()
             .flex()
@@ -5192,10 +5232,16 @@ impl Render for SabiWorkbench {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
+                    .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                        if this.menubar.is_open() {
+                            this.menubar_close();
+                            cx.notify();
+                        }
+                    }))
                     // Left: 35x35 VS Code App Icon + Menubar
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -5209,74 +5255,53 @@ impl Render for SabiWorkbench {
                                     .justify_center()
                                     .child(gpui::img(self.brand_asset("sabicode-mark")).w(px(18.0)).h(px(14.0))),
                             )
-                            .children(
-                                [
-                                    "File",
-                                    "Edit",
-                                    "Selection",
-                                    "View",
-                                    "Go",
-                                    "Run",
-                                    "Terminal",
-                                    "Help",
-                                ]
-                                .into_iter()
-                                .map(|label| {
-                                    div()
-                                        .h(px(22.0))
-                                        .px(px(8.0))
-                                        .rounded(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(13.0))
-                                        .text_color(title_fg)
-                                        .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
-                                        .when(label == "File", |d| {
-                                            d.on_mouse_up(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.files.menu_open = !this.files.menu_open;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                        })
-                                        .child(label)
-                                }),
-                            ),
+                            .children(self.render_menubar(title_fg, cx)),
                     )
-                    // Center: Navigation Arrows + 38vw Command Center Search Pill (clicking opens Quick Input!)
+                    .child(self.render_title_drag_area(cx))
+                    // Center: Navigation Arrows + 38vw Command Center Search Pill (clicking opens Quick Input!).
+                    // It gives way in a narrow window, so the menus, the caption buttons and the drag areas stay.
                     .child(
                         div()
+                            .flex_shrink()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .child(
-                                div()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(title_fg)
-                                    .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
-                                    .child(codicon(codicons::ARROW_LEFT, 16.0)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(tc(0x6E6E6E))
-                                    .child(codicon(codicons::ARROW_RIGHT, 16.0)),
+                            .children(
+                                [
+                                    (codicons::ARROW_LEFT, "workbench.action.navigateBack", self.nav.can_go_back()),
+                                    (codicons::ARROW_RIGHT, "workbench.action.navigateForward", self.nav.can_go_forward()),
+                                ]
+                                .into_iter()
+                                .map(|(icon, command, enabled)| {
+                                    div()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(if enabled { title_fg } else { tc(0x6E6E6E) })
+                                        .when(enabled, |d| {
+                                            d.hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer()).on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.execute_command(command, None, cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })
+                                        .child(codicon(icon, 16.0))
+                                }),
                             )
                             .child(
                                 div()
                                     .w(px(420.0))
+                                    .flex_shrink()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
                                     .h(px(22.0))
                                     .bg(tc(0x242424))
                                     .border_1()
@@ -5300,6 +5325,8 @@ impl Render for SabiWorkbench {
                                             .child(codicon(codicons::SEARCH, 14.0)),
                                     )
                                     .child(SharedString::from(ws_name.clone()))
+                                    // After `flex`, which sets the display mode too.
+                                    .when(window.viewport_size().width < px(900.0), |d| d.hidden())
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -5309,9 +5336,11 @@ impl Render for SabiWorkbench {
                                     ),
                             ),
                     )
+                    .child(self.render_title_drag_area(cx))
                     // Right: Layout Toggle Toolbar + 138px Windows Caption Controls (3 x 46px)
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -5407,11 +5436,23 @@ impl Render for SabiWorkbench {
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(tca(0xFFFFFF1A)))
-                                    .child(codicon(codicons::CHROME_MAXIMIZE, 16.0))
+                                    .child(codicon(
+                                        if window.is_maximized() { codicons::CHROME_RESTORE } else { codicons::CHROME_MAXIMIZE },
+                                        16.0,
+                                    ))
+                                    // Windows maximizes or restores by itself (and shows the snap layouts).
+                                    .occlude()
+                                    .window_control_area(gpui::WindowControlArea::Max)
+                                    .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                                        this.menubar_close();
+                                        cx.notify();
+                                    }))
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(|_, _, window, _| {
-                                            window.zoom_window();
+                                            if !cfg!(windows) {
+                                                window.zoom_window();
+                                            }
                                         }),
                                     ),
                             )
@@ -6138,7 +6179,7 @@ impl Render for SabiWorkbench {
             // ====================================================================
             // 3. VS CODE 22px STATUS BAR (statusbarpart.css)
             // ====================================================================
-            .child(
+            .children(self.status_bar_visible().then(|| {
                 div()
                     .h(px(vscode_layout::STATUS_BAR_HEIGHT_PX))
                     .w_full()
@@ -6316,16 +6357,30 @@ impl Render for SabiWorkbench {
                                     .hover(|s| s.bg(tca(0xFFFFFF1F)).cursor_pointer())
                                     .child(codicon(codicons::BELL, 14.0)),
                             ),
-                    ),
-            )
+                    )
+            }))
             // ====================================================================
             // 4. FLOATING QUICK INPUT MODAL (`Ctrl+P` / `Ctrl+Shift+P` / Command Center)
             // ====================================================================
             .children(quick_input_modal)
-            .children(self.render_file_menu(cx))
+            .children(self.render_menubar_backdrop(cx))
+            .children(self.render_top_resize_edge(window))
             .children(self.render_notifications(cx))
             .children(self.render_debug_toolbar(cx))
     }
+}
+
+/// 1360 x 860, or what fits the primary display. GPUI reports the whole display, not its work area, so a
+/// margin on every side leaves room for the taskbar, dock or menu bar.
+fn initial_bounds(cx: &App) -> Bounds<gpui::Pixels> {
+    const MARGIN: f32 = 60.0;
+    let mut window = size(px(1360.0), px(860.0));
+    if let Some(display) = cx.primary_display() {
+        let room = display.bounds().size;
+        window.width = window.width.min(room.width - px(2.0 * MARGIN)).max(px(640.0));
+        window.height = window.height.min(room.height - px(2.0 * MARGIN)).max(px(480.0));
+    }
+    Bounds::centered(None, window, cx)
 }
 
 /// Launches the borderless native GPUI SabiCode Desktop Workbench window with official VS Code Codicon & Seti fonts.
@@ -6364,7 +6419,7 @@ pub fn run_workbench_app(workspace_root: PathBuf, startup: impl FnOnce() -> Star
             let StartupData { theme, seti_icons, syntax_registry, config, open_files } = startup();
             perf::phase("startup_data");
 
-            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+            let bounds = initial_bounds(cx);
             let ws = workspace_root.clone();
             let th = theme.clone();
             let si = seti_icons.clone();

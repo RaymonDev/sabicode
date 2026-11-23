@@ -370,7 +370,7 @@ impl SabiWorkbench {
     /// The content of a webview view section (resolving it on first show).
     pub fn render_webview_view(&mut self, view: &str) -> gpui::AnyElement {
         match self.wv.views.get(view).copied() {
-            Some(h) if !self.quick_input_open => self.webview_slot(h),
+            Some(h) if !self.quick_input_open && !self.menubar.is_open() => self.webview_slot(h),
             Some(_) => div().into_any_element(),
             None => {
                 self.webview_resolve_view(view);

@@ -25,6 +25,9 @@ pub struct LanguageInfo {
     pub extensions: Vec<String>,
     /// `comments.lineComment` from the language's `language-configuration.json` (empty = none).
     pub line_comment: String,
+    /// `comments.blockComment` (start and end token).
+    #[serde(default)]
+    pub block_comment: Option<(String, String)>,
     pub grammar_path: Option<PathBuf>,
     /// TextMate root scope of the language's grammar (e.g. `source.rust`).
     #[serde(default)]
@@ -123,15 +126,18 @@ struct LanguageConfiguration {
 struct LanguageComments {
     #[serde(rename = "lineComment")]
     line_comment: Option<serde_json::Value>,
+    #[serde(rename = "blockComment")]
+    block_comment: Option<(String, String)>,
 }
 
-/// Reads `comments.lineComment` from a `language-configuration.json`. VS Code accepts either a
-/// plain string or `{ "comment": "#", "noIndent": true }`.
+/// Line and block comment tokens of a language.
+type Comments = (Option<String>, Option<(String, String)>);
+
 /// One extension's `contributes.grammars` (with the resolved path and whether it exists) and
-/// `contributes.languages` (with the line comment from its language configuration), read off-thread.
+/// `contributes.languages` (with the comment tokens from its language configuration), read off-thread.
 struct PreparedExtension {
     grammars: Vec<(ExtGrammar, PathBuf, bool)>,
-    languages: Vec<(ExtLanguage, Option<String>)>,
+    languages: Vec<(ExtLanguage, Comments)>,
 }
 
 fn prepare_extension(root: &Path) -> Option<PreparedExtension> {
@@ -150,8 +156,8 @@ fn prepare_extension(root: &Path) -> Option<PreparedExtension> {
         .languages
         .into_iter()
         .map(|l| {
-            let line_comment = l.configuration.as_deref().and_then(|rel| read_line_comment(&root.join(rel)));
-            (l, line_comment)
+            let comments = l.configuration.as_deref().and_then(|rel| read_comments(&root.join(rel)));
+            (l, comments.unwrap_or_default())
         })
         .collect();
     Some(PreparedExtension { grammars, languages })
@@ -174,14 +180,18 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     })
 }
 
-fn read_line_comment(config_path: &Path) -> Option<String> {
+/// Reads `comments` from a `language-configuration.json`. VS Code accepts `lineComment` as either a
+/// plain string or `{ "comment": "#", "noIndent": true }`.
+fn read_comments(config_path: &Path) -> Option<Comments> {
     let raw = fs::read_to_string(config_path).ok()?;
     let cfg: LanguageConfiguration = parse_jsonc(&raw).ok()?;
-    match cfg.comments?.line_comment? {
-        serde_json::Value::String(s) => Some(s.trim().to_string()),
-        serde_json::Value::Object(o) => o.get("comment")?.as_str().map(|s| s.trim().to_string()),
+    let comments = cfg.comments?;
+    let line = match comments.line_comment {
+        Some(serde_json::Value::String(s)) => Some(s.trim().to_string()),
+        Some(serde_json::Value::Object(o)) => o.get("comment").and_then(|c| c.as_str()).map(|s| s.trim().to_string()),
         _ => None,
-    }
+    };
+    Some((line, comments.block_comment))
 }
 
 /// Languages whose line comments do not start with `//` (so `//` must not be highlighted as a comment).
@@ -275,6 +285,7 @@ impl SyntaxRegistry {
                 name: name.into(),
                 extensions: exts.iter().map(|e| (*e).to_owned()).collect(),
                 line_comment: comment.to_string(),
+                block_comment: None,
                 grammar_path: None,
                 scope_name: None,
             };
@@ -329,7 +340,7 @@ impl SyntaxRegistry {
                 }
             }
 
-            for (l, line_comment) in languages {
+            for (l, (line_comment, block_comment)) in languages {
                 let Some(id) = l.id else { continue };
                 let (gpath, scope_name) = match grammar_for_lang.get(&id).cloned() {
                     Some((p, s)) => (Some(p), s),
@@ -342,6 +353,9 @@ impl SyntaxRegistry {
                     }
                     if let Some(lc) = line_comment {
                         existing.line_comment = lc;
+                    }
+                    if block_comment.is_some() {
+                        existing.block_comment = block_comment;
                     }
                     for ext in &l.extensions {
                         let ext = ext.to_ascii_lowercase();
@@ -356,6 +370,7 @@ impl SyntaxRegistry {
                         name: display,
                         extensions: l.extensions.iter().map(|e| e.to_ascii_lowercase()).collect(),
                         line_comment: line_comment.unwrap_or_default(),
+                        block_comment,
                         grammar_path: gpath,
                         scope_name,
                     };
@@ -397,6 +412,7 @@ impl SyntaxRegistry {
             name: "Plain Text".into(),
             extensions: vec![],
             line_comment: String::new(),
+            block_comment: None,
             grammar_path: None,
             scope_name: None,
         })
@@ -634,6 +650,8 @@ mod tests {
         assert_eq!(reg.detect_language("q.sql").line_comment, "--");
         assert_eq!(reg.detect_language("x.py").line_comment, "#");
         assert_eq!(reg.detect_language("README.md").line_comment, "");
+        assert_eq!(rust_lang.block_comment, Some(("/*".into(), "*/".into())));
+        assert_eq!(reg.detect_language("a.html").block_comment, Some(("<!--".into(), "-->".into())));
 
         let theme_md = VsCodeTheme::dark_modern_default();
         let md = highlight_line("see https://example.com", "markdown", &theme_md);

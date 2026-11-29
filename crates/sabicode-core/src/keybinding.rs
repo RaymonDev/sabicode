@@ -316,6 +316,8 @@ impl KeybindingService {
         ("ctrl+enter", "git.commit", Some("scmInputFocus")),
         // Terminal
         ("ctrl+shift+c", "workbench.action.terminal.copySelection", Some("terminalFocus")),
+        // Ctrl+C copies while there is a selection and interrupts otherwise (`terminalTextSelectedInFocused`).
+        ("ctrl+c", "workbench.action.terminal.copyAndClearSelection", Some("terminalFocus && terminalTextSelected")),
         ("ctrl+shift+v", "workbench.action.terminal.paste", Some("terminalFocus")),
         ("ctrl+v", "workbench.action.terminal.paste", Some("terminalFocus")),
     ];

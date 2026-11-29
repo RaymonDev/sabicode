@@ -151,6 +151,18 @@ fn load_settings(config: &ConfigurationService, workspace_root: &Path) -> Vec<St
     errors
 }
 
+/// Lets the SabiCode window in process `pid` come to the front (Windows only lets the process that has
+/// the focus pass that on).
+fn allow_foreground(pid: u32) {
+    #[cfg(windows)]
+    // SAFETY: plain call with a process id.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
 fn main() {
     sabicode_ui::perf::mark_process_start();
     #[cfg(windows)]
@@ -185,6 +197,22 @@ fn main() {
         .map(|a| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a)))
         .collect();
     let open_files: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
+
+    // Single instance: files go to the SabiCode window that was active last, and a folder that is already
+    // open brings its window to the front; this process then ends. `-n` / `--new-window` opens a new
+    // window anyway.
+    let new_window = args.iter().any(|a| a == "-n" || a == "--new-window");
+    if !headless_check && !new_window && env::var_os("SABICODE_BENCH").is_none() {
+        let folders: Vec<&PathBuf> = paths.iter().filter(|p| p.is_dir()).collect();
+        let request = match (folders.as_slice(), open_files.is_empty()) {
+            ([], false) => Some(sabicode_core::instance::OpenRequest { files: open_files.clone(), folder: None }),
+            ([folder], true) => Some(sabicode_core::instance::OpenRequest { files: Vec::new(), folder: Some((*folder).clone()) }),
+            _ => None,
+        };
+        if request.is_some_and(|r| sabicode_core::instance::forward(&r, allow_foreground)) {
+            return;
+        }
+    }
     let workspace_root = paths
         .iter()
         .find(|p| !p.is_file())

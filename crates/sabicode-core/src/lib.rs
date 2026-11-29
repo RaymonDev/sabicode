@@ -2,6 +2,7 @@ pub mod command;
 pub mod config;
 pub mod context_key;
 pub mod fuzzy;
+pub mod instance;
 pub mod jsonc;
 pub mod keybinding;
 pub mod manifest;

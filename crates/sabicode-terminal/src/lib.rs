@@ -515,7 +515,13 @@ pub struct TerminalSession {
     launch: Option<CustomLaunch>,
     /// Plain-text copy of the output (ANSI stripped) for task problem matchers; `None` = not captured.
     pub capture: Option<String>,
+    /// Mouse selection on the visible screen: anchor and head as `(row, column)` cell boundaries. New
+    /// output, input, scrolling and resizing clear it (the cells it covered no longer hold that text).
+    selection: Option<((u16, u16), (u16, u16))>,
 }
+
+/// `terminal.integrated.wordSeparators`: characters that end a word for double-click selection.
+const WORD_SEPARATORS: &str = " ()[]{}',\"`\u{2500}\u{2018}\u{2019}\u{201C}\u{201D}|";
 
 impl TerminalSession {
     pub fn new(id: usize, profile: ShellProfile, cwd: PathBuf) -> Self {
@@ -549,6 +555,7 @@ impl TerminalSession {
             spawn_error: None,
             launch,
             capture: None,
+            selection: None,
         };
         if let Some(name) = session.launch.as_ref().and_then(|l| l.name.clone()) {
             session.title = name;
@@ -657,6 +664,7 @@ impl TerminalSession {
     /// Pastes text, honouring bracketed-paste mode (so shells don't execute multi-line pastes line by line).
     pub fn paste(&mut self, text: &str) {
         let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        self.selection = None;
         if self.parser.screen().bracketed_paste() {
             let mut v = b"\x1b[200~".to_vec();
             v.extend_from_slice(normalized.as_bytes());
@@ -667,8 +675,64 @@ impl TerminalSession {
         }
     }
 
+    /// Selects from `anchor` to `head` (`(row, column)` cell boundaries on the visible screen).
+    pub fn set_selection(&mut self, anchor: (u16, u16), head: (u16, u16)) {
+        self.selection = Some((anchor, head));
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// The selection's anchor (where the mouse went down).
+    pub fn selection_anchor(&self) -> Option<(u16, u16)> {
+        self.selection.map(|(anchor, _)| anchor)
+    }
+
+    /// The selection as ordered `(start, end)`, `None` when nothing is selected.
+    pub fn selection_range(&self) -> Option<((u16, u16), (u16, u16))> {
+        let (a, b) = self.selection?;
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        (start != end).then_some((start, end))
+    }
+
+    /// The selected text: each line without its trailing blanks, lines joined by `\n`.
+    pub fn selection_text(&self) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.selection_range()?;
+        let text = self.parser.screen().contents_between(r0, c0, r1, c1);
+        let text = text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Double click: the word under `(row, col)`, or the run of separators there.
+    pub fn select_word(&mut self, row: u16, col: u16) {
+        let Some(line) = self.row_chars(row) else { return };
+        let col = usize::from(col).min(line.len().saturating_sub(1));
+        let Some(&ch) = line.get(col) else { return };
+        let separator = |c: char| WORD_SEPARATORS.contains(c);
+        let same = |c: char| separator(c) == separator(ch) && (c == ' ') == (ch == ' ');
+        let start = (0..=col).rev().take_while(|&i| same(line[i])).last().unwrap_or(col);
+        let end = (col..line.len()).take_while(|&i| same(line[i])).last().unwrap_or(col) + 1;
+        self.selection = Some(((row, start as u16), (row, end as u16)));
+    }
+
+    /// Triple click: the whole row.
+    pub fn select_line(&mut self, row: u16) {
+        self.selection = Some(((row, 0), (row, self.cols)));
+    }
+
+    /// The cells of visible row `row` as characters (blank cells as spaces).
+    fn row_chars(&self, row: u16) -> Option<Vec<char>> {
+        let screen = self.parser.screen();
+        let text = screen.rows(0, self.cols).nth(usize::from(row))?;
+        let mut chars: Vec<char> = text.chars().collect();
+        chars.resize(usize::from(self.cols), ' ');
+        Some(chars)
+    }
+
     /// Encodes and sends a key press. Returns false if the key produces no input.
     pub fn send_key(&mut self, key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bool) -> bool {
+        self.selection = None;
         let app_cursor = self.parser.screen().application_cursor();
         match encode_key(key, key_char, ctrl, alt, shift, app_cursor) {
             Some(bytes) => {
@@ -693,6 +757,7 @@ impl TerminalSession {
         }
         self.rows = rows;
         self.cols = cols;
+        self.selection = None;
         self.parser.set_size(
             NonZeroU16::new(rows).expect("rows > 0"),
             NonZeroU16::new(cols).expect("cols > 0"),
@@ -718,6 +783,7 @@ impl TerminalSession {
         let current = self.parser.screen().scrollback() as isize;
         let next = (current + delta).max(0) as usize;
         self.parser.screen_mut().set_scrollback(next);
+        self.selection = None;
     }
 
     pub fn scrollback_offset(&self) -> usize {
@@ -752,6 +818,9 @@ impl TerminalSession {
             exited_now = true;
         }
         let changed = !chunks.is_empty() || exited_now;
+        if changed {
+            self.selection = None;
+        }
         let keep_scroll = self.parser.screen().scrollback();
         for c in chunks {
             if let Some(cap) = &mut self.capture {
@@ -952,6 +1021,50 @@ impl Drop for TerminalService {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// A session without a process, fed by hand.
+    fn offline(text: &str) -> TerminalSession {
+        let mut s = TerminalSession {
+            id: 1,
+            profile: ShellProfile::default_for_os(),
+            title: String::new(),
+            cwd: PathBuf::new(),
+            parser: vt100::Parser::new_with_callbacks(NonZeroU16::new(4).unwrap(), NonZeroU16::new(20).unwrap(), 0, TermCallbacks::default()),
+            pty: None,
+            rows: 4,
+            cols: 20,
+            exit_code: None,
+            spawn_error: None,
+            launch: None,
+            capture: None,
+            selection: None,
+        };
+        s.parser.process(text.as_bytes());
+        s
+    }
+
+    #[test]
+    fn selection_words_lines_and_text() {
+        let mut s = offline("ls -la (src)\r\nsecond line   \r\nthird");
+        assert_eq!(s.selection_text(), None);
+        s.select_word(0, 1);
+        assert_eq!(s.selection_text().as_deref(), Some("ls"));
+        // Brackets end a word.
+        s.select_word(0, 9);
+        assert_eq!(s.selection_text().as_deref(), Some("src"));
+        s.select_line(1);
+        assert_eq!(s.selection_text().as_deref(), Some("second line"), "trailing blanks are dropped");
+        // Dragged backwards, across lines.
+        s.set_selection((2, 3), (0, 3));
+        assert_eq!(s.selection_range(), Some(((0, 3), (2, 3))));
+        assert_eq!(s.selection_text().as_deref(), Some("-la (src)\nsecond line\nthi"));
+        // An empty selection is no selection; new input clears it.
+        s.set_selection((1, 2), (1, 2));
+        assert_eq!(s.selection_range(), None);
+        s.set_selection((1, 0), (1, 6));
+        s.send_key("a", Some("a"), false, false, false);
+        assert_eq!(s.selection_range(), None);
+    }
 
     fn wait_for(session: &mut TerminalSession, needle: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;

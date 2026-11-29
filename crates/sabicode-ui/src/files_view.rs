@@ -5,13 +5,19 @@
 //! - "Do you want to save the changes...?" before an editor or the window closes with unsaved changes.
 //! - The workspace session (open editors, caret) saved as it changes and restored on the next start, and
 //!   the recent folders / files list (`sabicode_core::session`).
+//! - Auto Save (`files.autoSave`: `afterDelay`, `onFocusChange`, `onWindowChange`; File > Auto Save), ported
+//!   from `textFileEditorModelManager.ts` / `filesConfigurationService.ts`.
+//! - Single instance: files opened from outside while this window runs come here (`sabicode_core::instance`).
 //!
 //! Dialogs are the platform's (GPUI `prompt`, `prompt_for_paths`, `prompt_for_new_path`) and answer
 //! asynchronously, so editors are identified by `EditorTab::id`, not by index. A folder opens in a fresh
 //! SabiCode process (the current one exits when it replaces its own window), like VS Code reloading the
 //! window: every subsystem starts clean for the new workspace.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, AppContext, Context, MouseButton, PathPromptOptions, PromptLevel, SharedString, div, prelude::*, px};
 use sabicode_core::session::{Recent, Session, SessionTab};
@@ -43,6 +49,15 @@ pub struct FilesState {
     untitled: usize,
     /// Fingerprint of the last saved session (open editors + active one).
     session_sig: u64,
+    /// This window's entry for later launches, and the requests they sent.
+    pub instance: Option<sabicode_core::instance::Registration>,
+    pub instance_rx: Option<Receiver<sabicode_core::instance::OpenRequest>>,
+    /// The registration while a worker thread makes it (it lands in `instance`).
+    pub instance_pending: Option<Receiver<Option<sabicode_core::instance::Registration>>>,
+    /// Auto Save: per editor, the buffer version last seen and since when it has not changed.
+    autosave_seen: HashMap<u64, (u64, Instant)>,
+    /// Auto Save on focus change: the active editor and whether it had the focus, last tick.
+    autosave_focus: Option<(u64, bool)>,
 }
 
 /// How many closed editors can be reopened, and entries per group of the Open Recent submenu
@@ -126,6 +141,10 @@ impl SabiWorkbench {
                 }
             }
             "workbench.action.closeWindow" | "workbench.action.quit" => self.files_close_window(cx),
+            "workbench.action.toggleAutoSave" => {
+                let mode = if self.auto_save_mode() == "off" { "afterDelay" } else { "off" };
+                self.write_user_setting("files.autoSave", serde_json::json!(mode));
+            }
             "workbench.action.closeOtherEditors"
             | "workbench.action.closeEditorsToTheRight"
             | "workbench.action.closeUnmodifiedEditors"
@@ -607,6 +626,125 @@ impl SabiWorkbench {
     }
 
     // ----------------------------------------------------------------------------------------------
+    // Auto Save
+    // ----------------------------------------------------------------------------------------------
+
+    /// `files.autoSave`: `off`, `afterDelay`, `onFocusChange` or `onWindowChange`.
+    pub(crate) fn auto_save_mode(&self) -> String {
+        self.config.get_str("files.autoSave").unwrap_or_else(|| "off".into())
+    }
+
+    /// Called by the pump: saves editors that stayed unchanged for `files.autoSaveDelay` (`afterDelay`), or
+    /// the editor that lost the focus (`onFocusChange`).
+    pub(crate) fn files_autosave_tick(&mut self) {
+        let mode = self.auto_save_mode();
+        let active = self.active_tab().map(|t| (t.id, self.input_focus == InputFocus::Editor));
+        if mode == "onFocusChange"
+            && let Some((id, had_focus)) = self.files.autosave_focus
+            && had_focus
+            && active != Some((id, true))
+        {
+            self.files_save_quietly(id);
+        }
+        self.files.autosave_focus = active;
+        if mode != "afterDelay" {
+            self.files.autosave_seen.clear();
+            return;
+        }
+        let delay = Duration::from_millis(self.config.get_u64("files.autoSaveDelay").unwrap_or(1000));
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let mut dirty = Vec::new();
+        for tab in self.tabs.iter().chain(self.split_tabs.iter()) {
+            if !tab.buffer.is_dirty() || tab.file_path.is_none() || tab.webview.is_some() {
+                continue;
+            }
+            dirty.push(tab.id);
+            let version = tab.buffer.version();
+            let seen = self.files.autosave_seen.entry(tab.id).or_insert((version, now));
+            if seen.0 != version {
+                *seen = (version, now);
+            } else if now.duration_since(seen.1) >= delay {
+                due.push(tab.id);
+            }
+        }
+        self.files.autosave_seen.retain(|id, _| dirty.contains(id));
+        for id in due {
+            self.files_save_quietly(id);
+            self.files.autosave_seen.remove(&id);
+        }
+    }
+
+    /// The window was activated (later files come here) or deactivated (`onFocusChange` / `onWindowChange`
+    /// save every editor with changes).
+    pub(crate) fn files_window_activation(&mut self, active: bool) {
+        if active {
+            if let Some(r) = &mut self.files.instance {
+                r.mark_active();
+            }
+            return;
+        }
+        if matches!(self.auto_save_mode().as_str(), "onFocusChange" | "onWindowChange") {
+            for id in self.dirty_tab_ids() {
+                self.files_save_quietly(id);
+            }
+        }
+    }
+
+    /// Saves a file editor without dialogs or messages (Auto Save). Untitled editors are left alone.
+    fn files_save_quietly(&mut self, id: u64) {
+        let Some(tab) = self.tab_by_id_mut(id).filter(|t| t.file_path.is_some() && t.webview.is_none() && t.is_dirty()) else {
+            return;
+        };
+        let title = tab.title.clone();
+        match tab.save() {
+            Ok(true) => {
+                let (path, lang, text) = (tab.file_path.clone().unwrap_or_default(), tab.language.id.clone(), tab.buffer.text());
+                self.lsp_sync_all();
+                self.lsp.did_save(&path, &lang, &text);
+                self.reload_settings_if_needed(&path, &text);
+                self.refresh_git_state();
+            }
+            Ok(false) => {}
+            Err(e) => self.status_message = format!("Could not save {title}: {e}"),
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------
+    // Single instance
+    // ----------------------------------------------------------------------------------------------
+
+    /// Called by the pump: files a later launch handed to this window open here, and the window comes
+    /// to the front.
+    pub(crate) fn files_instance_tick(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = &self.files.instance_pending
+            && let Ok(registration) = pending.try_recv()
+        {
+            self.files.instance = registration;
+            self.files.instance_pending = None;
+        }
+        let Some(rx) = &self.files.instance_rx else { return };
+        let requests: Vec<sabicode_core::instance::OpenRequest> = rx.try_iter().collect();
+        if requests.is_empty() {
+            return;
+        }
+        for request in requests {
+            if !request.files.is_empty() {
+                self.files_open_paths(request.files);
+            }
+        }
+        if let Some(window) = self.files.window {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| {
+                    window.activate_window();
+                    bring_to_front(window);
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    // ----------------------------------------------------------------------------------------------
     // Editors by id
     // ----------------------------------------------------------------------------------------------
 
@@ -666,12 +804,30 @@ impl SabiWorkbench {
     }
 }
 
-/// Starts another SabiCode process on `folder`. On Windows it leaves this process's job object, which
-/// would otherwise end it together with this window.
+/// Brings the window in front of the others. Windows only lets a background process do that when the
+/// process that had the focus allowed it, which the launch that sent the files did.
+fn bring_to_front(window: &gpui::Window) {
+    #[cfg(windows)]
+    {
+        use sabicode_webview::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(w) = handle.as_raw()
+        {
+            // SAFETY: a valid top-level window handle of this process.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(w.hwnd.get() as _) };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+/// Starts another SabiCode process on `folder`, always in a new window (`-n`: not handed to a running
+/// one). On Windows it leaves this process's job object, which would otherwise end it together with this
+/// window.
 fn spawn_window(folder: &Path) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg(folder);
+    cmd.arg("-n").arg(folder);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

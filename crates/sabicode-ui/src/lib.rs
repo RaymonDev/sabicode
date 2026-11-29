@@ -224,6 +224,8 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("workbench.action.closeWindow", "", "Close Window"),
     ("workbench.action.quit", "File", "Exit"),
     ("workbench.action.files.revert", "File", "Revert File"),
+    ("workbench.action.toggleAutoSave", "File", "Toggle Auto Save"),
+    ("workbench.action.terminal.copySelection", "Terminal", "Copy Selection"),
     ("workbench.action.clearRecentFiles", "File", "Clear Recently Opened..."),
     ("workbench.action.reopenClosedEditor", "View", "Reopen Closed Editor"),
     ("workbench.view.search", "View", "Show Search"),
@@ -338,6 +340,7 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
 /// Commands that still reach the workbench while the terminal has focus; every other key goes to the
 /// shell (VS Code's `terminal.integrated.commandsToSkipShell` defaults).
 const COMMANDS_TO_SKIP_SHELL: &[&str] = &[
+    "workbench.action.terminal.copyAndClearSelection",
     "workbench.action.files.newUntitledFile",
     "workbench.action.files.openFile",
     "workbench.action.files.openFolder",
@@ -409,6 +412,8 @@ pub struct SabiWorkbench {
     scale_factor: f32,
     /// The window's width, updated every frame.
     viewport_width: f32,
+    /// A mouse selection is being dragged in the terminal.
+    terminal_selecting: bool,
     /// A horizontal scrollbar drag: editor group, mouse x and scroll when it started, scroll per pixel.
     hscroll_drag: Option<(usize, f32, f32, f32)>,
     /// A minimap slider drag in progress.
@@ -830,6 +835,8 @@ impl SabiWorkbench {
                     }
                     wb.lsp_sync_all();
                     wb.files_session_tick();
+                    wb.files_autosave_tick();
+                    wb.files_instance_tick(cx);
                     if wb.refresh_requested {
                         wb.spawn_workspace_refresh(cx);
                     } else if wb.git_refresh_requested {
@@ -941,6 +948,7 @@ impl SabiWorkbench {
             scale_factor: 1.0,
             viewport_width: 1360.0,
             hscroll_drag: None,
+            terminal_selecting: false,
             minimap_drag: None,
             xf: Default::default(),
             dbg: Default::default(),
@@ -2120,7 +2128,10 @@ impl SabiWorkbench {
                 }
             }
             "editor.action.clipboardCopyAction" => {
-                if let Some(text) = self.active_tab().map(|t| t.selection_text_for_clipboard()) {
+                let terminal = (self.input_focus == InputFocus::Terminal)
+                    .then(|| self.terminal_service.active_session().and_then(|s| s.selection_text()))
+                    .flatten();
+                if let Some(text) = terminal.or_else(|| self.active_tab().map(|t| t.selection_text_for_clipboard())) {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }
             }
@@ -2240,8 +2251,15 @@ impl SabiWorkbench {
                     s.paste(&text);
                 }
             }
-            "workbench.action.terminal.copySelection" => {
-                self.status_message = "Terminal text selection is not supported yet.".into();
+            "workbench.action.terminal.copySelection" | "workbench.action.terminal.copyAndClearSelection" => {
+                if let Some(s) = self.terminal_service.active_session_mut()
+                    && let Some(text) = s.selection_text()
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    if id == "workbench.action.terminal.copyAndClearSelection" {
+                        s.clear_selection();
+                    }
+                }
             }
             // Editors & files
             "workbench.action.splitEditor" => self.split_editor_right(),
@@ -2357,6 +2375,13 @@ impl SabiWorkbench {
         ck.set_bool("findInputFocussed", self.input_focus == InputFocus::EditorFind);
         ck.set_bool("replaceInputFocussed", self.input_focus == InputFocus::EditorReplace && !self.quick_input_open);
         ck.set_bool("terminalFocus", self.input_focus == InputFocus::Terminal && !self.quick_input_open);
+        ck.set_bool(
+            "terminalTextSelected",
+            self.input_focus == InputFocus::Terminal
+                && !self.quick_input_open
+                && self.terminal_service.active_session().is_some_and(|s| s.selection_range().is_some()),
+        );
+        ck.set_bool("autoSaveEnabled", self.auto_save_mode() != "off");
         ck.set_bool("scmInputFocus", self.input_focus == InputFocus::ScmCommitMessage);
         ck.set_bool(
             "searchInputBoxFocus",
@@ -5005,6 +5030,26 @@ impl SabiWorkbench {
             .active_session()
             .map(|s| s.render_lines())
             .unwrap_or_default();
+        // The selection, as rectangles over the rows (`terminal.selectionBackground`).
+        let (rows_count, cols_count) = self.terminal_service.active_session().map_or((1, 1), |s| s.size());
+        let screen_origin = std::rc::Rc::new(std::cell::Cell::new((0.0f32, 0.0f32)));
+        let mut selection_rects: Vec<(f32, f32, f32)> = Vec::new();
+        if let Some(((r0, c0), (r1, c1))) = self.terminal_service.active_session().and_then(|s| s.selection_range()) {
+            for row in r0..=r1 {
+                let from = if row == r0 { c0 } else { 0 };
+                let to = if row == r1 { c1 } else { cols_count };
+                if to > from {
+                    let x = TERMINAL_PADDING_LEFT_PX + f32::from(from) * TERMINAL_CELL_WIDTH_PX;
+                    let y = 4.0 + f32::from(row) * TERMINAL_ROW_HEIGHT_PX;
+                    selection_rects.push((x, y, f32::from(to - from) * TERMINAL_CELL_WIDTH_PX));
+                }
+            }
+        }
+        let selection_bg = {
+            let c = self.theme.colors.get("terminal.selectionBackground").or_else(|| self.theme.colors.get("editor.selectionBackground"));
+            // Drawn over the text: always see-through.
+            c.map_or(rgba(0x264F7899), |c| rgba((c.to_u32() & 0xFFFF_FF00) | u32::from(c.a.min(0x99))))
+        };
 
         div()
             .flex_1()
@@ -5027,11 +5072,14 @@ impl SabiWorkbench {
                     cx.notify();
                 }
             }))
-            // xterm.js-style screen: one row per terminal line, styled cells ("Consolas" 13px).
+            // xterm.js-style screen: one row per terminal line, styled cells ("Consolas" 13px). The mouse
+            // selects (double click: a word, triple click: a line); on Windows a right click copies the
+            // selection or pastes (`terminal.integrated.rightClickBehavior: copyPaste`).
             .child(
                 div()
                     .flex_1()
                     .h_full()
+                    .relative()
                     .pl(px(TERMINAL_PADDING_LEFT_PX))
                     .pr(px(12.0))
                     .py(px(4.0))
@@ -5040,6 +5088,76 @@ impl SabiWorkbench {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    .cursor_text()
+                    .child({
+                        let origin = std::rc::Rc::clone(&screen_origin);
+                        gpui::canvas(
+                            move |bounds: gpui::Bounds<gpui::Pixels>, _, _| origin.set((f32::from(bounds.origin.x), f32::from(bounds.origin.y))),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full()
+                    })
+                    .children(selection_rects.into_iter().map(|(x, y, w)| {
+                        div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(TERMINAL_ROW_HEIGHT_PX)).bg(selection_bg)
+                    }))
+                    .on_mouse_down(MouseButton::Left, {
+                        let origin = std::rc::Rc::clone(&screen_origin);
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            let (row, col, cell) = terminal_cell_at(origin.get(), ev.position, rows_count, cols_count);
+                            let Some(s) = this.terminal_service.active_session_mut() else { return };
+                            match ev.click_count {
+                                1 if ev.modifiers.shift && s.selection_anchor().is_some() => {
+                                    let anchor = s.selection_anchor().unwrap_or((row, col));
+                                    s.set_selection(anchor, (row, col));
+                                }
+                                1 => s.set_selection((row, col), (row, col)),
+                                2 => s.select_word(row, cell),
+                                _ => s.select_line(row),
+                            }
+                            this.terminal_selecting = ev.click_count == 1;
+                            cx.notify();
+                        })
+                    })
+                    .on_mouse_move({
+                        let origin = std::rc::Rc::clone(&screen_origin);
+                        cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                            if !this.terminal_selecting || ev.pressed_button != Some(MouseButton::Left) {
+                                this.terminal_selecting = false;
+                                return;
+                            }
+                            let (row, col, _) = terminal_cell_at(origin.get(), ev.position, rows_count, cols_count);
+                            if let Some(s) = this.terminal_service.active_session_mut()
+                                && let Some(anchor) = s.selection_anchor()
+                            {
+                                s.set_selection(anchor, (row, col));
+                                cx.notify();
+                            }
+                        })
+                    })
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.terminal_selecting = false))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            if !cfg!(windows) {
+                                return;
+                            }
+                            this.show_terminal();
+                            let Some(s) = this.terminal_service.active_session_mut() else { return };
+                            match s.selection_text() {
+                                Some(text) => {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                    s.clear_selection();
+                                }
+                                None => {
+                                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                                        s.paste(&text);
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    )
                     .children(rows.into_iter().map(move |tline| {
                         let segments = terminal_row_segments(&tline, term_focused);
                         div()
@@ -6456,6 +6574,17 @@ fn initial_bounds(cx: &App) -> Bounds<gpui::Pixels> {
     Bounds::centered(None, window, cx)
 }
 
+/// The terminal cell under `position`: `(row, column boundary, column)`. The boundary is the nearest gap
+/// between cells (where a drag starts or ends), the column the cell itself (for double clicks).
+fn terminal_cell_at(origin: (f32, f32), position: gpui::Point<gpui::Pixels>, rows: u16, cols: u16) -> (u16, u16, u16) {
+    let x = (f32::from(position.x) - origin.0 - TERMINAL_PADDING_LEFT_PX) / TERMINAL_CELL_WIDTH_PX;
+    let y = (f32::from(position.y) - origin.1 - 4.0) / TERMINAL_ROW_HEIGHT_PX;
+    let row = (y.max(0.0) as u16).min(rows.saturating_sub(1));
+    let boundary = (x.round().max(0.0) as u16).min(cols);
+    let cell = (x.max(0.0) as u16).min(cols.saturating_sub(1));
+    (row, boundary, cell)
+}
+
 /// `Ctrl+K Ctrl+S` -> `[["Ctrl", "K"], ["Ctrl", "S"]]` (a `+` key stays a key: `Ctrl++`).
 fn keybinding_parts(label: &str) -> Vec<Vec<String>> {
     label
@@ -6599,6 +6728,28 @@ pub fn run_workbench_app(workspace_root: PathBuf, startup: impl FnOnce() -> Star
             window
                 .update(cx, |view, window, cx| {
                     view.files.window = Some(window.window_handle());
+                    // Files opened from outside while this window runs come here (single instance).
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let tx = sabicode_core::wake::WakingSender(tx);
+                    // Opening the port and writing the entry happen off the startup path.
+                    let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+                    let root = view.workspace_root.clone();
+                    std::thread::spawn(move || {
+                        let registration = sabicode_core::instance::register(&root, move |request| {
+                            let _ = tx.send(request);
+                        });
+                        let _ = registered_tx.send(registration.ok());
+                    });
+                    view.files.instance_pending = Some(registered_rx);
+                    view.files.instance_rx = Some(rx);
+                    // GPUI does not drop the workbench on quit: the entry goes now.
+                    cx.on_app_quit(|view, _| {
+                        view.files.instance = None;
+                        async {}
+                    })
+                    .detach();
+                    cx.observe_window_activation(window, |view, window, _| view.files_window_activation(window.is_window_active()))
+                        .detach();
                     let workbench = cx.weak_entity();
                     window.on_window_should_close(cx, move |_, cx| {
                         workbench.update(cx, |wb, cx| wb.files_should_close(cx)).unwrap_or(true)

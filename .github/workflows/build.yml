@@ -1,6 +1,6 @@
 # Builds SabiCode on every push for Windows, Linux and macOS, and uploads the packages as workflow
-# artifacts. Every push to `main` replaces the rolling release (tag `nightly`) with the new packages and
-# marks it as the Latest release; pushing a `v*` tag publishes a numbered release.
+# artifacts. Every push to `main` publishes the new packages as the Latest release (tag `build-<run number>`)
+# and deletes the previous one; pushing a `v*` tag publishes a numbered release.
 #
 # Each job: fetch VS Code's built-in extensions (grammars, themes, icons; not stored in this repo),
 # `cargo run -p xtask -- dist` (release build + portable package), upload the zip. Windows also builds an
@@ -131,14 +131,22 @@ jobs:
           path: packages
           merge-multiple: true
 
-      # Recreated on every push and marked as the repository's Latest release, so the Releases page and
-      # `releases/latest` always offer the newest build. The `nightly` tag moves to this commit and the old
-      # packages go away; links like `releases/latest/download/<file>` keep working.
-      - name: Replace the latest build release
+      # A new release on every push, marked as the repository's Latest release, so the Releases page and
+      # `releases/latest` always offer the newest build; links like `releases/latest/download/<file>` keep
+      # working. Each build gets its own tag (`build-<run number>`) that never moves: a tag that moved would
+      # clash with the old copy in every clone on `git pull --tags`. The previous latest builds (and the old
+      # `nightly` tag) are deleted once the new one is up.
+      - name: Publish the latest build release
         run: |
+          tag="build-${GITHUB_RUN_NUMBER}"
           version=$(ls packages | sed -n 's/^SabiCode-\([0-9][^-]*\)-.*/\1/p' | head -n 1)
           notes="Built from main on $(date -u '+%Y-%m-%d %H:%M UTC'), commit ${GITHUB_SHA::7}."
           notes="$notes Replaced on every push to main; numbered versions are tagged v*."
-          gh release delete nightly --yes --cleanup-tag || true
-          gh release create nightly packages/* --target "$GITHUB_SHA" --latest \
+          # A re-run of the same workflow run publishes the same tag again.
+          gh release delete "$tag" --yes --cleanup-tag || true
+          gh release create "$tag" packages/* --target "$GITHUB_SHA" --latest \
             --title "SabiCode $version (build ${GITHUB_SHA::7})" --notes "$notes"
+          gh release list --limit 100 --json tagName --jq '.[].tagName' \
+            | grep -E '^(nightly|build-[0-9]+)$' | grep -vx "$tag" \
+            | while read -r old; do gh release delete "$old" --yes --cleanup-tag || true; done
+          gh api -X DELETE "repos/$GH_REPO/git/refs/tags/nightly" || true

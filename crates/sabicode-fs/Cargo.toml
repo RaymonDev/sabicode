@@ -10,3 +10,6 @@ encoding_rs.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }  # FSEvents on macOS; no effect elsewhere
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell"] }

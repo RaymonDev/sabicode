@@ -126,6 +126,28 @@ impl SabiWorkbench {
                 }
             }
             "workbench.action.closeWindow" | "workbench.action.quit" => self.files_close_window(cx),
+            "workbench.action.closeOtherEditors"
+            | "workbench.action.closeEditorsToTheRight"
+            | "workbench.action.closeUnmodifiedEditors"
+            | "workbench.action.closeAllEditors" => {
+                let (group, active) = if self.focused_group == 1 && self.split_editor_active {
+                    (&self.split_tabs, self.active_split_tab_idx)
+                } else {
+                    (&self.tabs, self.active_tab_idx)
+                };
+                let ids: Vec<u64> = group
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| match cmd {
+                        "workbench.action.closeOtherEditors" => *i != active,
+                        "workbench.action.closeEditorsToTheRight" => *i > active,
+                        "workbench.action.closeUnmodifiedEditors" => !t.is_dirty(),
+                        _ => true,
+                    })
+                    .map(|(_, t)| t.id)
+                    .collect();
+                self.files_close_tabs(ids, cx);
+            }
             _ => return false,
         }
         true
@@ -452,6 +474,20 @@ impl SabiWorkbench {
         self.confirm_unsaved(dirty, cx, Box::new(move |wb, _| wb.close_tab_by_id(id)));
     }
 
+    /// Closes editors `ids`, asking once about the ones with unsaved changes.
+    fn files_close_tabs(&mut self, ids: Vec<u64>, cx: &mut Context<Self>) {
+        let dirty: Vec<u64> = ids.iter().copied().filter(|id| self.tab_by_id(*id).is_some_and(EditorTab::is_dirty)).collect();
+        self.confirm_unsaved(
+            dirty,
+            cx,
+            Box::new(move |wb, _| {
+                for id in ids {
+                    wb.close_tab_by_id(id);
+                }
+            }),
+        );
+    }
+
     /// The window's close button, Close Window and Exit.
     pub(crate) fn files_close_window(&mut self, cx: &mut Context<Self>) {
         if self.files_should_close(cx) {
@@ -600,7 +636,7 @@ impl SabiWorkbench {
         false
     }
 
-    fn close_tab_by_id(&mut self, id: u64) {
+    pub(crate) fn close_tab_by_id(&mut self, id: u64) {
         if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
             self.close_tab(i);
         } else if let Some(i) = self.split_tabs.iter().position(|t| t.id == id) {

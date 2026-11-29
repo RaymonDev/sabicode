@@ -19,6 +19,18 @@ impl SabiWorkbench {
         left + vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX
     }
 
+    /// Width of the text area of group `group_idx` (between the gutter and the minimap).
+    pub(crate) fn editor_text_width(&self) -> f32 {
+        let mut area = self.viewport_width - 2.0 - vscode_layout::ACTIVITY_BAR_WIDTH_PX;
+        if self.sidebar_visible {
+            area -= vscode_layout::DEFAULT_SIDEBAR_WIDTH_PX + 1.0;
+        }
+        if self.split_editor_active {
+            area = area / 2.0 - 1.0;
+        }
+        (area - vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX - vscode_layout::MINIMAP_WIDTH_PX).max(EDITOR_CHAR_WIDTH_PX * 10.0)
+    }
+
     /// Char index under the mouse on `line_idx` of the focused group's active editor.
     fn editor_hit_test(&mut self, group_idx: usize, line_idx: usize, x: f32, window: &Window) -> Option<usize> {
         let left = self.editor_code_left(group_idx, window);
@@ -27,7 +39,7 @@ impl SabiWorkbench {
         let line_idx = line_idx.min(rope.len_lines().saturating_sub(1));
         let line = rope.line(line_idx).to_string();
         let line = line.trim_end_matches(['\r', '\n']);
-        let vcol = ((x - left) / EDITOR_CHAR_WIDTH_PX).max(0.0);
+        let vcol = ((x - left + tab.scroll_left.get()) / EDITOR_CHAR_WIDTH_PX).max(0.0);
         let inlays = self.lang_inlay_cells(tab, line_idx);
         let col = char_column_at_visual_with_inlays(line, vcol, tab.tab_size, &inlays);
         Some(rope.line_to_char(line_idx) + col)
@@ -82,6 +94,24 @@ impl SabiWorkbench {
             tab.cursors = vec![Cursor::new(pos)];
         }
         self.editor_dragging = clicks == 1 && !ev.modifiers.alt;
+    }
+
+    /// Right click: the caret moves to the click unless it is inside a selection (`editor.contextmenu`),
+    /// then the editor's context menu opens.
+    pub(crate) fn editor_context_menu(&mut self, group_idx: usize, line_idx: usize, ev: &gpui::MouseDownEvent, window: &Window) {
+        self.focused_group = group_idx;
+        self.input_focus = InputFocus::Editor;
+        self.suggest_open = false;
+        self.hover_info = None;
+        self.lang.menu_open = false;
+        if let Some(pos) = self.editor_hit_test(group_idx, line_idx, f32::from(ev.position.x), window)
+            && let Some(tab) = self.active_tab_mut()
+            && !tab.cursors.iter().any(|c| c.selection_range().contains(&pos) || c.head == pos)
+        {
+            tab.break_undo_group();
+            tab.cursors = vec![Cursor::new(pos)];
+        }
+        self.open_context_menu(crate::menubar::ContextMenuKind::Editor, ev.position);
     }
 
     pub(crate) fn editor_mouse_drag(&mut self, group_idx: usize, line_idx: usize, ev: &gpui::MouseMoveEvent, window: &Window) -> bool {

@@ -38,7 +38,7 @@ impl SabiWorkbench {
             "editor.action.insertCursorBelow" => self.with_text_editor(|t| t.add_cursor_vertical(true)),
             "editor.action.insertCursorAtEndOfEachLineSelected" => self.with_text_editor(EditorTab::add_cursors_to_line_ends),
             "editor.action.addSelectionToPreviousFindMatch" => self.with_text_editor(EditorTab::add_cursor_previous_occurrence),
-            "editor.action.selectHighlights" => self.with_text_editor(EditorTab::select_all_occurrences),
+            "editor.action.selectHighlights" | "editor.action.changeAll" => self.with_text_editor(EditorTab::select_all_occurrences),
             "editor.action.blockComment" => self.with_text_editor(EditorTab::toggle_block_comment),
             "editor.action.jumpToBracket" => self.with_text_editor(EditorTab::jump_to_bracket),
             // Find and replace
@@ -463,7 +463,8 @@ impl SabiWorkbench {
             InputFocus::ExtensionsSearch => Some(&mut self.ext.query),
             InputFocus::DebugConsole => Some(&mut self.dbg.console_input),
             InputFocus::DebugWatch => Some(&mut self.dbg.watch_input),
-            InputFocus::Editor | InputFocus::QuickInput | InputFocus::Terminal => None,
+            InputFocus::ExplorerInput => self.explorer.edit.as_mut().map(|e| &mut e.text),
+            InputFocus::Editor | InputFocus::QuickInput | InputFocus::Terminal | InputFocus::Explorer => None,
         }
     }
 

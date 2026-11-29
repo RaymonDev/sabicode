@@ -430,6 +430,10 @@ pub struct EditorTab {
     folds_generation: u64,
     /// A custom editor document with unsaved changes (`onDidChangeCustomDocument`).
     pub custom_dirty: bool,
+    /// Horizontal scroll of the text, in the UI's pixels (`scrollLeft`).
+    pub scroll_left: Cell<f32>,
+    /// The primary caret moved: the UI scrolls sideways to show it (`revealPosition`, horizontally).
+    reveal_caret_horizontally: Cell<bool>,
     /// The minimap's last lines and what they were computed for.
     minimap_cache: RefCell<Option<(minimap::MinimapKey, Arc<minimap::MinimapLines>)>>,
 }
@@ -471,6 +475,8 @@ impl EditorTab {
             folds_generation: 0,
             custom_dirty: false,
             minimap_cache: RefCell::new(None),
+            scroll_left: Cell::new(0.0),
+            reveal_caret_horizontally: Cell::new(false),
         }
     }
 
@@ -1208,7 +1214,13 @@ impl EditorTab {
         }
     }
 
+    /// Whether the caret moved since the last call (the UI then reveals it horizontally).
+    pub fn take_horizontal_reveal(&self) -> bool {
+        self.reveal_caret_horizontally.replace(false)
+    }
+
     pub fn ensure_primary_cursor_visible(&mut self) {
+        self.reveal_caret_horizontally.set(true);
         let line = self
             .buffer
             .rope()

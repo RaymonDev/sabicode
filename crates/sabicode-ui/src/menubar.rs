@@ -5,10 +5,13 @@
 //! the mnemonic, as in VS Code's labels. Preconditions and check marks are context key expressions evaluated
 //! against the same `ContextKeyService` the keybindings use. Entries whose command SabiCode does not have are
 //! left out.
+//!
+//! The same menus serve as context menus (`MenuId.EditorContext`, `MenuId.ExplorerContext`,
+//! `MenuId.EditorTitleContext`), opened at the mouse on a right click.
 
 use gpui::{
     AnyElement, Context, HighlightStyle, Keystroke as GpuiKeystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Rgba,
-    SharedString, StyledText, UnderlineStyle, Window, WindowControlArea, anchored, deferred, div, prelude::*, px,
+    Pixels, Point, SharedString, StyledText, UnderlineStyle, Window, WindowControlArea, anchored, deferred, div, prelude::*, px,
 };
 use sabicode_core::Keystroke;
 
@@ -251,10 +254,94 @@ const HELP: &[Spec] = &[
     cmd("&&About", "workbench.action.showAboutDialog"),
 ];
 
+/// "Reveal in File Explorer" on each platform (`revealFileInOS`).
+const REVEAL_IN_OS: &str = if cfg!(windows) {
+    "Reveal in File Explorer"
+} else if cfg!(target_os = "macos") {
+    "Reveal in Finder"
+} else {
+    "Open Containing Folder"
+};
+
+/// `MenuId.ExplorerContext`.
+const EXPLORER_CONTEXT: &[Spec] = &[
+    cmd("New File...", "explorer.newFile"),
+    cmd("New Folder...", "explorer.newFolder"),
+    cmd(REVEAL_IN_OS, "revealFileInOS"),
+    cmd("Open in Integrated Terminal", "openInTerminal"),
+    SEP,
+    cmd("Copy Path", "copyFilePath"),
+    cmd("Copy Relative Path", "copyRelativeFilePath"),
+    SEP,
+    when("Rename...", "renameFile", "!explorerResourceIsRoot"),
+    when("Delete", "moveFileToTrash", "!explorerResourceIsRoot"),
+];
+
+/// `MenuId.EditorContext`.
+const EDITOR_CONTEXT: &[Spec] = &[
+    when("Go to Definition", "editor.action.revealDefinition", IN_FILE_EDITOR),
+    when("Go to Declaration", "editor.action.revealDeclaration", IN_FILE_EDITOR),
+    when("Go to Type Definition", "editor.action.goToTypeDefinition", IN_FILE_EDITOR),
+    when("Go to Implementations", "editor.action.goToImplementation", IN_FILE_EDITOR),
+    when("Go to References", "editor.action.goToReferences", IN_FILE_EDITOR),
+    SEP,
+    when("Find All References", "references-view.findReferences", IN_FILE_EDITOR),
+    when("Show Call Hierarchy", "editor.showCallHierarchy", IN_FILE_EDITOR),
+    when("Show Type Hierarchy", "editor.showTypeHierarchy", IN_FILE_EDITOR),
+    SEP,
+    when("Rename Symbol", "editor.action.rename", IN_FILE_EDITOR),
+    when("Change All Occurrences", "editor.action.changeAll", IN_TEXT_EDITOR),
+    when("Format Document", "editor.action.formatDocument", IN_FILE_EDITOR),
+    when("Refactor...", "editor.action.refactor", IN_FILE_EDITOR),
+    when("Source Action...", "editor.action.sourceAction", IN_FILE_EDITOR),
+    SEP,
+    when("Cut", "editor.action.clipboardCutAction", IN_TEXT_EDITOR),
+    when("Copy", "editor.action.clipboardCopyAction", IN_TEXT_EDITOR),
+    when("Paste", "editor.action.clipboardPasteAction", IN_TEXT_EDITOR),
+    SEP,
+    cmd("Command Palette...", "workbench.action.showCommands"),
+];
+
+/// `MenuId.EditorTitleContext`: the tab that was right-clicked is the active one.
+const TAB_CONTEXT: &[Spec] = &[
+    cmd("Close", "workbench.action.closeActiveEditor"),
+    cmd("Close Others", "workbench.action.closeOtherEditors"),
+    cmd("Close to the Right", "workbench.action.closeEditorsToTheRight"),
+    cmd("Close Saved", "workbench.action.closeUnmodifiedEditors"),
+    cmd("Close All", "workbench.action.closeAllEditors"),
+    SEP,
+    when("Copy Path", "copyFilePath", "activeEditorHasFile"),
+    when("Copy Relative Path", "copyRelativeFilePath", "activeEditorHasFile"),
+    SEP,
+    when(REVEAL_IN_OS, "revealFileInOS", "activeEditorHasFile"),
+    when("Reveal in Explorer View", "workbench.files.action.showActiveFileInExplorer", "activeEditorHasFile"),
+    SEP,
+    when("Split Right", "workbench.action.splitEditor", "editorIsOpen"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextMenuKind {
+    Editor,
+    Explorer,
+    Tab,
+}
+
+impl ContextMenuKind {
+    fn specs(self) -> &'static [Spec] {
+        match self {
+            Self::Editor => EDITOR_CONTEXT,
+            Self::Explorer => EXPLORER_CONTEXT,
+            Self::Tab => TAB_CONTEXT,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct MenubarState {
     /// Index of the open menu.
     open: Option<usize>,
+    /// The open context menu and where it was opened.
+    context: Option<(Point<Pixels>, ContextMenuKind)>,
     /// Highlighted entry of the open menu.
     selected: Option<usize>,
     /// Highlighted entry of the open submenu; the submenu is the one of `selected`.
@@ -270,7 +357,7 @@ pub struct MenubarState {
 
 impl MenubarState {
     pub fn is_open(&self) -> bool {
-        self.open.is_some()
+        self.open.is_some() || self.context.is_some()
     }
 }
 
@@ -406,12 +493,25 @@ impl SabiWorkbench {
     }
 
     fn open_menu_entries(&self) -> Vec<Entry> {
+        if let Some((_, kind)) = self.menubar.context {
+            return self.menu_entries(kind.specs());
+        }
         self.menubar.open.and_then(|i| MENUS.get(i)).map(|(_, specs)| self.menu_entries(specs)).unwrap_or_default()
     }
 
     pub(crate) fn menubar_close(&mut self) {
         let MenubarState { fullscreen, drag_armed, .. } = self.menubar;
         self.menubar = MenubarState { fullscreen, drag_armed, ..Default::default() };
+        self.explorer.context_resource = None;
+    }
+
+    /// Opens a context menu at `position` (window coordinates).
+    pub(crate) fn open_context_menu(&mut self, kind: ContextMenuKind, position: Point<Pixels>) {
+        let resource = self.explorer.context_resource.take();
+        self.menubar_close();
+        self.explorer.context_resource = resource;
+        self.menubar.context = Some((position, kind));
+        self.update_context_keys();
     }
 
     fn menubar_open(&mut self, index: usize, keyboard: bool) {
@@ -440,11 +540,15 @@ impl SabiWorkbench {
             Kind::Submenu(_) => {}
             Kind::Action(action) => {
                 let action = *action;
+                // The context menu's file or folder is for the command; closing the menu forgets it.
+                let resource = self.explorer.context_resource.take();
                 self.menubar_close();
+                self.explorer.context_resource = resource;
                 match action {
                     Action::Command(id) => self.execute_command(id, None, cx),
                     Action::Recent(i) => self.open_recent_from_menu(i, cx),
                 }
+                self.explorer.context_resource = None;
                 self.run_deferred_command(cx);
                 self.lsp_sync_all();
             }
@@ -460,14 +564,15 @@ impl SabiWorkbench {
         let m = &ks.modifiers;
         let (ctrl, alt) = (m.control || m.platform, m.alt);
         let key = ks.key.to_ascii_lowercase();
-        let Some(open) = self.menubar.open else {
+        if !self.menubar.is_open() {
             return self.menubar_mnemonic(&key, ctrl, alt, m.shift, ks);
-        };
+        }
+        let open = self.menubar.open;
         if alt && key == "f4" {
             return false;
         }
         // Alt+letter moves to another menu; any other shortcut closes the menu and runs.
-        if alt && let Some(i) = menu_for_mnemonic(&key) {
+        if alt && open.is_some() && let Some(i) = menu_for_mnemonic(&key) {
             self.menubar_open(i, true);
             return true;
         }
@@ -500,8 +605,10 @@ impl SabiWorkbench {
             }
             "right" if !in_sub && is_submenu(current) => self.menubar_activate(list, current.unwrap_or(0), false, cx),
             "left" | "right" => {
-                let n = MENUS.len();
-                self.menubar_open(if key == "right" { (open + 1) % n } else { (open + n - 1) % n }, true);
+                if let Some(open) = open {
+                    let n = MENUS.len();
+                    self.menubar_open(if key == "right" { (open + 1) % n } else { (open + n - 1) % n }, true);
+                }
             }
             "enter" | "space" => {
                 if let Some(i) = current {
@@ -640,12 +747,23 @@ impl SabiWorkbench {
         resizable.then(|| div().absolute().top_0().left_0().right_0().h(px(4.0)).occlude())
     }
 
-    /// Covers the window below the title bar while a menu is open: a click there only closes the menu.
+    /// The open context menu, at the mouse, drawn above everything else.
+    pub(crate) fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (position, kind) = self.menubar.context?;
+        self.update_context_keys();
+        let entries = self.menu_entries(kind.specs());
+        let menu = anchored().position(position).snap_to_window_with_margin(px(4.0)).child(self.render_menu(&entries, cx));
+        Some(deferred(menu).with_priority(1).into_any_element())
+    }
+
+    /// Covers the window below the title bar (all of it for a context menu) while a menu is open: a click
+    /// there only closes the menu.
     pub(crate) fn render_menubar_backdrop(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let top = if self.menubar.context.is_some() { 0.0 } else { vscode_layout::TITLE_BAR_HEIGHT_PX };
         self.menubar.is_open().then(|| {
             div()
                 .absolute()
-                .top(px(vscode_layout::TITLE_BAR_HEIGHT_PX))
+                .top(px(top))
                 .left_0()
                 .right_0()
                 .bottom_0()
@@ -832,9 +950,11 @@ mod tests {
             include_str!("lib.rs"),
             include_str!("files_view.rs"),
             include_str!("menu_commands.rs"),
+            include_str!("explorer_view.rs"),
         ]
         .concat();
-        for (title, specs) in MENUS {
+        let contexts = [("Explorer context", EXPLORER_CONTEXT), ("Editor context", EDITOR_CONTEXT), ("Tab context", TAB_CONTEXT)];
+        for (title, specs) in MENUS.iter().copied().chain(contexts) {
             let mut list = Vec::new();
             commands(specs, &mut list);
             assert!(!list.is_empty(), "{title} is empty");

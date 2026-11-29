@@ -233,6 +233,7 @@ impl KeybindingService {
         ("ctrl+alt+down", "editor.action.insertCursorBelow", Some("editorTextFocus")),
         ("shift+alt+i", "editor.action.insertCursorAtEndOfEachLineSelected", Some("editorTextFocus")),
         ("ctrl+shift+l", "editor.action.selectHighlights", Some("editorFocus")),
+        ("ctrl+f2", "editor.action.changeAll", Some("editorTextFocus")),
         ("shift+alt+a", "editor.action.blockComment", Some("editorTextFocus")),
         ("ctrl+shift+\\", "editor.action.jumpToBracket", Some("editorTextFocus")),
         ("ctrl+a", "editor.action.selectAll", Some("editorTextFocus")),
@@ -257,6 +258,20 @@ impl KeybindingService {
         ("f2", "editor.action.rename", Some("editorTextFocus")),
         ("shift+alt+f", "editor.action.formatDocument", Some("editorTextFocus")),
         ("f8", "editor.action.marker.nextInFiles", Some("editorFocus")),
+        // Explorer (`fileActions.contribution.ts`, `listCommands.ts`)
+        ("f2", "renameFile", Some("filesExplorerFocus && !inputFocus")),
+        ("delete", "moveFileToTrash", Some("filesExplorerFocus && !inputFocus")),
+        ("shift+delete", "deleteFile", Some("filesExplorerFocus && !inputFocus")),
+        ("shift+alt+r", "revealFileInOS", Some("!editorFocus")),
+        ("shift+alt+c", "copyFilePath", Some("!editorFocus")),
+        ("ctrl+shift+alt+c", "copyRelativeFilePath", Some("!editorFocus")),
+        ("down", "list.focusDown", Some("listFocus && !inputFocus")),
+        ("up", "list.focusUp", Some("listFocus && !inputFocus")),
+        ("left", "list.collapse", Some("listFocus && !inputFocus")),
+        ("right", "list.expand", Some("listFocus && !inputFocus")),
+        ("enter", "list.select", Some("listFocus && !inputFocus")),
+        ("enter", "sabicode.explorer.acceptEdit", Some("explorerEditing")),
+        ("escape", "sabicode.explorer.cancelEdit", Some("explorerEditing")),
         // Tasks
         ("ctrl+shift+b", "workbench.action.tasks.build", None),
         // Debug

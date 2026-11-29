@@ -45,6 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod debug_view;
+mod explorer_view;
 mod files_view;
 mod menu_commands;
 mod menubar;
@@ -178,6 +179,10 @@ pub enum InputFocus {
     ExtensionsSearch,
     DebugConsole,
     DebugWatch,
+    /// The Explorer's file tree (a list: arrows, F2, Delete).
+    Explorer,
+    /// The Explorer's New File / New Folder / Rename input.
+    ExplorerInput,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +398,8 @@ pub struct SabiWorkbench {
     /// Extension host (Phase 6): commands, status bar items, output, notifications from extensions.
     pub xh: exthost_view::ExtHostState,
     pub files: files_view::FilesState,
+    /// The Explorer's selection, its name input and its context menu's target.
+    pub explorer: explorer_view::ExplorerState,
     /// Title bar menus, and the color themes of the theme picker.
     pub menubar: menubar::MenubarState,
     theme_pick: Vec<sabicode_theme::ColorThemeContribution>,
@@ -400,6 +407,10 @@ pub struct SabiWorkbench {
     nav: nav_history::NavHistory,
     /// The window's scale factor (device pixels per logical pixel), updated every frame.
     scale_factor: f32,
+    /// The window's width, updated every frame.
+    viewport_width: f32,
+    /// A horizontal scrollbar drag: editor group, mouse x and scroll when it started, scroll per pixel.
+    hscroll_drag: Option<(usize, f32, f32, f32)>,
     /// A minimap slider drag in progress.
     minimap_drag: Option<minimap_view::MinimapDrag>,
     /// Extension language features, tree views, terminals and source control (Phase 6, Tiers 2–3).
@@ -923,10 +934,13 @@ impl SabiWorkbench {
             ext: Default::default(),
             xh: Default::default(),
             files: Default::default(),
+            explorer: Default::default(),
             menubar: Default::default(),
             theme_pick: Vec::new(),
             nav: Default::default(),
             scale_factor: 1.0,
+            viewport_width: 1360.0,
+            hscroll_drag: None,
             minimap_drag: None,
             xf: Default::default(),
             dbg: Default::default(),
@@ -1984,6 +1998,10 @@ impl SabiWorkbench {
         if self.menu_command(id, cx) {
             return;
         }
+        // File tree: explorer_view.rs.
+        if self.explorer_command(id, cx) {
+            return;
+        }
         match id {
             // Quick input
             "workbench.action.quickOpen" => self.open_quick_input(false),
@@ -2346,8 +2364,13 @@ impl SabiWorkbench {
         );
         ck.set_bool(
             "inputFocus",
-            !matches!(self.input_focus, InputFocus::Editor | InputFocus::Terminal),
+            !matches!(self.input_focus, InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer),
         );
+        let explorer_focus = self.input_focus == InputFocus::Explorer && !self.quick_input_open;
+        ck.set_bool("filesExplorerFocus", explorer_focus);
+        ck.set_bool("listFocus", explorer_focus);
+        ck.set_bool("explorerEditing", self.input_focus == InputFocus::ExplorerInput && !self.quick_input_open);
+        ck.set_bool("explorerResourceIsRoot", self.explorer.context_resource.as_ref() == Some(&self.workspace_root));
         ck.set_bool("sideBarVisible", self.sidebar_visible);
         ck.set_bool("panelVisible", self.panel_visible);
         ck.set_bool("statusBarVisible", self.status_bar_visible());
@@ -2630,7 +2653,32 @@ impl SabiWorkbench {
                     s.send_key(key, key_char, ctrl, alt, shift);
                 }
             }
-            InputFocus::QuickInput => {}
+            InputFocus::ExplorerInput => {
+                let Some(edit) = self.explorer.edit.as_mut() else { return };
+                match key {
+                    "enter" => self.explorer_commit(),
+                    "backspace" => {
+                        match edit.selection.take().filter(|r| !r.is_empty()) {
+                            Some(r) => edit.text.replace_range(r, ""),
+                            None => {
+                                edit.text.pop();
+                            }
+                        }
+                        edit.error = None;
+                    }
+                    "left" | "right" | "home" | "end" => edit.selection = None,
+                    _ => {
+                        if let Some(ch) = typed {
+                            match edit.selection.take() {
+                                Some(r) => edit.text.replace_range(r, ch),
+                                None => edit.text.push_str(ch),
+                            }
+                            edit.error = None;
+                        }
+                    }
+                }
+            }
+            InputFocus::QuickInput | InputFocus::Explorer => {}
             InputFocus::Editor => self.handle_editor_input(key, typed, ctrl, shift),
         }
     }
@@ -3327,6 +3375,31 @@ impl SabiWorkbench {
         let lens_above = lens_lines.keys().filter(|l| **l >= cur_tab.scroll_top_line && **l <= caret_line).count() as f32;
         let sel_bg = self.c("editor.selectionBackground", 0x264F78);
         let caret_col = self.c("editorCursor.foreground", 0xAEAFAD);
+        // Horizontal scrolling (`scrollLeft`): the caret is revealed when it moved, the range is the widest
+        // line on screen.
+        let text_width = self.editor_text_width();
+        let content_width = visible_lines
+            .iter()
+            .map(|l| l.segments.iter().map(|s| s.text.chars().count()).sum::<usize>())
+            .max()
+            .unwrap_or(0) as f32
+            * EDITOR_CHAR_WIDTH_PX
+            + EDITOR_CHAR_WIDTH_PX * 2.0;
+        if cur_tab.take_horizontal_reveal() {
+            let rope = cur_tab.buffer.rope();
+            let head = cur_tab.primary_cursor().head.min(rope.len_chars());
+            let line = rope.char_to_line(head);
+            let line_text = rope.line(line).to_string();
+            let x = sabicode_editor::visual_column(&line_text, head - rope.line_to_char(line), cur_tab.tab_size) as f32 * EDITOR_CHAR_WIDTH_PX;
+            let left = cur_tab.scroll_left.get();
+            if x < left {
+                cur_tab.scroll_left.set((x - EDITOR_CHAR_WIDTH_PX * 4.0).max(0.0));
+            } else if x + EDITOR_CHAR_WIDTH_PX * 2.0 > left + text_width {
+                cur_tab.scroll_left.set(x + EDITOR_CHAR_WIDTH_PX * 4.0 - text_width);
+            }
+        }
+        let max_scroll_left = (content_width - text_width).max(cur_tab.scroll_left.get()).max(0.0);
+        let scroll_left = cur_tab.scroll_left.get();
         let find_bar_height = menu_commands::find_bar_height(cur_tab);
         let find_widget = cur_tab.find_open.then(|| self.render_find_widget(group_idx, cur_tab, cx));
 
@@ -3363,7 +3436,7 @@ impl SabiWorkbench {
             let char_col = cur_tab.primary_cursor().head - cur_tab.buffer.rope().line_to_char(pos.line);
             let col = sabicode_editor::visual_column(&line_text, char_col.saturating_sub(word_len), cur_tab.tab_size) as f32;
             // 64px gutter, minus the icon column so the label lines up with the typed word.
-            let left = (vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX + col * EDITOR_CHAR_WIDTH_PX - 30.0).max(4.0);
+            let left = (vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX + col * EDITOR_CHAR_WIDTH_PX - 30.0 - cur_tab.scroll_left.get()).max(4.0);
             (top, left, line_top)
         };
 
@@ -3429,6 +3502,20 @@ impl SabiWorkbench {
                                     .border_r_1()
                                     .border_color(border_col)
                                     .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            this.focused_group = group_idx;
+                                            if group_idx == 0 {
+                                                this.active_tab_idx = idx;
+                                            } else {
+                                                this.active_split_tab_idx = idx;
+                                            }
+                                            this.explorer.context_resource = None;
+                                            this.open_context_menu(menubar::ContextMenuKind::Tab, ev.position);
+                                            cx.notify();
+                                        }),
+                                    )
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -3566,15 +3653,40 @@ impl SabiWorkbench {
                     .overflow_hidden()
                     .font_family(MONO_FONT)
                     .text_size(px(14.0))
+                    .relative()
                     .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
                         this.focused_group = group_idx;
-                        let dy = ev.delta.pixel_delta(px(EDITOR_LINE_HEIGHT_PX)).y;
-                        let lines = if dy < px(0.0) { 3 } else { -3 };
+                        let delta = ev.delta.pixel_delta(px(EDITOR_LINE_HEIGHT_PX));
+                        let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+                        // Shift turns the wheel sideways; a sideways swipe scrolls sideways.
+                        let sideways = if ev.modifiers.shift { if dx != 0.0 { dx } else { dy } } else if dx.abs() > dy.abs() { dx } else { 0.0 };
+                        let Some(tab) = this.active_tab_mut() else { return };
+                        if sideways != 0.0 {
+                            tab.scroll_left.set((tab.scroll_left.get() - sideways).clamp(0.0, max_scroll_left));
+                        } else if dy != 0.0 {
+                            tab.scroll_lines(if dy < 0.0 { 3 } else { -3 });
+                        } else {
+                            return;
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                        let Some((group, start_x, start_scroll, per_px)) = this.hscroll_drag.filter(|d| d.0 == group_idx) else { return };
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.hscroll_drag = None;
+                            return;
+                        }
+                        this.focused_group = group;
                         if let Some(tab) = this.active_tab_mut() {
-                            tab.scroll_lines(lines);
+                            let x = f32::from(ev.position.x);
+                            tab.scroll_left.set((start_scroll + (x - start_x) * per_px).clamp(0.0, max_scroll_left));
                             cx.notify();
                         }
                     }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.hscroll_drag = None),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -3623,6 +3735,13 @@ impl SabiWorkbench {
                                             cx.notify();
                                         }
                                     }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                            this.editor_context_menu(group_idx, line_idx, ev, window);
+                                            cx.notify();
+                                        }),
+                                    )
                                     // 64px Line Number, Codicon Fold Chevron & 3px Quick Diff Gutter Bar
                                     .child(
                                         div()
@@ -3710,10 +3829,13 @@ impl SabiWorkbench {
                                                 }),
                                             ),
                                     )
-                                    // Highlighted code: segments split at carets, selections and diagnostic squiggles.
+                                    // Highlighted code: segments split at carets, selections and diagnostic squiggles,
+                                    // shifted by the horizontal scroll and clipped at the gutter.
                                     .child(
+                                        div().flex_1().min_w(px(0.0)).h_full().flex().flex_row().overflow_hidden().child(
                                         div()
-                                            .flex_1()
+                                            .flex_shrink_0()
+                                            .ml(px(-scroll_left))
                                             .h_full()
                                             .flex()
                                             .flex_row()
@@ -3753,6 +3875,7 @@ impl SabiWorkbench {
                                             .children((vline.caret_at_end && is_group_focused).then(|| {
                                                 div().w(px(2.0)).h(px(16.0)).ml(px(-1.0)).bg(caret_col)
                                             })),
+                                        ),
                                     );
                                 // Multi-line ghost text continues below the caret line.
                                 let ghost = ghost_rows.as_ref().filter(|(l, _)| *l == line_idx).map(|(_, lines)| {
@@ -3764,9 +3887,10 @@ impl SabiWorkbench {
                                                 .pl(px(vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX))
                                                 .flex()
                                                 .items_center()
+                                                .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_color(ghost_fg)
-                                                .child(SharedString::from(l.replace('\t', "    ")))
+                                                .child(div().flex_shrink_0().ml(px(-scroll_left)).child(SharedString::from(l.replace('\t', "    "))))
                                         })
                                         .collect::<Vec<_>>()
                                 });
@@ -3774,7 +3898,42 @@ impl SabiWorkbench {
                             })),
                     )
                     // Minimap (`minimap.ts`, blocks mode).
-                    .child(self.render_minimap(group_idx, cur_tab, cx)),
+                    .child(self.render_minimap(group_idx, cur_tab, cx))
+                    .children((content_width > text_width + 1.0).then(|| {
+                        let thumb_width = (text_width * text_width / content_width).max(20.0);
+                        let travel = (text_width - thumb_width).max(1.0);
+                        let thumb_left = scroll_left / max_scroll_left.max(1.0) * travel;
+                        let per_px = max_scroll_left / travel;
+                        let dragging = self.hscroll_drag.is_some_and(|d| d.0 == group_idx);
+                        let slider = self.c("scrollbarSlider.background", 0x424242);
+                        let slider_hover = self.c("scrollbarSlider.hoverBackground", 0x4F4F4F);
+                        let slider_active = self.c("scrollbarSlider.activeBackground", 0x5A5A5A);
+                        div()
+                            .absolute()
+                            .left(px(vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX))
+                            .bottom_0()
+                            .w(px(text_width))
+                            .h(px(10.0))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(thumb_left))
+                                    .w(px(thumb_width))
+                                    .h_full()
+                                    .bg(if dragging { slider_active } else { slider })
+                                    .hover(move |s| s.bg(slider_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.focused_group = group_idx;
+                                            this.hscroll_drag = Some((group_idx, f32::from(ev.position.x), scroll_left, per_px));
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                    })),
             )
             // Phase 4: Floating Suggest / Autocomplete Widget (`suggest.css` - width: 430px, `#202020` bg, `1px solid #454545` border)
             .children((self.suggest_open && is_group_focused).then(|| {
@@ -5081,6 +5240,7 @@ impl Render for SabiWorkbench {
         self.webview_begin_frame(window);
         self.menubar.fullscreen = window.is_fullscreen();
         self.scale_factor = window.scale_factor();
+        self.viewport_width = f32::from(window.viewport_size().width);
         self.nav_tick();
         if perf::first_frame().is_none() {
             perf::mark_frame();
@@ -5153,8 +5313,6 @@ impl Render for SabiWorkbench {
             .unwrap_or("SabiCode")
             .to_owned();
 
-        let active_file_path = self.active_tab().and_then(|t| t.file_path.clone());
-
         let (ln, col, lang_name, encoding_label, eol_label, cursor_count) =
             if let Some(tab) = self.active_tab() {
                 let (l, c) = tab.primary_position_1based();
@@ -5218,7 +5376,10 @@ impl Render for SabiWorkbench {
 
         div()
             .track_focus(&self.focus_handle(cx))
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.webview_blur()))
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                this.webview_blur();
+                this.explorer_mouse_down_anywhere(window, cx);
+            }))
             // Menu bar keys (Alt+F, arrows in a menu...) stop here: no shortcut, no text, no system beep.
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
                 if this.menubar_key(&ev.keystroke, cx) {
@@ -5586,17 +5747,8 @@ impl Render for SabiWorkbench {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(
-                                        div()
-                                            .w(px(vscode_layout::ACTIVITY_BAR_WIDTH_PX))
-                                            .h(px(48.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_color(act_inactive_fg)
-                                            .hover(|s| s.text_color(act_fg).cursor_pointer())
-                                            .child(codicon(codicons::ACCOUNT, 24.0)),
-                                    )
+                                    // No Accounts entry: SabiCode has no sign-in or Settings Sync to offer
+                                    // (VS Code lets users hide it too).
                                     .child(
                                         div()
                                             .w(px(vscode_layout::ACTIVITY_BAR_WIDTH_PX))
@@ -5621,10 +5773,7 @@ impl Render for SabiWorkbench {
                     // 2b. 260px Primary Sidebar (Explorer / Search / Source Control / Extensions)
                     // ------------------------------------------------------------
                     .children(self.sidebar_visible.then(|| {
-                        let rows = self.tree_rows.clone();
                         let active_view = self.active_activity;
-                        let seti = self.seti_icons.clone();
-                        let cur_file = active_file_path.clone();
                         let search_viewlet = (active_view == ActivityView::Search)
                             .then(|| self.render_search_viewlet(cx));
                         let view_title = self.activity_title(active_view);
@@ -5759,105 +5908,10 @@ impl Render for SabiWorkbench {
                                                     .child(codicon(codicons::CHEVRON_DOWN, 16.0))
                                                     .child(ws_name.to_uppercase()),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .child(codicon(codicons::NEW_FILE, 15.0))
-                                                    .child(codicon(codicons::NEW_FOLDER, 15.0))
-                                                    .child(
-                                                        div()
-                                                            .hover(|s| s.cursor_pointer())
-                                                            .child(codicon(codicons::REFRESH, 15.0))
-                                                            .on_mouse_up(
-                                                                MouseButton::Left,
-                                                                cx.listener(|this, _, _, cx| {
-                                                                    this.refresh_tree();
-                                                                    cx.notify();
-                                                                }),
-                                                            ),
-                                                    )
-                                                    .child(codicon(codicons::COLLAPSE_ALL, 15.0)),
-                                            ),
+                                            .child(self.render_explorer_actions(cx)),
                                     )
-                                    // Explorer 22px File Tree Rows with Authentic Seti Icons
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .flex()
-                                            .flex_col()
-                                            .overflow_hidden()
-                                            .children(rows.into_iter().take(28).map(|row| {
-                                                let is_selected = cur_file.as_deref()
-                                                    == Some(row.path.as_path());
-                                                let indent_px = 10.0 + (row.depth as f32 * 12.0);
-                                                let row_path = row.path.clone();
-                                                let is_dir = row.is_dir;
-                                                let seti_icon =
-                                                    seti.icon_for_file(&row.name, None);
-
-                                                div()
-                                                    .h(px(22.0))
-                                                    .w_full()
-                                                    .pl(px(indent_px))
-                                                    .pr(px(8.0))
-                                                    .bg(if is_selected {
-                                                        tc(0x04395E)
-                                                    } else {
-                                                        side_bg
-                                                    })
-                                                    .text_color(if is_selected {
-                                                        tc(0xFFFFFF)
-                                                    } else {
-                                                        side_fg
-                                                    })
-                                                    .hover(|s| {
-                                                        s.bg(if is_selected {
-                                                            tc(0x04395E)
-                                                        } else {
-                                                            tc(0x2A2D2E)
-                                                        })
-                                                        .cursor_pointer()
-                                                    })
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .text_size(px(13.0))
-                                                    .child(if is_dir {
-                                                        codicon(
-                                                            if row.is_expanded {
-                                                                codicons::CHEVRON_DOWN
-                                                            } else {
-                                                                codicons::CHEVRON_RIGHT
-                                                            },
-                                                            16.0,
-                                                        )
-                                                    } else {
-                                                        seti_glyph(
-                                                            seti_icon.glyph,
-                                                            seti_icon.color,
-                                                            18.0,
-                                                        )
-                                                    })
-                                                    .child(SharedString::from(row.name))
-                                                    .on_mouse_up(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            if is_dir {
-                                                                this.toggle_dir(&row_path);
-                                                            } else {
-                                                                this.input_focus =
-                                                                    InputFocus::Editor;
-                                                                this.open_or_focus_file(&row_path);
-                                                            }
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                            })),
-                                    )
+                                    // The file tree (explorer_view.rs).
+                                    .child(self.render_explorer_tree(cx))
                                     // Views contributed to the Explorer by extensions (`contributes.views.explorer`).
                                     .children(explorer_ext_views.map(|e| div().max_h(px(260.0)).flex().flex_col().child(e)))
                                     // Bottom Explorer Panes (Interactive OUTLINE + TIMELINE)
@@ -6382,6 +6436,7 @@ impl Render for SabiWorkbench {
             // ====================================================================
             .children(quick_input_modal)
             .children(self.render_menubar_backdrop(cx))
+            .children(self.render_context_menu(cx))
             .children(self.render_top_resize_edge(window))
             .children(self.render_notifications(cx))
             .children(self.render_debug_toolbar(cx))
@@ -6437,7 +6492,7 @@ fn render_keybinding(label: &str) -> gpui::Div {
         div()
             .min_w(px(12.0))
             .px(px(5.0))
-            .py(px(1.0))
+            .py(px(3.0))
             .mx(px(2.0))
             .rounded(px(3.0))
             .border_1()
@@ -6453,6 +6508,8 @@ fn render_keybinding(label: &str) -> gpui::Div {
         .items_center()
         .flex_shrink_0()
         .text_size(px(11.0))
+        // 10 px lines + 3 px padding + borders: 18 px keycaps in a 22 px row.
+        .line_height(px(10.0))
         .text_color(tc(0xCCCCCC))
         .children(keybinding_parts(label).into_iter().enumerate().map(|(i, chord)| {
             div()

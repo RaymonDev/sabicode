@@ -9,6 +9,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+mod trash;
+pub use trash::move_to_trash;
+
 #[derive(Debug, Error)]
 pub enum FsError {
     #[error("I/O error on '{path}': {source}")]

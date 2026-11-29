@@ -48,6 +48,7 @@ mod debug_view;
 mod files_view;
 mod menu_commands;
 mod menubar;
+mod minimap_view;
 mod nav_history;
 mod palette;
 pub mod perf;
@@ -397,6 +398,10 @@ pub struct SabiWorkbench {
     theme_pick: Vec<sabicode_theme::ColorThemeContribution>,
     /// Go Back / Go Forward.
     nav: nav_history::NavHistory,
+    /// The window's scale factor (device pixels per logical pixel), updated every frame.
+    scale_factor: f32,
+    /// A minimap slider drag in progress.
+    minimap_drag: Option<minimap_view::MinimapDrag>,
     /// Extension language features, tree views, terminals and source control (Phase 6, Tiers 2–3).
     pub xf: exthost_features::FeatureState,
     /// Debugging (Phase 7): breakpoints, the active debug session, Debug Console, watches.
@@ -921,6 +926,8 @@ impl SabiWorkbench {
             menubar: Default::default(),
             theme_pick: Vec::new(),
             nav: Default::default(),
+            scale_factor: 1.0,
+            minimap_drag: None,
             xf: Default::default(),
             dbg: Default::default(),
             tasks: Default::default(),
@@ -1343,9 +1350,13 @@ impl SabiWorkbench {
             })
         });
         if q.is_empty() {
-            let mut all: Vec<(PaletteCommandEntry, i32)> = entries.map(|c| (c, 1)).collect();
-            all.sort_by(|a, b| (&a.0.category, &a.0.title).cmp(&(&b.0.category, &b.0.title)));
-            return all;
+            // Sorted by what the list shows, "Category: Title" (`CommandsQuickAccessProvider`).
+            let label = |c: &PaletteCommandEntry| {
+                if c.category.is_empty() { c.title.to_lowercase() } else { format!("{}: {}", c.category, c.title).to_lowercase() }
+            };
+            let mut all: Vec<(String, PaletteCommandEntry)> = entries.map(|c| (label(&c), c)).collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            return all.into_iter().map(|(_, c)| (c, 1)).collect();
         }
         let mut out: Vec<(PaletteCommandEntry, i32)> = entries
             .filter_map(|cmd| {
@@ -3417,6 +3428,7 @@ impl SabiWorkbench {
                                     })
                                     .border_r_1()
                                     .border_color(border_col)
+                                    .cursor_pointer()
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -3761,30 +3773,8 @@ impl SabiWorkbench {
                                 div().w_full().flex().flex_col().children(lens_row).child(row).children(ghost.into_iter().flatten())
                             })),
                     )
-                    // 96px Minimap
-                    .child(
-                        div()
-                            .w(px(vscode_layout::MINIMAP_WIDTH_PX))
-                            .h_full()
-                            .bg(ed_bg)
-                            .border_l_1()
-                            .border_color(tc(0x252526))
-                            .p(px(6.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .children(visible_lines.iter().take(36).map(|vl| {
-                                let bar_w = ((vl.spans.len() * 8).clamp(6, 72)) as f32;
-                                div()
-                                    .h(px(2.0))
-                                    .w(px(bar_w))
-                                    .bg(if vl.is_active_line {
-                                        tc(0x0078D4)
-                                    } else {
-                                        tc(0x3B3B3B)
-                                    })
-                            })),
-                    ),
+                    // Minimap (`minimap.ts`, blocks mode).
+                    .child(self.render_minimap(group_idx, cur_tab, cx)),
             )
             // Phase 4: Floating Suggest / Autocomplete Widget (`suggest.css` - width: 430px, `#202020` bg, `1px solid #454545` border)
             .children((self.suggest_open && is_group_focused).then(|| {
@@ -4141,18 +4131,7 @@ impl SabiWorkbench {
                             }),
                         )
                         .child(if cmd.category.is_empty() { cmd.title.clone() } else { format!("{}: {}", cmd.category, cmd.title) })
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(2.0))
-                                .bg(tca(0x8080802B))
-                                .border_1()
-                                .border_color(tca(0x33333399))
-                                .text_size(px(11.0))
-                                .text_color(tc(0xCCCCCC))
-                                .child(cmd.keybinding),
-                        )
+                        .children((!cmd.keybinding.is_empty()).then(|| render_keybinding(&cmd.keybinding)))
                 })
                 .collect()
         } else if is_sym {
@@ -4922,7 +4901,8 @@ impl SabiWorkbench {
                             }))
                     })),
             )
-            // Right-hand terminal tabs list (`.tabs-container` in `terminal.css`, shown with >1 terminal).
+            // Right-hand terminal tabs list (`terminalTabsList.ts`, shown with more than one terminal): the
+            // process name, and the kill action on the selected or hovered row.
             .children((session_tabs.len() > 1).then(|| {
                 div()
                     .w(px(TERMINAL_TABS_WIDTH_PX))
@@ -4932,22 +4912,28 @@ impl SabiWorkbench {
                     .flex()
                     .flex_col()
                     .py(px(2.0))
-                    .children(session_tabs.into_iter().enumerate().map(|(s_idx, (id, title, running))| {
+                    .children(session_tabs.into_iter().enumerate().map(|(s_idx, (_, title, running))| {
                         let is_sel = s_idx == active_session_idx;
+                        let row_group = SharedString::from(format!("terminal-tab-{s_idx}"));
+                        let fg = if is_sel { tc(0xFFFFFF) } else { tc(0xCCCCCC) };
                         div()
+                            .id(("terminal-tab", s_idx))
+                            .group(row_group.clone())
                             .h(px(22.0))
                             .w_full()
-                            .px(px(8.0))
+                            .pl(px(8.0))
+                            .pr(px(4.0))
                             .border_l_2()
                             .border_color(if is_sel { act_border } else { rgba(0x00000000) })
-                            .bg(if is_sel { tc(0x2A2D2E) } else { rgba(0x00000000) })
-                            .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
+                            .bg(if is_sel { tc(0x37373D) } else { rgba(0x00000000) })
+                            .hover(|s| s.bg(tc(0x2A2D2E)))
+                            .cursor_pointer()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
                             .text_size(px(12.0))
-                            .text_color(if is_sel { tc(0xFFFFFF) } else { tc(0xCCCCCC) })
+                            .text_color(fg)
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -4957,7 +4943,38 @@ impl SabiWorkbench {
                                 }),
                             )
                             .child(codicon(codicons::TERMINAL, 14.0))
-                            .child(format!("{id}: {title}{}", if running { "" } else { " (exited)" }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(SharedString::from(if running { title } else { format!("{title} (exited)") })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    // Text colors are fixed before the hover is known; visibility is decided at paint time.
+                                    .when(!is_sel, |d| d.invisible().group_hover(row_group, |s| s.visible()))
+                                    .hover(|s| s.bg(tca(0xFFFFFF18)))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            // Not also a click on the row.
+                                            cx.stop_propagation();
+                                            this.terminal_service.kill_terminal(s_idx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(codicon(codicons::TRASH, 14.0)),
+                            )
                     }))
             }))
     }
@@ -5063,6 +5080,7 @@ impl Render for SabiWorkbench {
         perf::note_render();
         self.webview_begin_frame(window);
         self.menubar.fullscreen = window.is_fullscreen();
+        self.scale_factor = window.scale_factor();
         self.nav_tick();
         if perf::first_frame().is_none() {
             perf::mark_frame();
@@ -6383,6 +6401,72 @@ fn initial_bounds(cx: &App) -> Bounds<gpui::Pixels> {
     Bounds::centered(None, window, cx)
 }
 
+/// `Ctrl+K Ctrl+S` -> `[["Ctrl", "K"], ["Ctrl", "S"]]` (a `+` key stays a key: `Ctrl++`).
+fn keybinding_parts(label: &str) -> Vec<Vec<String>> {
+    label
+        .split(' ')
+        .filter(|chord| !chord.is_empty())
+        .map(|chord| {
+            let mut keys: Vec<String> = Vec::new();
+            let mut rest = chord;
+            while !rest.is_empty() {
+                match rest.find('+') {
+                    Some(0) => {
+                        keys.push("+".into());
+                        rest = rest[1..].strip_prefix('+').unwrap_or(&rest[1..]);
+                    }
+                    Some(i) => {
+                        keys.push(rest[..i].to_string());
+                        rest = &rest[i + 1..];
+                    }
+                    None => {
+                        keys.push(rest.to_string());
+                        rest = "";
+                    }
+                }
+            }
+            keys
+        })
+        .collect()
+}
+
+/// A keybinding as keycaps (`KeybindingLabel`, `keybindingLabel.css`): one per key, `+` between keys, a gap
+/// between chords.
+fn render_keybinding(label: &str) -> gpui::Div {
+    let keycap = |key: String| {
+        div()
+            .min_w(px(12.0))
+            .px(px(5.0))
+            .py(px(1.0))
+            .mx(px(2.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(tca(0x33333399))
+            .bg(tca(0x8080802B))
+            .flex()
+            .justify_center()
+            .child(SharedString::from(key))
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .text_size(px(11.0))
+        .text_color(tc(0xCCCCCC))
+        .children(keybinding_parts(label).into_iter().enumerate().map(|(i, chord)| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .when(i > 0, |d| d.ml(px(6.0)))
+                .children(chord.into_iter().enumerate().flat_map(|(k, key)| {
+                    let separator = (k > 0).then(|| div().child("+"));
+                    separator.into_iter().chain(std::iter::once(keycap(key)))
+                }))
+        }))
+}
+
 /// Launches the borderless native GPUI SabiCode Desktop Workbench window with official VS Code Codicon & Seti fonts.
 /// What `main` prepares for the workbench: settings, the built-in languages and grammars, the color theme
 /// and the file icon theme.
@@ -6467,4 +6551,19 @@ pub fn run_workbench_app(workspace_root: PathBuf, startup: impl FnOnce() -> Star
                 })
                 .ok();
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keybinding_parts;
+
+    #[test]
+    fn keybinding_labels_split_into_keys_and_chords() {
+        let v = |parts: &[&[&str]]| parts.iter().map(|c| c.iter().map(|k| k.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(keybinding_parts("Ctrl+Shift+P"), v(&[&["Ctrl", "Shift", "P"]]));
+        assert_eq!(keybinding_parts("Ctrl+K Ctrl+S"), v(&[&["Ctrl", "K"], &["Ctrl", "S"]]));
+        assert_eq!(keybinding_parts("F5"), v(&[&["F5"]]));
+        assert_eq!(keybinding_parts("Ctrl++"), v(&[&["Ctrl", "+"]]));
+        assert!(keybinding_parts("").is_empty());
+    }
 }

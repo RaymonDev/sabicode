@@ -13,6 +13,9 @@ use sabicode_syntax::{
 };
 use sabicode_theme::{ResolvedTokenStyle, Rgba, VsCodeTheme};
 mod commands;
+mod minimap;
+
+pub use minimap::{MinimapLayout, MinimapLine, MinimapLines, minimap_layout};
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -427,6 +430,8 @@ pub struct EditorTab {
     folds_generation: u64,
     /// A custom editor document with unsaved changes (`onDidChangeCustomDocument`).
     pub custom_dirty: bool,
+    /// The minimap's last lines and what they were computed for.
+    minimap_cache: RefCell<Option<(minimap::MinimapKey, Arc<minimap::MinimapLines>)>>,
 }
 
 impl EditorTab {
@@ -465,6 +470,7 @@ impl EditorTab {
             provider_folds: None,
             folds_generation: 0,
             custom_dirty: false,
+            minimap_cache: RefCell::new(None),
         }
     }
 

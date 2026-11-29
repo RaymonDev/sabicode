@@ -86,6 +86,19 @@ impl ShellProfile {
         }
     }
 
+    /// The shell's process name, the default terminal title (`terminal.integrated.tabs.title: ${process}`):
+    /// `powershell`, `cmd`, or the name of `$SHELL`.
+    pub fn process_name(self) -> String {
+        match self {
+            Self::PowerShell => "powershell".into(),
+            Self::CommandPrompt => "cmd".into(),
+            Self::PosixSh => std::env::var("SHELL")
+                .ok()
+                .and_then(|s| Path::new(&s).file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "bash".into()),
+        }
+    }
+
     pub const fn display_title(self) -> &'static str {
         match self {
             Self::PowerShell => "Windows PowerShell",
@@ -521,7 +534,7 @@ impl TerminalSession {
         let mut session = Self {
             id,
             profile,
-            title: profile.short_name().to_string(),
+            title: profile.process_name(),
             cwd,
             parser: vt100::Parser::new_with_callbacks(
                 NonZeroU16::new(rows).expect("rows > 0"),
@@ -753,10 +766,10 @@ impl TerminalSession {
         // A name given by an extension (`createTerminal({ name })`) is kept, like VS Code's fixed titles.
         let fixed_name = self.launch.as_ref().is_some_and(|l| l.name.is_some());
         if let Some(t) = self.parser.callbacks_mut().title.take()
-            && !t.trim().is_empty()
             && !fixed_name
+            && let Some(name) = process_title(&t)
         {
-            self.title = t;
+            self.title = name;
         }
         if keep_scroll != 0 {
             self.parser.screen_mut().set_scrollback(keep_scroll);
@@ -795,6 +808,26 @@ impl TerminalSession {
             let _ = c.kill();
         }
     }
+}
+
+/// The terminal title for a title the process set (`TerminalInstance._setTitle` with
+/// `TitleEventSource.Process`). On Windows ConPTY reports the console title, usually the program's path:
+/// the file name without extension is kept (`C:\...\powershell.exe` -> `powershell`). Elsewhere the
+/// shell's own titles (`user@host: ~/dir`) are not the process, so only a path is taken (its file name).
+fn process_title(title: &str) -> Option<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    if cfg!(windows) {
+        let name = title.rsplit(['\\', '/']).next().unwrap_or(title);
+        let stem = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && !ext.contains(' ') => stem,
+            _ => name,
+        };
+        return Some(stem.to_string());
+    }
+    title.starts_with('/').then(|| title.rsplit('/').next().unwrap_or(title).to_string()).filter(|n| !n.is_empty())
 }
 
 /// Tiny error helper so `portable-pty`'s `anyhow` errors convert without depending on `anyhow`.
@@ -860,9 +893,17 @@ impl TerminalService {
     }
 
     pub fn kill_active_terminal(&mut self) {
-        if self.active_idx < self.sessions.len() {
-            let mut s = self.sessions.remove(self.active_idx);
+        self.kill_terminal(self.active_idx);
+    }
+
+    /// Ends and removes terminal `index`; the active terminal stays active (the next one when it is this one).
+    pub fn kill_terminal(&mut self, index: usize) {
+        if index < self.sessions.len() {
+            let mut s = self.sessions.remove(index);
             s.kill();
+            if index < self.active_idx {
+                self.active_idx -= 1;
+            }
         }
         if self.active_idx >= self.sessions.len() {
             self.active_idx = self.sessions.len().saturating_sub(1);
@@ -995,5 +1036,18 @@ mod tests {
         assert!(wait_for(&mut s, "after_interrupt", Duration::from_secs(30)), "{}", s.screen_text());
         assert!(s.is_running());
         s.kill();
+    }
+
+    #[test]
+    fn process_titles() {
+        if cfg!(windows) {
+            assert_eq!(process_title(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe").as_deref(), Some("powershell"));
+            assert_eq!(process_title("Administrator: Windows PowerShell").as_deref(), Some("Administrator: Windows PowerShell"));
+            assert_eq!(process_title(r"C:\Program Files\nodejs\node.exe").as_deref(), Some("node"));
+        } else {
+            assert_eq!(process_title("/usr/bin/zsh").as_deref(), Some("zsh"));
+            assert_eq!(process_title("me@host: ~/src").as_deref(), None);
+        }
+        assert_eq!(process_title("  "), None);
     }
 }

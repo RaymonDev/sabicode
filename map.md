@@ -285,7 +285,7 @@ Where it lives:
 | App icon | `resources/win32/sabicode.ico` | `crates/sabicode/build.rs` writes a `.res` (RT_ICON/RT_GROUP_ICON id 1 + VERSIONINFO "SabiCode") in pure Rust and links it; GPUI loads icon id 1 for the window. |
 | Installer / packages | `resources/{win32/sabicode-installer.ico,darwin,linux}` | `xtask dist` (WiX `Icon`, `ARPPRODUCTICON`, shortcut icon; icns/png staged on macOS/Linux). |
 | Radii | `rounded(px(..))` across `sabicode-ui` | 2 px inputs/tabs/badges/list items, 4 px buttons/menus/widgets, 8 px quick input. |
-| README images | `docs/brand/png/`, `assets/brand/` | Lockups `sabicode-lockup.png` (light bg) / `sabicode-lockup-dark.png` (dark bg), icons `sabicode-icon-{16..1024}.png`, `sabicode-icon-light-1024.png`, `sabicode-torii-sin-fondo-{16..1024}.png`; SVGs in `assets/brand/`. |
+| README images | `docs/brand/png/`, `assets/brand/` | Lockups `sabicode-lockup.png` (light bg) / `sabicode-lockup-dark.png` (dark bg), icons `sabicode-icon-{16..1024}.png`, `sabicode-icon-light-1024.png`, `sabicode-torii-sin-fondo-{16..1024}.png`; SVGs in `assets/brand/`. GitHub's social preview (Settings > Social preview, 1280×640): `docs/images/social-preview.png`, generated from the dark lockup, the motto and `screenshot-sumi.png`. |
 
 Pending: a brand-voice pass over every user-facing string, the 錆 seal on a splash/about screen, IBM Plex Sans JP for kanji in the UI.
 

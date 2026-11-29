@@ -21,6 +21,15 @@
 </p>
 
 <p align="center">
+  <a href="#install">Download</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#coming-from-vs-code">Coming from VS Code</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="todo.md">Roadmap</a>
+</p>
+
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/screenshot-sumi.png">
     <img alt="SabiCode with the Washi and Sumi themes" src="docs/images/screenshot-washi.png" width="900">
@@ -31,8 +40,8 @@
 
 ## About SabiCode
 
-SabiCode is a port of VS Code (Code - OSS 1.148.0) to Rust: its subsystems are translated from the VS Code
-sources into a native application built on
+SabiCode is a code editor for Windows, macOS and Linux: a native port of VS Code (Code - OSS 1.148.0) to
+Rust. Its subsystems are translated from the VS Code sources into an application built on
 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), the GPU-accelerated UI framework
 behind Zed. The workbench layout, the keybindings, the settings files, the color themes, the grammars and the extension API are the ones you
 already know. What changes is what runs underneath:
@@ -58,17 +67,24 @@ fresh, empty profiles for both.
 
 ## Features
 
-**Editor.** Rope-based buffer with multi-cursor editing (`Ctrl+D`), auto-indent, comment toggling, folding, find and replace, split editor groups, minimap, breadcrumbs, quick
-diff in the gutter and the empty-editor watermark. TextMate highlighting for every language VS Code ships
-a grammar for, plus semantic highlighting from language servers.
+**Editor.** Rope-based buffer with multi-cursor editing (`Ctrl+D`, cursors above and below, all
+occurrences), find and replace (`Ctrl+F`, `Ctrl+H`), move and copy lines, line and block comments,
+auto-indent, folding, Go to Line, Bracket and Change, Go Back and Go Forward, horizontal scrolling, split
+editor groups, breadcrumbs, quick diff in the gutter and a minimap colored like the code. TextMate
+highlighting for every language VS Code ships a grammar for, plus semantic highlighting from language
+servers.
 
 **Files and windows.** New, open and save files and folders through the system dialogs, Open Recent
-(`Ctrl+R`), several windows, and a confirmation before anything with unsaved changes closes. Each folder
-reopens with the editors it had, and SabiCode starts in the folder you used last.
+(`Ctrl+R`), Auto Save, several windows, and a confirmation before anything with unsaved changes closes.
+The Explorer creates, renames and deletes files and folders (to the system trash). Each folder reopens
+with the editors it had, SabiCode starts in the folder you used last, and files opened from the file
+manager go to the window that is already open.
 
-**Workbench.** Explorer with Seti file icons, Quick Open (`Ctrl+P`), the Command Palette
-(`Ctrl+Shift+P`), workspace search and replace, the Problems and Output panels, the Outline, and VS Code's
-keybindings, `settings.json` and `keybindings.json`.
+**Workbench.** The full menu bar (File to Help, with keyboard navigation and mnemonics), right-click menus
+in the editor, the Explorer and the tabs, Explorer with Seti file icons, Quick Open (`Ctrl+P`), the Command
+Palette (`Ctrl+Shift+P`), Go to Symbol in the editor and the workspace, workspace search and replace, the
+Problems and Output panels, the Outline, color theme picker, and VS Code's keybindings, `settings.json` and
+`keybindings.json`.
 
 **Language intelligence.** A native LSP client: completion, hover, signature help, go to definition,
 type definition, implementation and declaration, references, rename, code actions with the lightbulb,
@@ -84,11 +100,23 @@ items, terminals, source control providers, webview panels and views, and custom
 
 **Source control and terminal.** Git staging, commits and branch status from the Source Control view,
 with diff markers in the editor. An integrated terminal on real pseudo-terminals (ConPTY on Windows),
-with full VT100/xterm emulation, 256 and true colors and multiple sessions.
+with full VT100/xterm emulation, 256 and true colors, multiple sessions, and mouse selection and copy.
 
 **Debugging and tasks.** A Debug Adapter Protocol client driven by `launch.json`: breakpoints, variables,
 watch expressions, call stack, the debug toolbar and the Debug Console. Tasks from `tasks.json` and
 detected npm and Cargo tasks, with VS Code's problem matchers feeding the Problems panel.
+
+## Coming from VS Code
+
+| | |
+| --- | --- |
+| **Carries over** | `settings.json` and `keybindings.json`, color themes, grammars, snippets, `.vscode/` workspace settings, `launch.json`, `tasks.json`, and extensions from Open VSX. The shortcuts and the layout are the same. |
+| **Works differently** | Settings are edited as JSON (there is no Settings editor yet). Extensions come from Open VSX by default. Each window is its own process. |
+| **Not there** | Settings Sync and accounts, Copilot and chat, notebooks, Remote Development (SSH, WSL, containers). |
+
+To bring your settings and shortcuts along, copy `settings.json` and `keybindings.json` from VS Code's
+`User` folder (`%APPDATA%\Code\User` on Windows, `~/Library/Application Support/Code/User` on macOS,
+`~/.config/Code/User` on Linux) to SabiCode's (see [Configuration](#configuration)).
 
 ## Install
 
@@ -251,13 +279,34 @@ the `vscode` API. Decisions (activation, document selectors, which provider answ
 [`map.md`](map.md) maps every subsystem to its source and to the VS Code code it ports;
 [`docs/rust-rewrite-map.md`](docs/rust-rewrite-map.md) is the roadmap.
 
-## Status
+## Status and roadmap
 
 SabiCode is young (0.1). It is used daily on Windows, which is the primary platform. The macOS and Linux
 builds are produced by CI and see less use.
 
-Known gaps: notebooks; extension webviews on Linux; semantic-token deltas; signed and notarized
-packages; `.dmg` and `.AppImage` installers.
+What is still missing before SabiCode can replace VS Code for everyday work is tracked in
+[`todo.md`](todo.md): word wrap and font size, a Settings editor and an update notice come next. Further
+out: notebooks, extension webviews on Linux, semantic-token deltas, signed and notarized packages, `.dmg`
+and `.AppImage` installers.
+
+## FAQ
+
+**Is SabiCode a fork of VS Code?** No, a port. VS Code's TypeScript is translated to Rust subsystem by
+subsystem, following its sources; the only JavaScript left is the shim that runs extensions.
+
+**Do my VS Code extensions work?** Themes, grammars, snippets and keybindings are read natively.
+Extensions with code run in a Node.js host that implements the `vscode` API: commands, language features,
+tree views, terminals, source control providers, webviews and custom editors are supported; notebooks and
+proposed APIs are not yet.
+
+**How is it different from Zed?** Zed is its own editor, with its own settings and extensions. SabiCode
+keeps VS Code's workbench, settings and extensions, and draws them with Zed's UI framework, GPUI.
+
+**Does SabiCode send any data?** No. There is no telemetry. It goes online only from the Extensions view
+(browsing, searching and installing from the gallery), and through the language servers, debuggers and
+extensions you run.
+
+**Why no AI?** SabiCode is an editor. Extensions can add what you want on top.
 
 ## Contributing
 

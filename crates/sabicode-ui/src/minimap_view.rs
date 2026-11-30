@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui::{Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Rgba, canvas, div, fill, point, prelude::*, px, rgba, size};
 use sabicode_editor::EditorTab;
 
-use crate::{EDITOR_LINE_HEIGHT_PX, SabiWorkbench, vscode_layout};
+use crate::{SabiWorkbench, vscode_layout};
 
 /// `MINIMAP_GUTTER_WIDTH` and the change markers in it (`GUTTER_DECORATION_WIDTH`, at x = 2), device px.
 const GUTTER_PX: f32 = 8.0;
@@ -43,7 +43,7 @@ impl SabiWorkbench {
         let (row_px, block_px, char_px) = (3.0 * unit, 2.0 * unit, unit);
         let gutter = GUTTER_PX / ratio;
         let width = vscode_layout::MINIMAP_WIDTH_PX;
-        let height = tab.visible_line_count as f32 * EDITOR_LINE_HEIGHT_PX;
+        let height = tab.visible_line_count as f32 * self.metrics.line_height;
         let rows = (height / row_px).floor().max(1.0) as usize;
         let max_columns = ((width - gutter) / char_px).floor().max(1.0) as usize;
         let layout = tab.minimap_layout(rows);

@@ -241,6 +241,43 @@ pub fn set_jsonc_property(text: &str, key: &str, value: &serde_json::Value) -> S
     }
 }
 
+/// Removes top-level property `key` of a JSONC object (the Settings editor's Reset Setting), keeping
+/// comments and formatting elsewhere. Returns `text` unchanged when the property is not there.
+pub fn remove_jsonc_property(text: &str, key: &str) -> String {
+    let Some((_, _, props)) = top_level_properties(text) else { return text.to_string() };
+    let Some(idx) = props.iter().position(|(k, ..)| k == key) else { return text.to_string() };
+    let (_, key_start, _, value_end) = props[idx];
+    // The whole line when only indentation comes before the property.
+    let line_start = text[..key_start].rfind('\n').map_or(0, |p| p + 1);
+    let own_line = text[line_start..key_start].trim().is_empty();
+    let start = if own_line { line_start } else { key_start };
+    let mut end = value_end;
+    let spaces = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+    let after = &text[end..];
+    let ws = spaces(after);
+    let had_comma = after[ws..].starts_with(',');
+    if had_comma {
+        end += ws + 1;
+    }
+    let rest = &text[end..];
+    let ws = rest.len() - rest.trim_start_matches([' ', '\t', '\r']).len();
+    if own_line && rest[ws..].starts_with('\n') {
+        end += ws + 1;
+    } else if !own_line {
+        end += spaces(rest);
+    }
+    let mut out = format!("{}{}", &text[..start], &text[end..]);
+    // The last property had no comma after it: the one before it loses its comma.
+    if !had_comma && idx > 0 {
+        let prev_end = props[idx - 1].3;
+        let ws = spaces(&out[prev_end..]);
+        if out[prev_end + ws..].starts_with(',') {
+            out.replace_range(prev_end + ws..prev_end + ws + 1, "");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod set_property_tests {
     use super::*;
@@ -266,5 +303,20 @@ mod set_property_tests {
         let nested = "{ \"x\": { \"y\": [1, 2] }, \"z\": 1 }";
         let out = set_jsonc_property(nested, "x", &json!(0));
         assert_eq!(out, "{ \"x\": 0, \"z\": 1 }");
+    }
+
+    #[test]
+    fn test_remove_jsonc_property() {
+        let src = "{\n    // my theme\n    \"workbench.colorTheme\": \"Dracula\", // trailing\n    \"editor.tabSize\": 2\n}\n";
+        let out = remove_jsonc_property(src, "editor.tabSize");
+        assert_eq!(out, "{\n    // my theme\n    \"workbench.colorTheme\": \"Dracula\" // trailing\n}\n");
+        let out = remove_jsonc_property(src, "workbench.colorTheme");
+        let v: serde_json::Value = parse_jsonc(&out).unwrap();
+        assert_eq!(v, json!({ "editor.tabSize": 2 }));
+        assert!(out.contains("// my theme"));
+        assert_eq!(remove_jsonc_property("{ \"x\": 0, \"z\": 1 }", "z"), "{ \"x\": 0 }");
+        assert_eq!(remove_jsonc_property("{ \"x\": 0, \"z\": 1 }", "x"), "{ \"z\": 1 }");
+        assert_eq!(remove_jsonc_property("{\n    \"a\": 1\n}\n", "a"), "{\n}\n");
+        assert_eq!(remove_jsonc_property("{ \"a\": 1 }", "b"), "{ \"a\": 1 }");
     }
 }

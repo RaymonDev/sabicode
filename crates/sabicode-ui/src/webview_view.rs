@@ -130,7 +130,7 @@ impl SabiWorkbench {
                             self.focused_group = 0;
                         }
                     }
-                    self.ext.details_active = false;
+                    self.leave_custom_editors();
                 }
             }
             "webviewSetHtml" => self.wv.host.borrow_mut().set_html(handle, p["html"].as_str().unwrap_or("")),
@@ -150,7 +150,7 @@ impl SabiWorkbench {
                 if let Some(i) = self.tabs.iter().position(|t| t.webview == Some(handle)) {
                     self.active_tab_idx = i;
                     self.focused_group = 0;
-                    self.ext.details_active = false;
+                    self.leave_custom_editors();
                 } else if let Some(i) = self.split_tabs.iter().position(|t| t.webview == Some(handle)) {
                     self.active_split_tab_idx = i;
                     self.focused_group = 1;
@@ -472,7 +472,7 @@ impl SabiWorkbench {
         self.tabs.push(tab);
         self.active_tab_idx = self.tabs.len() - 1;
         self.focused_group = 0;
-        self.ext.details_active = false;
+        self.leave_custom_editors();
         let roots = vec![c.extension_dir.clone(), self.workspace_root.clone(), path.parent().map(Path::to_path_buf).unwrap_or_default()];
         self.wv.host.borrow_mut().open(handle, WebviewOptions { enable_scripts: true, local_resource_roots: roots, is_view: false });
         self.wv.custom_tabs.insert(handle, (view_type.to_string(), path.to_path_buf(), text));

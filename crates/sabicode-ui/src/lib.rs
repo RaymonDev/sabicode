@@ -60,6 +60,9 @@ mod lang_features;
 mod lang_extra;
 mod hierarchy_view;
 mod webview_view;
+mod view_options;
+mod update_view;
+mod settings_editor;
 mod exthost_view;
 mod extensions_view;
 
@@ -183,6 +186,10 @@ pub enum InputFocus {
     Explorer,
     /// The Explorer's New File / New Folder / Rename input.
     ExplorerInput,
+    /// The Settings editor's search box.
+    SettingsSearch,
+    /// A number or text setting in the Settings editor.
+    SettingsValue,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +240,17 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("workbench.action.output.toggleOutput", "View", "Toggle Output"),
     ("workbench.debug.action.toggleRepl", "View", "Debug Console"),
     ("workbench.action.toggleFullScreen", "View", "Toggle Full Screen"),
+    ("editor.action.toggleWordWrap", "View", "Toggle Word Wrap"),
+    ("workbench.action.zoomIn", "View", "Zoom In"),
+    ("workbench.action.zoomOut", "View", "Zoom Out"),
+    ("workbench.action.zoomReset", "View", "Reset Zoom"),
+    ("editor.action.fontZoomIn", "", "Increase Editor Font Size"),
+    ("editor.action.fontZoomOut", "", "Decrease Editor Font Size"),
+    ("editor.action.fontZoomReset", "", "Reset Editor Font Size"),
+    ("update.checkForUpdate", "", "Check for Updates..."),
+    ("workbench.action.openSettings", "Preferences", "Open Settings (UI)"),
+    ("workbench.action.openWorkspaceSettings", "Preferences", "Open Workspace Settings"),
+    ("update.downloadUpdate", "", "Download Update"),
     ("workbench.action.toggleStatusbarVisibility", "View", "Toggle Status Bar Visibility"),
     ("workbench.action.editorLayoutSingle", "View", "Single Column Editor Layout"),
     ("workbench.action.editorLayoutTwoColumns", "View", "Two Columns Editor Layout"),
@@ -418,6 +436,14 @@ pub struct SabiWorkbench {
     hscroll_drag: Option<(usize, f32, f32, f32)>,
     /// A minimap slider drag in progress.
     minimap_drag: Option<minimap_view::MinimapDrag>,
+    /// Editor and terminal text sizes in this frame (`editor.fontSize`, `editor.lineHeight`, zoom).
+    metrics: view_options::TextMetrics,
+    /// Window zoom level and editor font zoom of this window.
+    zoom: view_options::ZoomState,
+    /// Checks for a newer release (`update.mode`).
+    update: update_view::UpdateState,
+    /// The Settings editor.
+    settings_ui: settings_editor::SettingsEditorState,
     /// Extension language features, tree views, terminals and source control (Phase 6, Tiers 2–3).
     pub xf: exthost_features::FeatureState,
     /// Debugging (Phase 7): breakpoints, the active debug session, Debug Console, watches.
@@ -587,12 +613,6 @@ fn seti_glyph(glyph: String, color: Rgba, size_px: f32) -> gpui::Div {
         .child(SharedString::from(glyph))
 }
 
-const TERMINAL_ROW_HEIGHT_PX: f32 = 17.0;
-/// Editor line height and Consolas 14px advance width (for positioning widgets at the caret).
-const EDITOR_LINE_HEIGHT_PX: f32 = 22.0;
-const EDITOR_CHAR_WIDTH_PX: f32 = 8.4;
-/// Advance width of a Consolas 13px cell (used to size the PTY to the panel).
-const TERMINAL_CELL_WIDTH_PX: f32 = 7.2;
 const TERMINAL_PADDING_LEFT_PX: f32 = 20.0;
 const TERMINAL_TABS_WIDTH_PX: f32 = 140.0;
 
@@ -837,6 +857,9 @@ impl SabiWorkbench {
                     wb.files_session_tick();
                     wb.files_autosave_tick();
                     wb.files_instance_tick(cx);
+                    if wb.update_tick() {
+                        cx.notify();
+                    }
                     if wb.refresh_requested {
                         wb.spawn_workspace_refresh(cx);
                     } else if wb.git_refresh_requested {
@@ -948,6 +971,10 @@ impl SabiWorkbench {
             scale_factor: 1.0,
             viewport_width: 1360.0,
             hscroll_drag: None,
+            metrics: view_options::TextMetrics::default(),
+            zoom: view_options::ZoomState::default(),
+            update: update_view::UpdateState::default(),
+            settings_ui: settings_editor::SettingsEditorState::default(),
             terminal_selecting: false,
             minimap_drag: None,
             xf: Default::default(),
@@ -1077,6 +1104,8 @@ impl SabiWorkbench {
             if let Ok(mut fresh) = EditorTab::open_file(&p, &registry) {
                 fresh.git_head_text = tab.git_head_text.take();
                 fresh.scroll_top_line = tab.scroll_top_line;
+                fresh.scroll_top_row = tab.scroll_top_row;
+                fresh.word_wrap_override = tab.word_wrap_override;
                 *tab = fresh;
             }
         }
@@ -1199,7 +1228,7 @@ impl SabiWorkbench {
     }
 
     pub fn open_or_focus_file(&mut self, path: &Path) {
-        self.ext.details_active = false;
+        self.leave_custom_editors();
         if self.custom_editor_open(path) {
             return;
         }
@@ -2006,6 +2035,14 @@ impl SabiWorkbench {
         if self.menu_command(id, cx) {
             return;
         }
+        // Zoom and word wrap: view_options.rs.
+        if self.view_option_command(id) {
+            return;
+        }
+        // Check for updates: update_view.rs.
+        if self.update_command(id) {
+            return;
+        }
         // File tree: explorer_view.rs.
         if self.explorer_command(id, cx) {
             return;
@@ -2279,8 +2316,20 @@ impl SabiWorkbench {
                 paths::user_keybindings_path(),
                 "// Place your key bindings in this file to override the defaults\n[\n]\n",
             ),
-            "workbench.action.openSettingsJson" => self.open_settings_file(paths::user_settings_path(), "{\n}\n"),
+            "workbench.action.openSettingsJson" => {
+                self.leave_custom_editors();
+                self.open_settings_file(paths::user_settings_path(), "{\n}\n");
+            }
+            // The Settings editor (settings_editor.rs); extensions pass a search query.
+            "workbench.action.openSettings" | "workbench.action.openSettings2" => {
+                let query = args.as_ref().and_then(|a| a.as_str().or_else(|| a.get("query").and_then(|q| q.as_str()))).map(str::to_string);
+                self.settings_open(query, Some(settings_editor::SettingsScope::User));
+            }
+            "workbench.action.openWorkspaceSettings" => self.settings_open(None, Some(settings_editor::SettingsScope::Workspace)),
+            "settings.action.search" => self.input_focus = InputFocus::SettingsSearch,
+            "settings.action.clearSearchResults" => self.settings_ui.query.clear(),
             "workbench.action.openWorkspaceSettingsFile" => {
+                self.leave_custom_editors();
                 let p = paths::workspace_settings_path(&self.workspace_root);
                 self.open_settings_file(Some(p), "{\n}\n");
             }
@@ -2401,7 +2450,14 @@ impl SabiWorkbench {
         ck.set_bool("statusBarVisible", self.status_bar_visible());
         ck.set_bool("isFullscreen", self.menubar.fullscreen);
         ck.set_bool("editorIsOpen", has_tab);
+        let text_tab = self.active_tab().filter(|t| t.webview.is_none());
+        ck.set_bool("canToggleWordWrap", text_tab.is_some());
+        ck.set_bool("editorWordWrap", text_tab.is_some_and(|t| t.wrap.is_some()));
+        let in_settings = self.settings_ui.active && self.focused_group == 0;
+        ck.set_bool("inSettingsEditor", in_settings);
+        ck.set_bool("inSettingsSearch", in_settings && self.input_focus == InputFocus::SettingsSearch && !self.quick_input_open);
         let active_editor = match self.active_tab() {
+            _ if in_settings => "workbench.editor.settings2",
             _ if self.ext.details_active && self.ext.details.is_some() && self.focused_group == 0 => "workbench.editor.extension",
             Some(t) if t.webview.is_some() => "WebviewEditor",
             Some(_) => menubar::TEXT_EDITOR,
@@ -2534,6 +2590,10 @@ impl SabiWorkbench {
         // GPUI reports Space as a named key (`"space"`) with no `key_char` on Windows.
         let key_char = if key == "space" && key_char.is_none() { Some(" ") } else { key_char };
         let typed = Self::printable(key_char, ctrl, alt);
+        // The Settings editor covers the first group's text editor: typing goes to its search box.
+        if self.settings_ui.active && self.focused_group == 0 && self.input_focus == InputFocus::Editor && !self.quick_input_open {
+            self.input_focus = InputFocus::SettingsSearch;
+        }
         if self.quick_input_open || self.input_focus == InputFocus::QuickInput {
             if std::mem::take(&mut self.quick_input_select_all) && (key == "backspace" || key == "delete" || typed.is_some()) {
                 self.quick_input_query.clear();
@@ -2556,6 +2616,7 @@ impl SabiWorkbench {
             return;
         }
         match self.input_focus {
+            InputFocus::SettingsSearch | InputFocus::SettingsValue => self.settings_key(key, typed),
             InputFocus::SearchQuery => match key {
                 "enter" => self.run_workspace_search(),
                 "backspace" => {
@@ -3397,30 +3458,35 @@ impl SabiWorkbench {
         let lens_lines = self.lang_lenses_by_line(cur_tab);
         let caret_line = cur_tab.primary_lsp_position().0;
         let bulb = if is_group_focused { self.lang_lightbulb(cur_tab, caret_line) } else { None };
-        let lens_above = lens_lines.keys().filter(|l| **l >= cur_tab.scroll_top_line && **l <= caret_line).count() as f32;
         let sel_bg = self.c("editor.selectionBackground", 0x264F78);
         let caret_col = self.c("editorCursor.foreground", 0xAEAFAD);
+        let m = self.metrics;
+        let (lh, cw, gutter) = (m.line_height, m.char_width, m.gutter_width);
+        // The caret is drawn a little shorter than the line, like at 14px (16px in a 22px line).
+        let caret_h = (m.font_size * 16.0 / 14.0).round();
+        let caret_top = ((lh - caret_h) / 2.0 - 1.5).max(0.0);
         // Horizontal scrolling (`scrollLeft`): the caret is revealed when it moved, the range is the widest
-        // line on screen.
+        // row on screen.
         let text_width = self.editor_text_width();
-        let content_width = visible_lines
-            .iter()
-            .map(|l| l.segments.iter().map(|s| s.text.chars().count()).sum::<usize>())
-            .max()
-            .unwrap_or(0) as f32
-            * EDITOR_CHAR_WIDTH_PX
-            + EDITOR_CHAR_WIDTH_PX * 2.0;
+        let wraps_in_view = cur_tab.wrap.is_some_and(|w| w.column as f32 * cw <= text_width);
+        let content_width = if wraps_in_view {
+            text_width
+        } else {
+            visible_lines
+                .iter()
+                .map(|l| l.row_indent + l.segments.iter().map(|s| s.text.chars().count()).sum::<usize>())
+                .max()
+                .unwrap_or(0) as f32
+                * cw
+                + cw * 2.0
+        };
         if cur_tab.take_horizontal_reveal() {
-            let rope = cur_tab.buffer.rope();
-            let head = cur_tab.primary_cursor().head.min(rope.len_chars());
-            let line = rope.char_to_line(head);
-            let line_text = rope.line(line).to_string();
-            let x = sabicode_editor::visual_column(&line_text, head - rope.line_to_char(line), cur_tab.tab_size) as f32 * EDITOR_CHAR_WIDTH_PX;
+            let x = cur_tab.row_of_char(cur_tab.primary_cursor().head).2 as f32 * cw;
             let left = cur_tab.scroll_left.get();
             if x < left {
-                cur_tab.scroll_left.set((x - EDITOR_CHAR_WIDTH_PX * 4.0).max(0.0));
-            } else if x + EDITOR_CHAR_WIDTH_PX * 2.0 > left + text_width {
-                cur_tab.scroll_left.set(x + EDITOR_CHAR_WIDTH_PX * 4.0 - text_width);
+                cur_tab.scroll_left.set((x - cw * 4.0).max(0.0));
+            } else if x + cw * 2.0 > left + text_width {
+                cur_tab.scroll_left.set(x + cw * 4.0 - text_width);
             }
         }
         let max_scroll_left = (content_width - text_width).max(cur_tab.scroll_left.get()).max(0.0);
@@ -3441,27 +3507,36 @@ impl SabiWorkbench {
 
         // Suggest widget anchor (`SuggestWidget` is placed below the word start, above it if it would not fit).
         let suggest_pos = {
-            let pos = cur_tab.buffer.char_to_position(cur_tab.primary_cursor().head);
+            let head = cur_tab.primary_cursor().head;
             let word_len = cur_tab.prefix_at_primary_cursor().0.chars().count();
-            let row = pos.line.saturating_sub(cur_tab.scroll_top_line) as f32 + lens_above;
+            // The caret's row on screen, counting the code lens rows drawn above lines.
+            let (c_line, c_row, _) = cur_tab.row_of_char(head);
+            let row_idx = visible_lines
+                .iter()
+                .position(|l| l.line_index == c_line && l.wrap_row == c_row)
+                .unwrap_or(if c_line < cur_tab.scroll_top_line { 0 } else { visible_lines.len() });
+            let lens_above = visible_lines
+                .iter()
+                .take(row_idx + 1)
+                .filter(|l| l.wrap_row == 0 && lens_lines.contains_key(&l.line_index))
+                .count();
+            let row = (row_idx + lens_above) as f32;
             let top_of_code = vscode_layout::EDITOR_TAB_HEIGHT_PX
                 + find_bar_height
                 + 2.0;
-            let line_top = top_of_code + row * EDITOR_LINE_HEIGHT_PX;
+            let line_top = top_of_code + row * lh;
             let rows = self.suggest_items.len().min(12) as f32;
             let widget_h = rows * 24.0 + 8.0 + 30.0;
-            let visible_h = cur_tab.visible_line_count as f32 * EDITOR_LINE_HEIGHT_PX;
-            let below = line_top + EDITOR_LINE_HEIGHT_PX;
+            let visible_h = cur_tab.visible_line_count as f32 * lh;
+            let below = line_top + lh;
             let top = if below + widget_h > top_of_code + visible_h && line_top - widget_h > top_of_code {
                 line_top - widget_h
             } else {
                 below
             };
-            let line_text = cur_tab.buffer.rope().line(pos.line).to_string();
-            let char_col = cur_tab.primary_cursor().head - cur_tab.buffer.rope().line_to_char(pos.line);
-            let col = sabicode_editor::visual_column(&line_text, char_col.saturating_sub(word_len), cur_tab.tab_size) as f32;
-            // 64px gutter, minus the icon column so the label lines up with the typed word.
-            let left = (vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX + col * EDITOR_CHAR_WIDTH_PX - 30.0 - cur_tab.scroll_left.get()).max(4.0);
+            let col = cur_tab.row_of_char(head.saturating_sub(word_len)).2 as f32;
+            // Gutter, minus the icon column so the label lines up with the typed word.
+            let left = (gutter + col * cw - 30.0 - cur_tab.scroll_left.get()).max(4.0);
             (top, left, line_top)
         };
 
@@ -3592,7 +3667,53 @@ impl SabiWorkbench {
                                         }),
                                     )
                             }),
-                        ),
+                        )
+                        // The Settings editor, open behind the text editors.
+                        .children((group_idx == 0 && self.settings_ui.open).then(|| {
+                            div()
+                                .h_full()
+                                .px(px(10.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .bg(tab_inactive_bg)
+                                .text_color(tab_inactive_fg)
+                                .text_size(px(13.0))
+                                .border_t_1()
+                                .border_color(tab_inactive_bg)
+                                .border_r_1()
+                                .border_color(border_col)
+                                .cursor_pointer()
+                                .child(codicon(codicons::SETTINGS_GEAR, 14.0))
+                                .child("Settings")
+                                .child(
+                                    div()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
+                                        .child(codicon(codicons::CLOSE, 14.0))
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.settings_close();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings_open(None, None);
+                                        cx.notify();
+                                    }),
+                                )
+                        })),
                     )
                     // Right Editor Group Actions (Split Editor Right + More Actions)
                     .child(
@@ -3677,11 +3798,11 @@ impl SabiWorkbench {
                     .flex_row()
                     .overflow_hidden()
                     .font_family(MONO_FONT)
-                    .text_size(px(14.0))
+                    .text_size(px(m.font_size))
                     .relative()
                     .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
                         this.focused_group = group_idx;
-                        let delta = ev.delta.pixel_delta(px(EDITOR_LINE_HEIGHT_PX));
+                        let delta = ev.delta.pixel_delta(px(lh));
                         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
                         // Shift turns the wheel sideways; a sideways swipe scrolls sideways.
                         let sideways = if ev.modifiers.shift { if dx != 0.0 { dx } else { dy } } else if dx.abs() > dy.abs() { dx } else { 0.0 };
@@ -3721,9 +3842,12 @@ impl SabiWorkbench {
                             .py(px(2.0))
                             .children(visible_lines.iter().map(|vline| {
                                 let line_idx = vline.line_index;
-                                let lens_row = lens_lines.get(&line_idx).map(|l| self.render_lens_row(cur_tab, line_idx, l, cx));
-                                let bulb_here = bulb.filter(|_| line_idx == caret_line);
-                                let bp = bp_lines.get(&(line_idx + 1)).copied();
+                                let wrap_row = vline.wrap_row;
+                                // The line number, the glyph margin, folding and code lens go with a line's first row.
+                                let first_row = wrap_row == 0;
+                                let lens_row = lens_lines.get(&line_idx).filter(|_| first_row).map(|l| self.render_lens_row(cur_tab, line_idx, l, cx));
+                                let bulb_here = bulb.filter(|_| line_idx == caret_line && first_row);
+                                let bp = bp_lines.get(&(line_idx + 1)).copied().filter(|_| first_row);
                                 let is_stop_line = stop_line == Some(line_idx + 1);
                                 let row_bg = if is_stop_line {
                                     // `editor.stackFrameHighlightBackground` (#ffff0033 on the editor background).
@@ -3741,7 +3865,7 @@ impl SabiWorkbench {
                                 };
 
                                 let row = div()
-                                    .h(px(EDITOR_LINE_HEIGHT_PX))
+                                    .h(px(lh))
                                     .w_full()
                                     .bg(row_bg)
                                     .flex()
@@ -3751,26 +3875,26 @@ impl SabiWorkbench {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                                            this.editor_mouse_down(group_idx, line_idx, ev, window);
+                                            this.editor_mouse_down(group_idx, (line_idx, wrap_row), ev, window);
                                             cx.notify();
                                         }),
                                     )
                                     .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, window, cx| {
-                                        if this.editor_mouse_drag(group_idx, line_idx, ev, window) {
+                                        if this.editor_mouse_drag(group_idx, (line_idx, wrap_row), ev, window) {
                                             cx.notify();
                                         }
                                     }))
                                     .on_mouse_down(
                                         MouseButton::Right,
                                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                                            this.editor_context_menu(group_idx, line_idx, ev, window);
+                                            this.editor_context_menu(group_idx, (line_idx, wrap_row), ev, window);
                                             cx.notify();
                                         }),
                                     )
-                                    // 64px Line Number, Codicon Fold Chevron & 3px Quick Diff Gutter Bar
+                                    // Line Number, Codicon Fold Chevron & 3px Quick Diff Gutter Bar
                                     .child(
                                         div()
-                                            .w(px(vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX))
+                                            .w(px(gutter))
                                             .relative()
                                             .pr(px(6.0))
                                             // Glyph margin: breakpoint dot / current stack frame arrow; click toggles a breakpoint.
@@ -3780,7 +3904,7 @@ impl SabiWorkbench {
                                                     .left(px(0.0))
                                                     .top(px(0.0))
                                                     .w(px(18.0))
-                                                    .h(px(EDITOR_LINE_HEIGHT_PX))
+                                                    .h(px(lh))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -3788,7 +3912,7 @@ impl SabiWorkbench {
                                                     .children(bp.map(|(enabled, verified)| {
                                                         div().size(px(10.0)).rounded(px(5.0)).bg(if enabled && verified { tc(0xE51400) } else { tc(0x848484) })
                                                     }))
-                                                    .children(is_stop_line.then(|| {
+                                                    .children((is_stop_line && first_row).then(|| {
                                                         div().absolute().left(px(2.0)).top(px(1.0)).text_color(tc(0xFFCC00)).child(debug_view_icon("debug-stackframe"))
                                                     }))
                                                     // Lightbulb (`lightBulbWidget.ts`, gutter variant): opens the Quick Fix menu.
@@ -3804,7 +3928,7 @@ impl SabiWorkbench {
                                                     }))
                                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        if let Some(p) = &bp_path {
+                                                        if let Some(p) = bp_path.as_ref().filter(|_| first_row) {
                                                             this.toggle_breakpoint(p, line_idx + 1);
                                                         }
                                                         cx.notify();
@@ -3816,10 +3940,10 @@ impl SabiWorkbench {
                                             .items_center()
                                             .justify_end()
                                             .gap(px(4.0))
-                                            .text_size(px(13.0))
+                                            .text_size(px(m.font_size - 1.0))
                                             .text_color(num_fg)
-                                            .child(format!("{:>3}", vline.line_number))
-                                            .child(if vline.is_fold_start {
+                                            .child(if first_row { format!("{:>3}", vline.line_number) } else { String::new() })
+                                            .child(if vline.is_fold_start && first_row {
                                                 codicon(
                                                     if vline.is_folded {
                                                         codicons::CHEVRON_RIGHT
@@ -3834,20 +3958,20 @@ impl SabiWorkbench {
                                             .child(if let Some(diff_kind) = vline.gutter_diff {
                                                 div()
                                                     .w(px(3.0))
-                                                    .h(px(EDITOR_LINE_HEIGHT_PX))
+                                                    .h(px(lh))
                                                     .bg(match diff_kind {
                                                         sabicode_git::GutterDiffKind::Added => tk("editorGutter.addedBackground", 0x2EA043),
                                                         sabicode_git::GutterDiffKind::Modified => tk("editorGutter.modifiedBackground", 0x0078D4),
                                                         sabicode_git::GutterDiffKind::DeletedBelow => tk("editorGutter.deletedBackground", 0xF85149),
                                                     })
                                             } else {
-                                                div().w(px(3.0)).h(px(EDITOR_LINE_HEIGHT_PX))
+                                                div().w(px(3.0)).h(px(lh))
                                             })
                                             .on_mouse_up(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.focused_group = group_idx;
-                                                    if let Some(tab) = this.active_tab_mut() {
+                                                    if let Some(tab) = this.active_tab_mut().filter(|_| first_row) {
                                                         tab.toggle_fold_at_line(line_idx);
                                                         cx.notify();
                                                     }
@@ -3860,7 +3984,7 @@ impl SabiWorkbench {
                                         div().flex_1().min_w(px(0.0)).h_full().flex().flex_row().overflow_hidden().child(
                                         div()
                                             .flex_shrink_0()
-                                            .ml(px(-scroll_left))
+                                            .ml(px(vline.row_indent as f32 * cw - scroll_left))
                                             .h_full()
                                             .flex()
                                             .flex_row()
@@ -3871,9 +3995,9 @@ impl SabiWorkbench {
                                                     div()
                                                         .absolute()
                                                         .left(px(-1.0))
-                                                        .top(px(1.5))
+                                                        .top(px(caret_top))
                                                         .w(px(2.0))
-                                                        .h(px(16.0))
+                                                        .h(px(caret_h))
                                                         .bg(caret_col)
                                                 });
                                                 div()
@@ -3896,20 +4020,20 @@ impl SabiWorkbench {
                                                     .children(caret)
                                             }))
                                             // Selected line break (VS Code paints a char-wide block after the text).
-                                            .children(vline.eol_selected.then(|| div().w(px(7.7)).h_full().bg(sel_bg)))
+                                            .children(vline.eol_selected.then(|| div().w(px(cw * 0.92)).h_full().bg(sel_bg)))
                                             .children((vline.caret_at_end && is_group_focused).then(|| {
-                                                div().w(px(2.0)).h(px(16.0)).ml(px(-1.0)).bg(caret_col)
+                                                div().w(px(2.0)).h(px(caret_h)).ml(px(-1.0)).bg(caret_col)
                                             })),
                                         ),
                                     );
                                 // Multi-line ghost text continues below the caret line.
-                                let ghost = ghost_rows.as_ref().filter(|(l, _)| *l == line_idx).map(|(_, lines)| {
+                                let ghost = ghost_rows.as_ref().filter(|(l, _)| *l == line_idx && vline.last_row).map(|(_, lines)| {
                                     lines
                                         .iter()
                                         .map(|l| {
                                             div()
-                                                .h(px(EDITOR_LINE_HEIGHT_PX))
-                                                .pl(px(vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX))
+                                                .h(px(lh))
+                                                .pl(px(gutter))
                                                 .flex()
                                                 .items_center()
                                                 .overflow_hidden()
@@ -3935,7 +4059,7 @@ impl SabiWorkbench {
                         let slider_active = self.c("scrollbarSlider.activeBackground", 0x5A5A5A);
                         div()
                             .absolute()
-                            .left(px(vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX))
+                            .left(px(gutter))
                             .bottom_0()
                             .w(px(text_width))
                             .h(px(10.0))
@@ -4158,7 +4282,7 @@ impl SabiWorkbench {
             }))
             // Parameter hints (above the caret line) and the Quick Fix menu (below it).
             .children(if is_group_focused && !self.suggest_open { self.render_signature_help(suggest_pos.2, suggest_pos.1 + 22.0, cx) } else { None })
-            .children(if is_group_focused { self.render_code_action_menu(suggest_pos.2 + EDITOR_LINE_HEIGHT_PX, suggest_pos.1 + 22.0, cx) } else { None })
+            .children(if is_group_focused { self.render_code_action_menu(suggest_pos.2 + lh, suggest_pos.1 + 22.0, cx) } else { None })
     }
 
     /// Renders the Floating Quick Input Modal (`reference/vscode/src/vs/platform/quickinput/browser/media/quickInput.css`).
@@ -5030,6 +5154,7 @@ impl SabiWorkbench {
             .active_session()
             .map(|s| s.render_lines())
             .unwrap_or_default();
+        let (row_h, cell_w, term_font) = (self.metrics.terminal_row_height, self.metrics.terminal_cell_width, self.metrics.terminal_font_size);
         // The selection, as rectangles over the rows (`terminal.selectionBackground`).
         let (rows_count, cols_count) = self.terminal_service.active_session().map_or((1, 1), |s| s.size());
         let screen_origin = std::rc::Rc::new(std::cell::Cell::new((0.0f32, 0.0f32)));
@@ -5039,9 +5164,9 @@ impl SabiWorkbench {
                 let from = if row == r0 { c0 } else { 0 };
                 let to = if row == r1 { c1 } else { cols_count };
                 if to > from {
-                    let x = TERMINAL_PADDING_LEFT_PX + f32::from(from) * TERMINAL_CELL_WIDTH_PX;
-                    let y = 4.0 + f32::from(row) * TERMINAL_ROW_HEIGHT_PX;
-                    selection_rects.push((x, y, f32::from(to - from) * TERMINAL_CELL_WIDTH_PX));
+                    let x = TERMINAL_PADDING_LEFT_PX + f32::from(from) * cell_w;
+                    let y = 4.0 + f32::from(row) * row_h;
+                    selection_rects.push((x, y, f32::from(to - from) * cell_w));
                 }
             }
         }
@@ -5064,15 +5189,15 @@ impl SabiWorkbench {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                let dy = ev.delta.pixel_delta(px(TERMINAL_ROW_HEIGHT_PX)).y;
+            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                let dy = ev.delta.pixel_delta(px(row_h)).y;
                 let lines = if dy > px(0.0) { 3 } else { -3 };
                 if let Some(s) = this.terminal_service.active_session_mut() {
                     s.scroll(lines);
                     cx.notify();
                 }
             }))
-            // xterm.js-style screen: one row per terminal line, styled cells ("Consolas" 13px). The mouse
+            // xterm.js-style screen: one row per terminal line, styled cells (13px at zoom level 0). The mouse
             // selects (double click: a word, triple click: a line); on Windows a right click copies the
             // selection or pastes (`terminal.integrated.rightClickBehavior: copyPaste`).
             .child(
@@ -5084,7 +5209,7 @@ impl SabiWorkbench {
                     .pr(px(12.0))
                     .py(px(4.0))
                     .font_family(MONO_FONT)
-                    .text_size(px(13.0))
+                    .text_size(px(term_font))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -5099,12 +5224,12 @@ impl SabiWorkbench {
                         .size_full()
                     })
                     .children(selection_rects.into_iter().map(|(x, y, w)| {
-                        div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(TERMINAL_ROW_HEIGHT_PX)).bg(selection_bg)
+                        div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(row_h)).bg(selection_bg)
                     }))
                     .on_mouse_down(MouseButton::Left, {
                         let origin = std::rc::Rc::clone(&screen_origin);
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            let (row, col, cell) = terminal_cell_at(origin.get(), ev.position, rows_count, cols_count);
+                            let (row, col, cell) = terminal_cell_at(origin.get(), ev.position, rows_count, cols_count, (cell_w, row_h));
                             let Some(s) = this.terminal_service.active_session_mut() else { return };
                             match ev.click_count {
                                 1 if ev.modifiers.shift && s.selection_anchor().is_some() => {
@@ -5126,7 +5251,7 @@ impl SabiWorkbench {
                                 this.terminal_selecting = false;
                                 return;
                             }
-                            let (row, col, _) = terminal_cell_at(origin.get(), ev.position, rows_count, cols_count);
+                            let (row, col, _) = terminal_cell_at(origin.get(), ev.position, rows_count, cols_count, (cell_w, row_h));
                             if let Some(s) = this.terminal_service.active_session_mut()
                                 && let Some(anchor) = s.selection_anchor()
                             {
@@ -5161,7 +5286,7 @@ impl SabiWorkbench {
                     .children(rows.into_iter().map(move |tline| {
                         let segments = terminal_row_segments(&tline, term_focused);
                         div()
-                            .h(px(TERMINAL_ROW_HEIGHT_PX))
+                            .h(px(row_h))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -5373,6 +5498,8 @@ impl Render for SabiWorkbench {
                 .detach();
             }
         }
+        self.update_text_metrics(window);
+        self.settings_prepare();
         let tab_size = self.config.get_u64("editor.tabSize").unwrap_or(4).max(1) as usize;
         // Rows that fit the editor area (title bar, tabs, breadcrumbs, status bar and the panel around it).
         let chrome = vscode_layout::TITLE_BAR_HEIGHT_PX
@@ -5380,11 +5507,12 @@ impl Render for SabiWorkbench {
             + vscode_layout::BREADCRUMBS_HEIGHT_PX
             + vscode_layout::STATUS_BAR_HEIGHT_PX
             + if self.panel_visible { vscode_layout::DEFAULT_PANEL_HEIGHT_PX } else { 0.0 };
-        let rows = ((f32::from(window.viewport_size().height) - chrome) / EDITOR_LINE_HEIGHT_PX).floor().max(1.0) as usize;
+        let rows = ((f32::from(window.viewport_size().height) - chrome) / self.metrics.line_height).floor().max(1.0) as usize;
         for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
             t.tab_size = tab_size;
             t.visible_line_count = rows;
         }
+        self.update_word_wrap();
         if self.panel_visible && self.active_panel_tab == PanelTab::Terminal {
             self.terminal_service.ensure_terminal(&self.workspace_root);
             let viewport = window.viewport_size();
@@ -5397,8 +5525,8 @@ impl Render for SabiWorkbench {
             }
             // Panel minus its 35px title row and vertical padding.
             let height = vscode_layout::DEFAULT_PANEL_HEIGHT_PX - 35.0 - 8.0;
-            let cols = (width / TERMINAL_CELL_WIDTH_PX).floor().max(20.0) as u16;
-            let rows = (height / TERMINAL_ROW_HEIGHT_PX).floor().max(2.0) as u16;
+            let cols = (width / self.metrics.terminal_cell_width).floor().max(20.0) as u16;
+            let rows = (height / self.metrics.terminal_row_height).floor().max(2.0) as u16;
             if (rows, cols) != (self.terminal_service.rows, self.terminal_service.cols) {
                 self.terminal_service.resize_all(rows, cols);
             }
@@ -5480,7 +5608,9 @@ impl Render for SabiWorkbench {
             codicons::LAYOUT_PANEL_OFF
         };
 
-        let primary_group = if self.ext.details_active && self.ext.details.is_some() {
+        let primary_group = if self.settings_ui.active {
+            div().flex_1().min_w(px(0.0)).h_full().flex().overflow_hidden().child(self.render_settings_editor(cx))
+        } else if self.ext.details_active && self.ext.details.is_some() {
             div().flex_1().h_full().flex().child(self.render_extension_details(cx))
         } else {
             self.render_editor_group(0, cx)
@@ -5869,6 +5999,7 @@ impl Render for SabiWorkbench {
                                     // (VS Code lets users hide it too).
                                     .child(
                                         div()
+                                            .relative()
                                             .w(px(vscode_layout::ACTIVITY_BAR_WIDTH_PX))
                                             .h(px(48.0))
                                             .flex()
@@ -5877,10 +6008,29 @@ impl Render for SabiWorkbench {
                                             .text_color(act_inactive_fg)
                                             .hover(|s| s.text_color(act_fg).cursor_pointer())
                                             .child(codicon(codicons::SETTINGS_GEAR, 24.0))
+                                            .children(self.update_available().then(|| {
+                                                div()
+                                                    .absolute()
+                                                    .top(px(24.0))
+                                                    .left(px(26.0))
+                                                    .min_w(px(16.0))
+                                                    .h(px(16.0))
+                                                    .px(px(4.0))
+                                                    .rounded(px(8.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .bg(tk("activityBarBadge.background", 0x0078D4))
+                                                    .text_color(tk("activityBarBadge.foreground", 0xFFFFFF))
+                                                    .text_size(px(9.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child("1")
+                                            }))
                                             .on_mouse_up(
                                                 MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.open_quick_input(true);
+                                                cx.listener(|this, ev: &gpui::MouseUpEvent, _, cx| {
+                                                    let at = gpui::point(px(vscode_layout::ACTIVITY_BAR_WIDTH_PX), ev.position.y);
+                                                    this.open_context_menu(menubar::ContextMenuKind::Manage, at);
                                                     cx.notify();
                                                 }),
                                             ),
@@ -6576,9 +6726,9 @@ fn initial_bounds(cx: &App) -> Bounds<gpui::Pixels> {
 
 /// The terminal cell under `position`: `(row, column boundary, column)`. The boundary is the nearest gap
 /// between cells (where a drag starts or ends), the column the cell itself (for double clicks).
-fn terminal_cell_at(origin: (f32, f32), position: gpui::Point<gpui::Pixels>, rows: u16, cols: u16) -> (u16, u16, u16) {
-    let x = (f32::from(position.x) - origin.0 - TERMINAL_PADDING_LEFT_PX) / TERMINAL_CELL_WIDTH_PX;
-    let y = (f32::from(position.y) - origin.1 - 4.0) / TERMINAL_ROW_HEIGHT_PX;
+fn terminal_cell_at(origin: (f32, f32), position: gpui::Point<gpui::Pixels>, rows: u16, cols: u16, (cell_w, row_h): (f32, f32)) -> (u16, u16, u16) {
+    let x = (f32::from(position.x) - origin.0 - TERMINAL_PADDING_LEFT_PX) / cell_w;
+    let y = (f32::from(position.y) - origin.1 - 4.0) / row_h;
     let row = (y.max(0.0) as u16).min(rows.saturating_sub(1));
     let boundary = (x.round().max(0.0) as u16).min(cols);
     let cell = (x.max(0.0) as u16).min(cols.saturating_sub(1));
@@ -6742,6 +6892,7 @@ pub fn run_workbench_app(workspace_root: PathBuf, startup: impl FnOnce() -> Star
                     });
                     view.files.instance_pending = Some(registered_rx);
                     view.files.instance_rx = Some(rx);
+                    view.update_start();
                     // GPUI does not drop the workbench on quit: the entry goes now.
                     cx.on_app_quit(|view, _| {
                         view.files.instance = None;

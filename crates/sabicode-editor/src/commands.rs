@@ -60,17 +60,6 @@ impl EditorTab {
         self.last_edit = None;
     }
 
-    /// Scrolls so the line of `pos` is visible (the primary cursor may be elsewhere).
-    fn reveal_char(&mut self, pos: usize) {
-        let rope = self.buffer.rope();
-        let line = rope.char_to_line(pos.min(rope.len_chars()));
-        if line < self.scroll_top_line {
-            self.scroll_top_line = line;
-        } else if line >= self.scroll_top_line + self.visible_line_count {
-            self.scroll_top_line = line.saturating_sub(self.visible_line_count.saturating_sub(1));
-        }
-    }
-
     fn line_end(&self, line: usize) -> usize {
         self.buffer.rope().line_to_char(line) + self.buffer.line_content_len_chars(line)
     }

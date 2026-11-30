@@ -33,6 +33,8 @@ enum Spec {
     Submenu(&'static str, &'static [Spec]),
     /// File > Open Recent.
     Recent(&'static str),
+    /// Check for Updates... / Download Update, or nothing when updates are off (`getUpdateAction`).
+    Update,
 }
 
 const SEP: Spec = Spec::Separator;
@@ -85,8 +87,8 @@ const FILE: &[Spec] = &[
 ];
 
 const PREFERENCES: &[Spec] = &[
-    cmd("&&Settings", "workbench.action.openSettingsJson"),
-    cmd("&&Workspace Settings", "workbench.action.openWorkspaceSettingsFile"),
+    cmd("&&Settings", "workbench.action.openSettings"),
+    cmd("&&Workspace Settings", "workbench.action.openWorkspaceSettings"),
     cmd("&&Extensions", "workbench.view.extensions"),
     cmd("&&Keyboard Shortcuts", "workbench.action.openGlobalKeybindings"),
     SEP,
@@ -146,6 +148,8 @@ const VIEW: &[Spec] = &[
     cmd("&&Output", "workbench.action.output.toggleOutput"),
     cmd("De&&bug Console", "workbench.debug.action.toggleRepl"),
     cmd("&&Terminal", "workbench.action.terminal.toggleTerminal"),
+    SEP,
+    Spec::Command { label: "&&Word Wrap", id: "editor.action.toggleWordWrap", when: "canToggleWordWrap", toggled: Some("editorWordWrap") },
 ];
 
 const APPEARANCE: &[Spec] = &[
@@ -154,6 +158,10 @@ const APPEARANCE: &[Spec] = &[
     toggle("&&Primary Side Bar", "workbench.action.toggleSidebarVisibility", "sideBarVisible"),
     toggle("S&&tatus Bar", "workbench.action.toggleStatusbarVisibility", "statusBarVisible"),
     toggle("&&Panel", "workbench.action.togglePanel", "panelVisible"),
+    SEP,
+    cmd("&&Zoom In", "workbench.action.zoomIn"),
+    cmd("&&Zoom Out", "workbench.action.zoomOut"),
+    cmd("&&Reset Zoom", "workbench.action.zoomReset"),
 ];
 
 const EDITOR_LAYOUT: &[Spec] = &[
@@ -252,8 +260,25 @@ const HELP: &[Spec] = &[
     cmd("Report &&Issue", "workbench.action.openIssueReporter"),
     cmd("View &&License", "workbench.action.openLicenseUrl"),
     SEP,
+    Spec::Update,
+    SEP,
     cmd("&&About", "workbench.action.showAboutDialog"),
 ];
+
+/// The Manage gear's menu (`MenuId.GlobalActivity`).
+const MANAGE: &[Spec] = &[
+    cmd("Command Palette...", "workbench.action.showCommands"),
+    SEP,
+    cmd("Settings", "workbench.action.openSettings"),
+    cmd("Extensions", "workbench.view.extensions"),
+    cmd("Keyboard Shortcuts", "workbench.action.openGlobalKeybindings"),
+    SEP,
+    Spec::Submenu("Themes", MANAGE_THEMES),
+    SEP,
+    Spec::Update,
+];
+
+const MANAGE_THEMES: &[Spec] = &[cmd("Color Theme", "workbench.action.selectTheme")];
 
 /// "Reveal in File Explorer" on each platform (`revealFileInOS`).
 const REVEAL_IN_OS: &str = if cfg!(windows) {
@@ -325,6 +350,8 @@ pub enum ContextMenuKind {
     Editor,
     Explorer,
     Tab,
+    /// The Manage gear at the bottom of the activity bar.
+    Manage,
 }
 
 impl ContextMenuKind {
@@ -333,6 +360,7 @@ impl ContextMenuKind {
             Self::Editor => EDITOR_CONTEXT,
             Self::Explorer => EXPLORER_CONTEXT,
             Self::Tab => TAB_CONTEXT,
+            Self::Manage => MANAGE,
         }
     }
 }
@@ -435,10 +463,20 @@ impl SabiWorkbench {
     // ----------------------------------------------------------------------------------------------
 
     fn menu_entries(&self, specs: &[Spec]) -> Vec<Entry> {
-        specs
+        let entries: Vec<Entry> = specs
             .iter()
-            .map(|spec| match spec {
+            .filter_map(|spec| Some(match spec {
                 Spec::Separator => separator(),
+                Spec::Update => {
+                    let (label, id, enabled) = self.update_menu_entry()?;
+                    Entry {
+                        label: label.to_string(),
+                        shortcut: String::new(),
+                        enabled,
+                        checked: false,
+                        kind: Kind::Action(Action::Command(id)),
+                    }
+                }
                 Spec::Command { label, id, when, toggled } => Entry {
                     label: (*label).to_string(),
                     shortcut: self.keybindings.label_for_command(id).unwrap_or_default(),
@@ -460,8 +498,21 @@ impl SabiWorkbench {
                     checked: false,
                     kind: Kind::Submenu(self.recent_entries()),
                 },
-            })
-            .collect()
+            }))
+            .collect();
+        // An entry left out can leave two separators together, or one at an end.
+        let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let is_separator = matches!(entry.kind, Kind::Separator);
+            if is_separator && out.last().is_none_or(|e| matches!(e.kind, Kind::Separator)) {
+                continue;
+            }
+            out.push(entry);
+        }
+        if out.last().is_some_and(|e| matches!(e.kind, Kind::Separator)) {
+            out.pop();
+        }
+        out
     }
 
     /// File > Open Recent (`MenuId.MenubarRecentMenu`): Reopen Closed Editor, folders, files, More..., Clear.
@@ -926,7 +977,7 @@ mod tests {
             match s {
                 Spec::Command { id, label, .. } => out.push((label, id)),
                 Spec::Submenu(_, sub) => commands(sub, out),
-                Spec::Separator | Spec::Recent(_) => {}
+                Spec::Separator | Spec::Recent(_) | Spec::Update => {}
             }
         }
     }
@@ -952,9 +1003,16 @@ mod tests {
             include_str!("files_view.rs"),
             include_str!("menu_commands.rs"),
             include_str!("explorer_view.rs"),
+            include_str!("view_options.rs"),
+            include_str!("update_view.rs"),
         ]
         .concat();
-        let contexts = [("Explorer context", EXPLORER_CONTEXT), ("Editor context", EDITOR_CONTEXT), ("Tab context", TAB_CONTEXT)];
+        let contexts = [
+            ("Explorer context", EXPLORER_CONTEXT),
+            ("Editor context", EDITOR_CONTEXT),
+            ("Tab context", TAB_CONTEXT),
+            ("Manage", MANAGE),
+        ];
         for (title, specs) in MENUS.iter().copied().chain(contexts) {
             let mut list = Vec::new();
             commands(specs, &mut list);

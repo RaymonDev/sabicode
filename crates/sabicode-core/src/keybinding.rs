@@ -24,7 +24,17 @@ impl Keystroke {
         let mut meta = false;
         let mut main_key = None;
 
-        for token in spec.trim().split('+') {
+        // The `+` key itself: `ctrl++`, `+`.
+        let spec = spec.trim();
+        let modifiers = match spec.strip_suffix("++") {
+            Some(rest) => {
+                main_key = Some("+".to_owned());
+                rest
+            }
+            None if spec == "+" => return Some(Self { ctrl, shift, alt, meta, key: "+".into() }),
+            None => spec,
+        };
+        for token in modifiers.split('+') {
             let lower = token.trim().to_ascii_lowercase();
             match lower.as_str() {
                 "ctrl" | "ctrlcmd" | "cmd" => ctrl = true,
@@ -206,13 +216,22 @@ impl KeybindingService {
         ("ctrl+shift+u", "workbench.action.output.toggleOutput", None),
         ("ctrl+shift+y", "workbench.debug.action.toggleRepl", None),
         ("f11", "workbench.action.toggleFullScreen", None),
+        ("alt+z", "editor.action.toggleWordWrap", None),
+        // GPUI reports Shift+= as `+` and Shift+- as `_`, without Shift; the numpad keys as `+` and `-`.
+        ("ctrl+=", "workbench.action.zoomIn", None),
+        ("ctrl++", "workbench.action.zoomIn", None),
+        ("ctrl+-", "workbench.action.zoomOut", None),
+        ("ctrl+_", "workbench.action.zoomOut", None),
+        ("ctrl+numpad0", "workbench.action.zoomReset", None),
         ("ctrl+shift+m", "workbench.actions.view.problems", None),
         ("ctrl+b", "workbench.action.toggleSidebarVisibility", None),
         ("ctrl+j", "workbench.action.togglePanel", None),
         ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
         ("ctrl+shift+`", "workbench.action.terminal.new", None),
         ("ctrl+k ctrl+s", "workbench.action.openGlobalKeybindings", None),
-        ("ctrl+,", "workbench.action.openSettingsJson", None),
+        ("ctrl+,", "workbench.action.openSettings", None),
+        ("ctrl+f", "settings.action.search", Some("inSettingsEditor")),
+        ("escape", "settings.action.clearSearchResults", Some("inSettingsSearch")),
         ("ctrl+k ctrl+t", "workbench.action.selectTheme", None),
         // Editor
         ("ctrl+f", "actions.find", Some("editorFocus")),
@@ -494,6 +513,19 @@ mod tests {
                 args: None
             }
         );
+    }
+
+    #[test]
+    fn test_plus_key_and_zoom_bindings() {
+        let plus = Keystroke::parse("ctrl++").unwrap();
+        assert_eq!((plus.ctrl, plus.key.as_str()), (true, "+"));
+        assert_eq!(Keystroke::parse("+").unwrap().key, "+");
+        assert_eq!(Keystroke::parse("ctrl+shift+=").unwrap().key, "=");
+        let kb = KeybindingService::new();
+        let ctx = ContextKeyService::new();
+        for (key, command) in [("ctrl++", "workbench.action.zoomIn"), ("ctrl+=", "workbench.action.zoomIn"), ("ctrl+-", "workbench.action.zoomOut"), ("alt+z", "editor.action.toggleWordWrap")] {
+            assert_eq!(kb.dispatch(Keystroke::parse(key).unwrap(), &ctx), KeymatchResult::Matched { command: command.into(), args: None }, "{key}");
+        }
     }
 
     #[test]

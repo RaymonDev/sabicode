@@ -110,6 +110,7 @@ impl EditorTab {
     /// Scrolls so `line` is the first visible line (clamped like the scroll wheel).
     pub fn scroll_to_line(&mut self, line: usize) {
         self.scroll_top_line = line.min(self.buffer.len_lines().saturating_sub(5));
+        self.scroll_top_row = 0;
     }
 
     /// The minimap's lines for a minimap of `rows` rows and `max_columns` columns, colored like the editor

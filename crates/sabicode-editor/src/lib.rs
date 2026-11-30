@@ -14,8 +14,10 @@ use sabicode_syntax::{
 use sabicode_theme::{ResolvedTokenStyle, Rgba, VsCodeTheme};
 mod commands;
 mod minimap;
+mod wrap;
 
 pub use minimap::{MinimapLayout, MinimapLine, MinimapLines, minimap_layout};
+pub use wrap::{LineBreaks, WrapConfig, WrappingIndent, compute_line_breaks};
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -71,6 +73,13 @@ pub struct VisibleLine {
     pub caret_at_end: bool,
     /// The selection covers this line's line break (drawn as a small block after the text).
     pub eol_selected: bool,
+    /// Which row of the line this is when it wraps (`editor.wordWrap`); 0 is the row with the line number.
+    pub wrap_row: usize,
+    /// Drawn column of the line this row starts at, and the indent (in columns) it is drawn with.
+    pub row_start: usize,
+    pub row_indent: usize,
+    /// The row ends the line: the line break, a caret after the text and ghost text below go with it.
+    pub last_row: bool,
 }
 
 /// A run of one line with uniform styling and decorations.
@@ -436,6 +445,64 @@ pub struct EditorTab {
     reveal_caret_horizontally: Cell<bool>,
     /// The minimap's last lines and what they were computed for.
     minimap_cache: RefCell<Option<(minimap::MinimapKey, Arc<minimap::MinimapLines>)>>,
+    /// Soft wrapping in effect for this editor (`editor.wordWrap` at its current width); `None` when off.
+    pub wrap: Option<WrapConfig>,
+    /// `editor.action.toggleWordWrap` (Alt+Z): overrides `editor.wordWrap` for this document
+    /// (`wordWrapOverride2`, kept in memory only).
+    pub word_wrap_override: Option<bool>,
+    /// First row of `scroll_top_line` on screen when that line wraps.
+    pub scroll_top_row: usize,
+    /// Inlay hints drawn on each visible line in the last frame `(char column, text)`: wrapping counts them.
+    wrap_inlays: RefCell<HashMap<usize, Vec<(usize, String)>>>,
+}
+
+/// One line laid out in rows: where each char column is drawn (tabs expanded, inlay hints injected) and
+/// its breaks (`None` when it fits on one row).
+struct RowLayout {
+    map: Vec<usize>,
+    breaks: Option<LineBreaks>,
+}
+
+impl RowLayout {
+    fn rows(&self) -> usize {
+        self.breaks.as_ref().map_or(1, LineBreaks::row_count)
+    }
+
+    /// Row showing char column `col` and the caret's screen column there (indent included).
+    fn row_and_x(&self, col: usize) -> (usize, usize) {
+        let off = self.map[col.min(self.map.len() - 1)];
+        match &self.breaks {
+            None => (0, off),
+            Some(b) => {
+                let row = b.row_of_offset(off);
+                if row == 0 { (0, off) } else { (row, b.indent + off - b.row_range(row).start) }
+            }
+        }
+    }
+
+    /// Char column on `row` closest to screen column `x` (a row other than the last one ends before its
+    /// break, so the caret stays on that row).
+    fn col_at(&self, row: usize, x: f32) -> usize {
+        let last = self.map.len() - 1;
+        let (start, end, target) = match &self.breaks {
+            None => (0, usize::MAX, x),
+            Some(b) => {
+                let row = row.min(b.row_count() - 1);
+                let r = b.row_range(row);
+                let indent = if row == 0 { 0.0 } else { b.indent as f32 };
+                let end = if row + 1 >= b.row_count() { usize::MAX } else { r.end };
+                (r.start, end, r.start as f32 + (x - indent).max(0.0))
+            }
+        };
+        let lo = self.map.partition_point(|&o| o < start);
+        let hi = if end == usize::MAX { last + 1 } else { self.map.partition_point(|&o| o < end) };
+        if lo >= hi {
+            return lo.min(last);
+        }
+        (lo..hi)
+            .min_by(|&a, &b| (self.map[a] as f32 - target).abs().total_cmp(&(self.map[b] as f32 - target).abs()))
+            .unwrap_or(lo)
+    }
 }
 
 impl EditorTab {
@@ -477,6 +544,10 @@ impl EditorTab {
             minimap_cache: RefCell::new(None),
             scroll_left: Cell::new(0.0),
             reveal_caret_horizontally: Cell::new(false),
+            wrap: None,
+            word_wrap_override: None,
+            scroll_top_row: 0,
+            wrap_inlays: RefCell::new(HashMap::new()),
         }
     }
 
@@ -1036,6 +1107,13 @@ impl EditorTab {
 
     fn move_vertical(&mut self, down: bool) {
         self.break_undo_group();
+        if self.wrap.is_some() {
+            let moved: Vec<Cursor> = self.cursors.iter().map(|c| Cursor::new(self.row_target(c.head, down))).collect();
+            self.cursors = moved;
+            self.dedup_cursors();
+            self.ensure_primary_cursor_visible();
+            return;
+        }
         let last_line = self.buffer.len_lines().saturating_sub(1);
         let moved: Vec<Cursor> = self
             .cursors
@@ -1138,6 +1216,7 @@ impl EditorTab {
         self.move_cursors_with(true, |this, c| match key {
             "left" => this.prev_boundary(c.head),
             "right" => this.next_boundary(c.head),
+            "up" | "down" if this.wrap.is_some() => this.row_target(c.head, key == "down"),
             "up" | "down" => {
                 let pos = this.buffer.char_to_position(c.head);
                 let last_line = this.buffer.len_lines().saturating_sub(1);
@@ -1206,6 +1285,11 @@ impl EditorTab {
     }
 
     pub fn scroll_lines(&mut self, delta: isize) {
+        if self.wrap.is_some() {
+            self.scroll_rows(delta);
+            return;
+        }
+        self.scroll_top_row = 0;
         let max_top = self.buffer.len_lines().saturating_sub(5);
         if delta < 0 {
             self.scroll_top_line = self.scroll_top_line.saturating_sub(delta.unsigned_abs());
@@ -1221,15 +1305,173 @@ impl EditorTab {
 
     pub fn ensure_primary_cursor_visible(&mut self) {
         self.reveal_caret_horizontally.set(true);
-        let line = self
-            .buffer
-            .rope()
-            .char_to_line(self.primary_cursor().head.min(self.buffer.len_chars()));
-        if line < self.scroll_top_line {
-            self.scroll_top_line = line;
-        } else if line >= self.scroll_top_line + self.visible_line_count {
-            self.scroll_top_line = line.saturating_sub(self.visible_line_count.saturating_sub(1));
+        self.reveal_char(self.primary_cursor().head);
+    }
+
+    /// Scrolls so the row showing `pos` is visible (the primary cursor may be elsewhere).
+    pub(crate) fn reveal_char(&mut self, pos: usize) {
+        let rope = self.buffer.rope();
+        let pos = pos.min(rope.len_chars());
+        let line = rope.char_to_line(pos);
+        if self.wrap.is_none() {
+            self.scroll_top_row = 0;
+            if line < self.scroll_top_line {
+                self.scroll_top_line = line;
+            } else if line >= self.scroll_top_line + self.visible_line_count {
+                self.scroll_top_line = line.saturating_sub(self.visible_line_count.saturating_sub(1));
+            }
+            return;
         }
+        let col = pos - rope.line_to_char(line);
+        let target = (line, self.row_layout(line).row_and_x(col).0);
+        let top = (self.scroll_top_line, self.scroll_top_row);
+        if target < top {
+            (self.scroll_top_line, self.scroll_top_row) = target;
+            return;
+        }
+        // Walk up from the target row: when the top row is not within a screen of it, the row a screen
+        // above becomes the top.
+        let mut row = target;
+        for _ in 1..self.visible_line_count.max(1) {
+            if row == top {
+                return;
+            }
+            match self.prev_row(row) {
+                Some(r) => row = r,
+                None => break,
+            }
+        }
+        if row != top {
+            (self.scroll_top_line, self.scroll_top_row) = row;
+        }
+    }
+
+    /// Lays out `line` in rows under the current wrapping (one row when wrapping is off).
+    fn row_layout(&self, line: usize) -> RowLayout {
+        let raw: Vec<char> = line_without_eol(self.buffer.rope(), line).chars().collect();
+        let inlays = self.wrap_inlays.borrow();
+        let hints = inlays.get(&line).map(Vec::as_slice).unwrap_or(&[]);
+        let (text, map) = wrap::drawn_text(&raw, hints, self.tab_size);
+        let breaks = self.wrap.and_then(|config| wrap::compute_line_breaks(&text, self.tab_size, config));
+        RowLayout { map, breaks }
+    }
+
+    /// Rows `line` takes on screen.
+    pub fn line_rows(&self, line: usize) -> usize {
+        if self.wrap.is_none() {
+            return 1;
+        }
+        self.row_layout(line).rows()
+    }
+
+    /// Line and row showing `pos`, and its screen column there (from where the text starts, indent included).
+    pub fn row_of_char(&self, pos: usize) -> (usize, usize, usize) {
+        let rope = self.buffer.rope();
+        let pos = pos.min(rope.len_chars());
+        let line = rope.char_to_line(pos);
+        let (row, x) = self.row_layout(line).row_and_x(pos - rope.line_to_char(line));
+        (line, row, x)
+    }
+
+    /// Char index on row `row` of `line` closest to `x` columns from where the text starts (clicks).
+    pub fn char_at_row_x(&self, line: usize, row: usize, x: f32) -> usize {
+        let rope = self.buffer.rope();
+        let line = line.min(rope.len_lines().saturating_sub(1));
+        rope.line_to_char(line) + self.row_layout(line).col_at(row, x)
+    }
+
+    /// Where the caret at `head` goes one row up or down, keeping its screen column (`cursorUp`/`cursorDown`
+    /// on view lines). On the first / last row it goes to the start / end of the line.
+    fn row_target(&self, head: usize, down: bool) -> usize {
+        let rope = self.buffer.rope();
+        let head = head.min(rope.len_chars());
+        let line = rope.char_to_line(head);
+        let line_start = rope.line_to_char(line);
+        let layout = self.row_layout(line);
+        let (row, x) = layout.row_and_x(head - line_start);
+        let next = if down { self.next_row((line, row), layout.rows()) } else { self.prev_row((line, row)) };
+        match next {
+            Some((l, r)) if l == line => line_start + layout.col_at(r, x as f32),
+            Some((l, r)) => rope.line_to_char(l) + self.row_layout(l).col_at(r, x as f32),
+            None if down => line_start + self.buffer.line_content_len_chars(line),
+            None => line_start,
+        }
+    }
+
+    /// Folded regions `(start, end)`: the lines after `start` up to `end` are hidden.
+    fn folded_regions(&self) -> Vec<(usize, usize)> {
+        if self.folded_start_lines.is_empty() {
+            return Vec::new();
+        }
+        self.ensure_view_cache();
+        let cache = self.view_cache.borrow();
+        let Some(cache) = cache.as_ref() else { return Vec::new() };
+        self.folded_start_lines.iter().filter_map(|s| cache.folds.get(s).map(|e| (*s, *e))).collect()
+    }
+
+    /// The row after `(line, row)` on screen, `rows` being the rows of `line`.
+    fn next_row(&self, (line, row): (usize, usize), rows: usize) -> Option<(usize, usize)> {
+        if row + 1 < rows {
+            return Some((line, row + 1));
+        }
+        let mut next = line + 1;
+        for (s, e) in self.folded_regions() {
+            if s == line {
+                next = next.max(e + 1);
+            }
+        }
+        (next < self.buffer.len_lines()).then_some((next, 0))
+    }
+
+    /// The row before `(line, row)` on screen (skipping folded lines).
+    fn prev_row(&self, (line, row): (usize, usize)) -> Option<(usize, usize)> {
+        if row > 0 {
+            return Some((line, row - 1));
+        }
+        if line == 0 {
+            return None;
+        }
+        let mut prev = line - 1;
+        for (s, e) in self.folded_regions() {
+            if s < prev && prev <= e {
+                prev = s;
+            }
+        }
+        Some((prev, self.line_rows(prev) - 1))
+    }
+
+    /// Scrolls by `delta` rows when lines wrap; stops with five rows left on screen, like the line scroll.
+    fn scroll_rows(&mut self, delta: isize) {
+        let total = self.buffer.len_lines();
+        for _ in 0..delta.unsigned_abs() {
+            let here = (self.scroll_top_line, self.scroll_top_row);
+            let next = if delta > 0 {
+                let candidate = self.next_row(here, self.line_rows(here.0));
+                // Rows left below are only counted near the end of the document.
+                let near_end = here.0 + 5 >= total;
+                candidate.filter(|c| !near_end || self.rows_from(*c) > 5)
+            } else {
+                self.prev_row(here)
+            };
+            match next {
+                Some(r) => (self.scroll_top_line, self.scroll_top_row) = r,
+                None => break,
+            }
+        }
+    }
+
+    /// Rows from `(line, row)` to the end of the document, counting up to six.
+    fn rows_from(&self, start: (usize, usize)) -> usize {
+        let mut count = 0;
+        let mut pos = Some(start);
+        while let Some(p) = pos {
+            count += 1;
+            if count > 5 {
+                break;
+            }
+            pos = self.next_row(p, self.line_rows(p.0));
+        }
+        count
     }
 
     /// Toggles code folding at `line_index`.
@@ -1423,6 +1665,9 @@ impl EditorTab {
         let primary_pos = self.buffer.char_to_position(self.primary_cursor().head);
         let mut out = Vec::with_capacity(self.visible_line_count);
         let mut line_idx = self.scroll_top_line.min(total_lines.saturating_sub(1));
+        let mut skip_rows = self.scroll_top_row;
+        let mut wrap_inlays = self.wrap_inlays.borrow_mut();
+        wrap_inlays.clear();
 
         while line_idx < total_lines && out.len() < self.visible_line_count {
             let fold_end = cache.folds.get(&line_idx).copied();
@@ -1519,6 +1764,9 @@ impl EditorTab {
                 .map(|i| (utf16_col_to_char(&raw_line, i.position.character_utf16).min(line_len), i.text.clone(), i.color, i.background))
                 .collect();
             inlays.sort_by_key(|i| i.0);
+            if self.wrap.is_some() && !inlays.is_empty() {
+                wrap_inlays.insert(line_idx, inlays.iter().map(|i| (i.0, i.1.clone())).collect());
+            }
             let foregrounds = decorations
                 .foregrounds
                 .iter()
@@ -1531,7 +1779,7 @@ impl EditorTab {
             // A caret at the end of the line is drawn before trailing virtual text instead.
             let caret_at_end = carets.contains(&line_len) && !segments.iter().any(|s| s.inlay && s.caret_before);
 
-            out.push(VisibleLine {
+            let line = VisibleLine {
                 line_number: line_idx + 1,
                 line_index: line_idx,
                 is_active_line: is_active,
@@ -1543,7 +1791,49 @@ impl EditorTab {
                 segments,
                 caret_at_end,
                 eol_selected,
+                wrap_row: 0,
+                row_start: 0,
+                row_indent: 0,
+                last_row: true,
+            };
+            let breaks = self.wrap.and_then(|config| {
+                let drawn: Vec<char> = line.segments.iter().flat_map(|s| s.text.chars()).collect();
+                wrap::compute_line_breaks(&drawn, self.tab_size, config)
             });
+            match breaks {
+                None => {
+                    skip_rows = 0;
+                    out.push(line);
+                }
+                Some(breaks) => {
+                    let rows = breaks.row_count();
+                    for row in skip_rows.min(rows - 1)..rows {
+                        if out.len() >= self.visible_line_count {
+                            break;
+                        }
+                        let range = breaks.row_range(row);
+                        let last = row + 1 == rows;
+                        out.push(VisibleLine {
+                            line_number: line.line_number,
+                            line_index: line.line_index,
+                            is_active_line: line.is_active_line,
+                            is_fold_start: line.is_fold_start,
+                            is_folded: line.is_folded,
+                            cursor_column: line.cursor_column,
+                            gutter_diff: line.gutter_diff,
+                            segments: slice_segments(&line.segments, range.clone()),
+                            spans: if row == 0 { line.spans.clone() } else { Vec::new() },
+                            caret_at_end: last && line.caret_at_end,
+                            eol_selected: last && line.eol_selected,
+                            wrap_row: row,
+                            row_start: range.start,
+                            row_indent: if row == 0 { 0 } else { breaks.indent },
+                            last_row: last,
+                        });
+                    }
+                    skip_rows = 0;
+                }
+            }
 
             match fold_end {
                 Some(end) if is_folded => line_idx = end + 1,
@@ -1553,6 +1843,31 @@ impl EditorTab {
         self.tokenization_pending.set(pending);
         out
     }
+}
+
+/// Cuts drawn segments to `range` (drawn columns), keeping a caret only where a segment starts.
+fn slice_segments(segments: &[LineSegment], range: Range<usize>) -> Vec<LineSegment> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for seg in segments {
+        let len = seg.text.chars().count();
+        let (s, e) = (pos, pos + len);
+        pos = e;
+        if e <= range.start || s >= range.end {
+            continue;
+        }
+        let a = range.start.max(s) - s;
+        let b = range.end.min(e) - s;
+        let mut piece = seg.clone();
+        if a > 0 || b < len {
+            piece.text = seg.text.chars().skip(a).take(b - a).collect();
+        }
+        if a > 0 {
+            piece.caret_before = false;
+        }
+        out.push(piece);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1742,6 +2057,38 @@ mod tests {
         assert!(lines[0].eol_selected);
         assert!(lines[1].caret_at_end);
         assert!(lines[1].segments.iter().all(|s| s.selected));
+    }
+
+    #[test]
+    fn test_word_wrap_rows_movement_and_reveal() {
+        let theme = VsCodeTheme::dark_modern_default();
+        let mut tab = rust_tab("alpha beta gamma delta\nx\n");
+        tab.visible_line_count = 10;
+        tab.wrap = Some(WrapConfig { column: 12, indent: WrappingIndent::Same });
+        let lines = tab.visible_highlighted_lines(&theme);
+        let rows: Vec<String> = lines.iter().map(|l| l.segments.iter().map(|s| s.text.as_str()).collect()).collect();
+        assert_eq!(rows, vec!["alpha beta ", "gamma delta", "x", ""]);
+        assert_eq!((lines[1].line_index, lines[1].wrap_row, lines[1].row_start), (0, 1, 11));
+        assert!(!lines[0].last_row && lines[1].last_row);
+
+        // Down and up move by rows, keeping the column.
+        tab.cursors = vec![Cursor::new(2)];
+        tab.move_down();
+        assert_eq!(tab.primary_cursor().head, 13);
+        tab.move_down();
+        assert_eq!(tab.primary_cursor().head, 24, "end of the short line below");
+        tab.move_up();
+        assert_eq!(tab.primary_cursor().head, 12);
+        assert_eq!(tab.char_at_row_x(0, 1, 3.2), 14);
+
+        // Revealing a row below the screen scrolls by rows.
+        tab.visible_line_count = 2;
+        tab.cursors = vec![Cursor::new(23)];
+        tab.ensure_primary_cursor_visible();
+        assert_eq!((tab.scroll_top_line, tab.scroll_top_row), (0, 1));
+        let lines = tab.visible_highlighted_lines(&theme);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].segments.iter().map(|s| s.text.as_str()).collect::<String>(), "gamma delta");
     }
 
     #[test]

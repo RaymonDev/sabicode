@@ -30,6 +30,8 @@ pub struct ExtNotification {
     pub message: String,
     pub source: String,
     pub items: Vec<String>,
+    /// For SabiCode's own notifications: the command each item runs (empty: none).
+    pub commands: Vec<String>,
 }
 
 /// Pending quick pick / input box shown in the Quick Input widget.
@@ -365,6 +367,7 @@ impl SabiWorkbench {
                     message: p["message"].as_str().unwrap_or("").to_string(),
                     source: p["source"].as_str().unwrap_or("").to_string(),
                     items,
+                    commands: Vec::new(),
                 });
                 return; // answered when the user clicks / dismisses
             }
@@ -787,14 +790,16 @@ impl SabiWorkbench {
     }
 
     /// Clicking a notification button (or the close button: `None`).
-    pub fn exthost_dismiss_notification(&mut self, idx: usize, item: Option<usize>) {
+    /// Closes notification `idx`, `item` being the button clicked. Returns the command that button runs.
+    pub fn exthost_dismiss_notification(&mut self, idx: usize, item: Option<usize>) -> Option<String> {
         if idx >= self.xh.notifications.len() {
-            return;
+            return None;
         }
         let n = self.xh.notifications.remove(idx);
         if let Some(req) = n.request {
             self.exthost_respond(req, Ok(item.map_or(Value::Null, |i| json!(i))));
         }
+        item.and_then(|i| n.commands.get(i)).filter(|c| !c.is_empty()).cloned()
     }
 
     /// Status bar entries contributed by extensions: `(id, item)` sorted like VS Code (priority, then id).
@@ -914,15 +919,18 @@ impl SabiWorkbench {
                                         .px(px(8.0))
                                         .py(px(3.0))
                                         .rounded(px(2.0))
-                                        .bg(if i == 0 { tc(0x0078D4) } else { tc(0x313131) })
-                                        .text_color(tk("button.foreground", 0xFFFFFF))
+                                        // The first action is the primary button, the others secondary ones.
+                                        .bg(if i == 0 { tc(0x0078D4) } else { tk("button.secondaryBackground", 0x313131) })
+                                        .text_color(if i == 0 { tk("button.foreground", 0xFFFFFF) } else { tk("button.secondaryForeground", 0xCCCCCC) })
                                         .text_size(px(12.0))
                                         .cursor_pointer()
                                         .child(SharedString::from(label))
                                         .on_mouse_up(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.exthost_dismiss_notification(idx, Some(i));
+                                                if let Some(command) = this.exthost_dismiss_notification(idx, Some(i)) {
+                                                    this.execute_command(&command, None, cx);
+                                                }
                                                 cx.notify();
                                             }),
                                         )

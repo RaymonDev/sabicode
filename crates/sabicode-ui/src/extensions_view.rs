@@ -120,6 +120,7 @@ impl SabiWorkbench {
             self.ext.store = default_extensions_dir().map(ExtensionsStore::new);
         }
         self.ext.installed = self.ext.store.as_ref().map(ExtensionsStore::list).unwrap_or_default();
+        self.settings_ui.invalidate();
         let user_roots: Vec<PathBuf> = self
             .ext
             .installed
@@ -421,6 +422,7 @@ impl SabiWorkbench {
     pub fn ext_open_details(&mut self, id: String, gallery: Option<GalleryExtension>, cx: &mut Context<Self>) {
         self.ext.details = Some(ExtensionDetails { id: id.clone(), gallery: gallery.clone(), readme: None, readme_error: None });
         self.ext.details_active = true;
+        self.settings_ui.active = false;
         let local_readme = self
             .ext
             .installed
@@ -942,7 +944,7 @@ impl SabiWorkbench {
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.ext.details_active = false;
+                                    this.leave_custom_editors();
                                     this.active_tab_idx = idx;
                                     this.focused_group = 0;
                                     this.input_focus = InputFocus::Editor;

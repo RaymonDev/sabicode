@@ -8,6 +8,7 @@ pub mod contributions;
 pub mod gallery;
 pub mod install;
 pub mod readme;
+pub mod update;
 pub mod version;
 
 pub use gallery::{Gallery, GalleryClient, GalleryExtension, SearchResults, SortBy, target_platform};

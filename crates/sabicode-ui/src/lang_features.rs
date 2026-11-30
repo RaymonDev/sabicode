@@ -1050,7 +1050,7 @@ impl SabiWorkbench {
         Some(if line_top - top_of_code > 60.0 {
             div().absolute().top(px(0.0)).left(px(left)).h(px(line_top)).flex().flex_col().justify_end().child(widget).into_any_element()
         } else {
-            div().absolute().top(px(line_top + EDITOR_LINE_HEIGHT_PX)).left(px(left)).child(widget).into_any_element()
+            div().absolute().top(px(line_top + self.metrics.line_height)).left(px(left)).child(widget).into_any_element()
         })
     }
 
@@ -1201,12 +1201,12 @@ impl SabiWorkbench {
         let fg = self.c("editorCodeLens.foreground", 0x999999);
         let path = tab.file_path.clone().unwrap_or_default();
         let mut row = div()
-            .h(px(EDITOR_LINE_HEIGHT_PX))
+            .h(px(self.metrics.line_height))
             .w_full()
             .flex()
             .flex_row()
             .items_center()
-            .pl(px(vscode_layout::LINE_NUMBER_GUTTER_WIDTH_PX + indent * EDITOR_CHAR_WIDTH_PX))
+            .pl(px(self.metrics.gutter_width + indent * self.metrics.char_width))
             .font_family(UI_FONT)
             .text_size(px(12.0))
             .text_color(fg);

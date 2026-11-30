@@ -10,9 +10,14 @@ What SabiCode still needs before it can replace VS Code for everyday work. Check
 
 ## Next
 
-- [ ] **Settings that are ignored**: Word Wrap (`editor.wordWrap`, Alt+Z) and the font size (`editor.fontSize`); zoom with Ctrl+= / Ctrl+-.
+- [x] **Settings that are ignored**: Word Wrap (`editor.wordWrap`, Alt+Z) and the font size (`editor.fontSize`); zoom with Ctrl+= / Ctrl+-.
 - [x] **Terminal**: select and copy text.
 - [x] **Auto Save** (`files.autoSave`, File > Auto Save).
 - [x] **Single instance**: opening a file from the system file manager while SabiCode is open should use the open window, not start another one.
-- [ ] **Settings editor**: settings can only be edited as JSON.
-- [ ] **Update notice** when a newer build is available.
+- [x] **Settings editor**: settings can only be edited as JSON.
+- [x] **Update notice** when a newer build is available.
+
+## Later
+
+- [ ] **Whole-window zoom**: Zoom In / Zoom Out scale the editor and the terminal. GPUI draws a window at its display's scale, so the rest of the workbench keeps its size.
+- [ ] **Word wrap**: Home / End move to the start / end of the line, not of the row; the minimap shows lines, not rows.

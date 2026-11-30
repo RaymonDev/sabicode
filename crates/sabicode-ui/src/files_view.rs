@@ -214,7 +214,7 @@ impl SabiWorkbench {
             self.active_tab_idx = self.tabs.len() - 1;
             self.focused_group = 0;
         }
-        self.ext.details_active = false;
+        self.leave_custom_editors();
         self.input_focus = InputFocus::Editor;
     }
 

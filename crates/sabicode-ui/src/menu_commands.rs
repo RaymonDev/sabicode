@@ -464,6 +464,8 @@ impl SabiWorkbench {
             InputFocus::DebugConsole => Some(&mut self.dbg.console_input),
             InputFocus::DebugWatch => Some(&mut self.dbg.watch_input),
             InputFocus::ExplorerInput => self.explorer.edit.as_mut().map(|e| &mut e.text),
+            InputFocus::SettingsSearch => Some(&mut self.settings_ui.query),
+            InputFocus::SettingsValue => self.settings_ui.editing.as_mut().map(|(_, t)| t),
             InputFocus::Editor | InputFocus::QuickInput | InputFocus::Terminal | InputFocus::Explorer => None,
         }
     }

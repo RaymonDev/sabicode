@@ -69,10 +69,10 @@ fresh, empty profiles for both.
 
 **Editor.** Rope-based buffer with multi-cursor editing (`Ctrl+D`, cursors above and below, all
 occurrences), find and replace (`Ctrl+F`, `Ctrl+H`), move and copy lines, line and block comments,
-auto-indent, folding, Go to Line, Bracket and Change, Go Back and Go Forward, horizontal scrolling, split
-editor groups, breadcrumbs, quick diff in the gutter and a minimap colored like the code. TextMate
-highlighting for every language VS Code ships a grammar for, plus semantic highlighting from language
-servers.
+auto-indent, folding, Go to Line, Bracket and Change, Go Back and Go Forward, word wrap (`Alt+Z`),
+horizontal scrolling, the font size and zoom (`Ctrl+=`, `Ctrl+-`), split editor groups, breadcrumbs, quick
+diff in the gutter and a minimap colored like the code. TextMate highlighting for every language VS Code
+ships a grammar for, plus semantic highlighting from language servers.
 
 **Files and windows.** New, open and save files and folders through the system dialogs, Open Recent
 (`Ctrl+R`), Auto Save, several windows, and a confirmation before anything with unsaved changes closes.
@@ -83,8 +83,9 @@ manager go to the window that is already open.
 **Workbench.** The full menu bar (File to Help, with keyboard navigation and mnemonics), right-click menus
 in the editor, the Explorer and the tabs, Explorer with Seti file icons, Quick Open (`Ctrl+P`), the Command
 Palette (`Ctrl+Shift+P`), Go to Symbol in the editor and the workspace, workspace search and replace, the
-Problems and Output panels, the Outline, color theme picker, and VS Code's keybindings, `settings.json` and
-`keybindings.json`.
+Problems and Output panels, the Outline, color theme picker, the Settings editor (`Ctrl+,`) with the
+settings of your extensions, VS Code's keybindings, `settings.json` and `keybindings.json`, and a notice
+when a newer build is out.
 
 **Language intelligence.** A native LSP client: completion, hover, signature help, go to definition,
 type definition, implementation and declaration, references, rename, code actions with the lightbulb,
@@ -111,7 +112,7 @@ detected npm and Cargo tasks, with VS Code's problem matchers feeding the Proble
 | | |
 | --- | --- |
 | **Carries over** | `settings.json` and `keybindings.json`, color themes, grammars, snippets, `.vscode/` workspace settings, `launch.json`, `tasks.json`, and extensions from Open VSX. The shortcuts and the layout are the same. |
-| **Works differently** | Settings are edited as JSON (there is no Settings editor yet). Extensions come from Open VSX by default. Each window is its own process. |
+| **Works differently** | The Settings editor lists the settings SabiCode applies and those of your extensions; the rest stay in `settings.json`. Zoom scales the editor and the terminal, not the whole window. Extensions come from Open VSX by default. Each window is its own process. |
 | **Not there** | Settings Sync and accounts, Copilot and chat, notebooks, Remote Development (SSH, WSL, containers). |
 
 To bring your settings and shortcuts along, copy `settings.json` and `keybindings.json` from VS Code's
@@ -233,13 +234,16 @@ setup.
 | Settings and keybindings | `%APPDATA%\SabiCode\User` | `~/Library/Application Support/SabiCode/User` | `~/.config/SabiCode/User` |
 | Extensions | `%USERPROFILE%\.sabicode\extensions` | `~/.sabicode/extensions` | `~/.sabicode/extensions` |
 
-Workspace settings in `.vscode/settings.json`, `launch.json` and `tasks.json` are read as they are.
+Workspace settings in `.vscode/settings.json`, `launch.json` and `tasks.json` are read as they are. The
+Settings editor (`Ctrl+,`) writes the same files and keeps their comments.
 
 ```jsonc
 {
   "workbench.colorTheme": "SabiCode Sumi",   // or "SabiCode Washi", or any installed VS Code theme
   "editor.tabSize": 4,
-  "extensions.gallery.microsoft": false      // Open VSX only
+  "editor.wordWrap": "on",
+  "extensions.gallery.microsoft": false,     // Open VSX only
+  "update.mode": "none"                      // never ask GitHub for a newer build
 }
 ```
 
@@ -285,9 +289,8 @@ SabiCode is young (0.1). It is used daily on Windows, which is the primary platf
 builds are produced by CI and see less use.
 
 What is still missing before SabiCode can replace VS Code for everyday work is tracked in
-[`todo.md`](todo.md): word wrap and font size, a Settings editor and an update notice come next. Further
-out: notebooks, extension webviews on Linux, semantic-token deltas, signed and notarized packages, `.dmg`
-and `.AppImage` installers.
+[`todo.md`](todo.md). Further out: notebooks, extension webviews on Linux, semantic-token deltas, signed
+and notarized packages, `.dmg` and `.AppImage` installers.
 
 ## FAQ
 
@@ -302,9 +305,10 @@ proposed APIs are not yet.
 **How is it different from Zed?** Zed is its own editor, with its own settings and extensions. SabiCode
 keeps VS Code's workbench, settings and extensions, and draws them with Zed's UI framework, GPUI.
 
-**Does SabiCode send any data?** No. There is no telemetry. It goes online only from the Extensions view
-(browsing, searching and installing from the gallery), and through the language servers, debuggers and
-extensions you run.
+**Does SabiCode send any data?** No. There is no telemetry. It goes online from the Extensions view
+(browsing, searching and installing from the gallery), to ask GitHub for the latest release (once after
+startup and then every hour; `"update.mode": "none"` turns it off), and through the language servers,
+debuggers and extensions you run.
 
 **Why no AI?** SabiCode is an editor. Extensions can add what you want on top.
 

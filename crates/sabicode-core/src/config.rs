@@ -36,6 +36,11 @@ impl ConfigurationService {
         defaults.insert("editor.insertSpaces".into(), json!(true));
         defaults.insert("editor.lineNumbers".into(), json!("on"));
         defaults.insert("editor.wordWrap".into(), json!("off"));
+        defaults.insert("editor.wordWrapColumn".into(), json!(80));
+        defaults.insert("editor.wrappingIndent".into(), json!("same"));
+        defaults.insert("editor.lineHeight".into(), json!(0));
+        defaults.insert("window.zoomLevel".into(), json!(0));
+        defaults.insert("update.mode".into(), json!("default"));
         defaults.insert("editor.minimap.enabled".into(), json!(true));
         defaults.insert("workbench.colorTheme".into(), json!("SabiCode Sumi"));
         defaults.insert("workbench.iconTheme".into(), json!("vs-seti"));
@@ -97,6 +102,15 @@ impl ConfigurationService {
             return Some(v);
         }
         lookup_key(&self.defaults.read(), key)
+    }
+
+    /// The value set for `key` in one layer only (the Settings editor shows what each file says).
+    pub fn get_in(&self, target: ConfigTarget, key: &str) -> Option<Value> {
+        match target {
+            ConfigTarget::Default => lookup_key(&self.defaults.read(), key),
+            ConfigTarget::User => lookup_key(&self.user.read(), key),
+            ConfigTarget::Workspace => lookup_key(&self.workspace.read(), key),
+        }
     }
 
     pub fn get_u64(&self, key: &str) -> Option<u64> {

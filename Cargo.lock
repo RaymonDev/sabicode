@@ -5674,6 +5674,7 @@ dependencies = [
 name = "sabicode-buffer"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
  "ropey",
  "serde",
  "thiserror 2.0.21",
@@ -5703,13 +5704,16 @@ dependencies = [
 name = "sabicode-editor"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "ropey",
  "sabicode-buffer",
  "sabicode-fs",
  "sabicode-git",
+ "sabicode-search",
  "sabicode-syntax",
  "sabicode-theme",
  "serde",
+ "similar",
 ]
 
 [[package]]

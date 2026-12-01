@@ -18,6 +18,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use textmate::{GrammarRegistry, Token};
 
+/// An auto-closing pair from `language-configuration.json` (`autoClosingPairs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoClosingPair {
+    pub open: String,
+    pub close: String,
+    /// Scopes where this pair should not auto-close (`"string"`, `"comment"`).
+    #[serde(default)]
+    pub not_in: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanguageInfo {
     pub id: String,
@@ -32,6 +42,49 @@ pub struct LanguageInfo {
     /// TextMate root scope of the language's grammar (e.g. `source.rust`).
     #[serde(default)]
     pub scope_name: Option<String>,
+    /// Bracket pairs (`brackets` from `language-configuration.json`).
+    #[serde(default)]
+    pub brackets: Vec<(String, String)>,
+    /// Auto-closing pairs (`autoClosingPairs` from `language-configuration.json`).
+    #[serde(default)]
+    pub auto_closing_pairs: Vec<AutoClosingPair>,
+    /// Surrounding pairs (`surroundingPairs` from `language-configuration.json`).
+    #[serde(default)]
+    pub surrounding_pairs: Vec<(String, String)>,
+    /// Characters after the caret that allow auto-closing (`autoCloseBefore`).
+    #[serde(default)]
+    pub auto_close_before: Option<String>,
+}
+
+impl LanguageInfo {
+    /// Default bracket pairs for code languages that do not define `language-configuration.json`.
+    pub fn default_brackets() -> Vec<(String, String)> {
+        vec![("(".into(), ")".into()), ("[".into(), "]".into()), ("{".into(), "}".into())]
+    }
+
+    /// Default auto-closing pairs (VS Code fallback when a language does not specify them).
+    pub fn default_auto_closing_pairs() -> Vec<AutoClosingPair> {
+        vec![
+            AutoClosingPair { open: "{".into(), close: "}".into(), not_in: Vec::new() },
+            AutoClosingPair { open: "[".into(), close: "]".into(), not_in: Vec::new() },
+            AutoClosingPair { open: "(".into(), close: ")".into(), not_in: Vec::new() },
+            AutoClosingPair { open: "\"".into(), close: "\"".into(), not_in: vec!["string".into()] },
+            AutoClosingPair { open: "'".into(), close: "'".into(), not_in: vec!["string".into(), "comment".into()] },
+            AutoClosingPair { open: "`".into(), close: "`".into(), not_in: vec!["string".into(), "comment".into()] },
+        ]
+    }
+
+    /// Default surrounding pairs.
+    pub fn default_surrounding_pairs() -> Vec<(String, String)> {
+        vec![
+            ("{".into(), "}".into()),
+            ("[".into(), "]".into()),
+            ("(".into(), ")".into()),
+            ("\"".into(), "\"".into()),
+            ("'".into(), "'".into()),
+            ("`".into(), "`".into()),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +173,14 @@ struct ExtLanguage {
 #[derive(Debug, Deserialize)]
 struct LanguageConfiguration {
     comments: Option<LanguageComments>,
+    #[serde(default)]
+    brackets: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "autoClosingPairs", default)]
+    auto_closing_pairs: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "surroundingPairs", default)]
+    surrounding_pairs: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "autoCloseBefore", default)]
+    auto_close_before: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,14 +191,22 @@ struct LanguageComments {
     block_comment: Option<(String, String)>,
 }
 
-/// Line and block comment tokens of a language.
-type Comments = (Option<String>, Option<(String, String)>);
+/// Parsed fields from `language-configuration.json`.
+#[derive(Default)]
+struct ParsedLangConfig {
+    line_comment: Option<String>,
+    block_comment: Option<(String, String)>,
+    brackets: Option<Vec<(String, String)>>,
+    auto_closing_pairs: Option<Vec<AutoClosingPair>>,
+    surrounding_pairs: Option<Vec<(String, String)>>,
+    auto_close_before: Option<String>,
+}
 
 /// One extension's `contributes.grammars` (with the resolved path and whether it exists) and
-/// `contributes.languages` (with the comment tokens from its language configuration), read off-thread.
+/// `contributes.languages` (with its parsed `language-configuration.json`), read off-thread.
 struct PreparedExtension {
     grammars: Vec<(ExtGrammar, PathBuf, bool)>,
-    languages: Vec<(ExtLanguage, Comments)>,
+    languages: Vec<(ExtLanguage, ParsedLangConfig)>,
 }
 
 fn prepare_extension(root: &Path) -> Option<PreparedExtension> {
@@ -156,8 +225,8 @@ fn prepare_extension(root: &Path) -> Option<PreparedExtension> {
         .languages
         .into_iter()
         .map(|l| {
-            let comments = l.configuration.as_deref().and_then(|rel| read_comments(&root.join(rel)));
-            (l, comments.unwrap_or_default())
+            let cfg = l.configuration.as_deref().and_then(|rel| read_lang_config(&root.join(rel)));
+            (l, cfg.unwrap_or_default())
         })
         .collect();
     Some(PreparedExtension { grammars, languages })
@@ -180,18 +249,69 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     })
 }
 
-/// Reads `comments` from a `language-configuration.json`. VS Code accepts `lineComment` as either a
-/// plain string or `{ "comment": "#", "noIndent": true }`.
-fn read_comments(config_path: &Path) -> Option<Comments> {
+fn parse_pair_tuple(v: &serde_json::Value) -> Option<(String, String)> {
+    if let Some(arr) = v.as_array()
+        && arr.len() >= 2
+    {
+        return Some((arr[0].as_str()?.to_string(), arr[1].as_str()?.to_string()));
+    }
+    if let Some(obj) = v.as_object() {
+        return Some((obj.get("open")?.as_str()?.to_string(), obj.get("close")?.as_str()?.to_string()));
+    }
+    None
+}
+
+fn parse_auto_closing_pair(v: &serde_json::Value) -> Option<AutoClosingPair> {
+    if let Some(arr) = v.as_array()
+        && arr.len() >= 2
+    {
+        return Some(AutoClosingPair {
+            open: arr[0].as_str()?.to_string(),
+            close: arr[1].as_str()?.to_string(),
+            not_in: Vec::new(),
+        });
+    }
+    if let Some(obj) = v.as_object() {
+        let not_in = obj
+            .get("notIn")
+            .and_then(|n| n.as_array())
+            .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        return Some(AutoClosingPair {
+            open: obj.get("open")?.as_str()?.to_string(),
+            close: obj.get("close")?.as_str()?.to_string(),
+            not_in,
+        });
+    }
+    None
+}
+
+/// Reads comments, brackets, auto-closing pairs and surrounding pairs from a `language-configuration.json`.
+fn read_lang_config(config_path: &Path) -> Option<ParsedLangConfig> {
     let raw = fs::read_to_string(config_path).ok()?;
     let cfg: LanguageConfiguration = parse_jsonc(&raw).ok()?;
-    let comments = cfg.comments?;
-    let line = match comments.line_comment {
-        Some(serde_json::Value::String(s)) => Some(s.trim().to_string()),
-        Some(serde_json::Value::Object(o)) => o.get("comment").and_then(|c| c.as_str()).map(|s| s.trim().to_string()),
-        _ => None,
+    let (line_comment, block_comment) = match cfg.comments {
+        Some(comments) => {
+            let line = match comments.line_comment {
+                Some(serde_json::Value::String(s)) => Some(s.trim().to_string()),
+                Some(serde_json::Value::Object(o)) => o.get("comment").and_then(|c| c.as_str()).map(|s| s.trim().to_string()),
+                _ => None,
+            };
+            (line, comments.block_comment)
+        }
+        None => (None, None),
     };
-    Some((line, comments.block_comment))
+    let brackets = cfg.brackets.map(|v| v.iter().filter_map(parse_pair_tuple).collect());
+    let auto_closing_pairs = cfg.auto_closing_pairs.map(|v| v.iter().filter_map(parse_auto_closing_pair).collect());
+    let surrounding_pairs = cfg.surrounding_pairs.map(|v| v.iter().filter_map(parse_pair_tuple).collect());
+    Some(ParsedLangConfig {
+        line_comment,
+        block_comment,
+        brackets,
+        auto_closing_pairs,
+        surrounding_pairs,
+        auto_close_before: cfg.auto_close_before,
+    })
 }
 
 /// Languages whose line comments do not start with `//` (so `//` must not be highlighted as a comment).
@@ -280,6 +400,11 @@ impl SyntaxRegistry {
             ("powershell", "PowerShell", &[".ps1", ".psm1", ".psd1"][..], "#"),
         ];
         for (id, name, exts, comment) in builtins {
+            let mut auto_closing_pairs = LanguageInfo::default_auto_closing_pairs();
+            // Rust uses `'` for lifetimes (`'a`), so single quotes do not auto-close (matches VS Code's rust/language-configuration.json).
+            if id == "rust" {
+                auto_closing_pairs.retain(|p| p.open != "'");
+            }
             let info = LanguageInfo {
                 id: id.into(),
                 name: name.into(),
@@ -288,6 +413,10 @@ impl SyntaxRegistry {
                 block_comment: None,
                 grammar_path: None,
                 scope_name: None,
+                brackets: LanguageInfo::default_brackets(),
+                auto_closing_pairs,
+                surrounding_pairs: LanguageInfo::default_surrounding_pairs(),
+                auto_close_before: None,
             };
             for ext in exts {
                 self.by_ext.insert((*ext).to_owned(), info.clone());
@@ -340,7 +469,7 @@ impl SyntaxRegistry {
                 }
             }
 
-            for (l, (line_comment, block_comment)) in languages {
+            for (l, cfg) in languages {
                 let Some(id) = l.id else { continue };
                 let (gpath, scope_name) = match grammar_for_lang.get(&id).cloned() {
                     Some((p, s)) => (Some(p), s),
@@ -351,11 +480,23 @@ impl SyntaxRegistry {
                         existing.grammar_path = gpath.clone();
                         existing.scope_name = scope_name.clone();
                     }
-                    if let Some(lc) = line_comment {
+                    if let Some(lc) = cfg.line_comment {
                         existing.line_comment = lc;
                     }
-                    if block_comment.is_some() {
-                        existing.block_comment = block_comment;
+                    if cfg.block_comment.is_some() {
+                        existing.block_comment = cfg.block_comment;
+                    }
+                    if let Some(b) = cfg.brackets {
+                        existing.brackets = b;
+                    }
+                    if let Some(ac) = cfg.auto_closing_pairs {
+                        existing.auto_closing_pairs = ac;
+                    }
+                    if let Some(sp) = cfg.surrounding_pairs {
+                        existing.surrounding_pairs = sp;
+                    }
+                    if cfg.auto_close_before.is_some() {
+                        existing.auto_close_before = cfg.auto_close_before;
                     }
                     for ext in &l.extensions {
                         let ext = ext.to_ascii_lowercase();
@@ -365,14 +506,28 @@ impl SyntaxRegistry {
                     }
                 } else {
                     let display = l.aliases.first().cloned().unwrap_or_else(|| id.clone());
+                    let brackets = cfg.brackets.unwrap_or_else(LanguageInfo::default_brackets);
+                    let auto_closing_pairs = cfg.auto_closing_pairs.unwrap_or_else(|| {
+                        brackets
+                            .iter()
+                            .map(|(o, c)| AutoClosingPair { open: o.clone(), close: c.clone(), not_in: Vec::new() })
+                            .collect()
+                    });
+                    let surrounding_pairs = cfg.surrounding_pairs.unwrap_or_else(|| {
+                        auto_closing_pairs.iter().map(|p| (p.open.clone(), p.close.clone())).collect()
+                    });
                     let info = LanguageInfo {
                         id: id.clone(),
                         name: display,
                         extensions: l.extensions.iter().map(|e| e.to_ascii_lowercase()).collect(),
-                        line_comment: line_comment.unwrap_or_default(),
-                        block_comment,
+                        line_comment: cfg.line_comment.unwrap_or_default(),
+                        block_comment: cfg.block_comment,
                         grammar_path: gpath,
                         scope_name,
+                        brackets,
+                        auto_closing_pairs,
+                        surrounding_pairs,
+                        auto_close_before: cfg.auto_close_before,
                     };
                     self.by_id.insert(id, info);
                 }
@@ -400,6 +555,11 @@ impl SyntaxRegistry {
         v
     }
 
+    /// Resolves a language by its VS Code language ID (e.g. `"rust"`, `"typescript"`), falling back to Plain Text.
+    pub fn language_by_id(&self, id: &str) -> LanguageInfo {
+        self.by_id.get(id).cloned().unwrap_or_else(|| self.detect_language("untitled.txt"))
+    }
+
     pub fn detect_language(&self, path: impl AsRef<Path>) -> LanguageInfo {
         let ext = path
             .as_ref()
@@ -415,6 +575,10 @@ impl SyntaxRegistry {
             block_comment: None,
             grammar_path: None,
             scope_name: None,
+            brackets: LanguageInfo::default_brackets(),
+            auto_closing_pairs: LanguageInfo::default_auto_closing_pairs(),
+            surrounding_pairs: LanguageInfo::default_surrounding_pairs(),
+            auto_close_before: None,
         })
     }
 }

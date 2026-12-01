@@ -15,13 +15,9 @@ use crate::{ActivityView, InputFocus, PanelTab, QuickInputMode, SabiWorkbench, c
 
 const REPOSITORY: &str = "https://github.com/RaymonDev/sabicode";
 
-/// Height of the breadcrumbs bar, which grows to hold the find widget.
-pub(crate) fn find_bar_height(tab: &EditorTab) -> f32 {
-    match (tab.find_open, tab.replace_open) {
-        (false, _) => vscode_layout::BREADCRUMBS_HEIGHT_PX,
-        (true, false) => 34.0,
-        (true, true) => 62.0,
-    }
+/// Height of the breadcrumbs bar (the find widget floats over the top-right of the editor canvas).
+pub(crate) fn find_bar_height(_tab: &EditorTab) -> f32 {
+    vscode_layout::BREADCRUMBS_HEIGHT_PX
 }
 
 impl SabiWorkbench {
@@ -29,6 +25,18 @@ impl SabiWorkbench {
     pub(crate) fn menu_command(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         match id {
             // Lines and cursors
+            "cursorWordLeft" => self.with_text_editor(|t| t.move_word_left(false)),
+            "cursorWordRight" => self.with_text_editor(|t| t.move_word_right(false)),
+            "cursorWordLeftSelect" => self.with_text_editor(|t| t.move_word_left(true)),
+            "cursorWordRightSelect" => self.with_text_editor(|t| t.move_word_right(true)),
+            "deleteWordLeft" => self.with_text_editor(EditorTab::delete_word_left),
+            "deleteWordRight" => self.with_text_editor(EditorTab::delete_word_right),
+            "editor.action.indentLines" => self.with_text_editor(EditorTab::indent_lines),
+            "editor.action.outdentLines" | "outdent" => self.with_text_editor(EditorTab::outdent_lines),
+            "editor.action.deleteLines" => self.with_text_editor(EditorTab::delete_lines),
+            "editor.action.insertLineAfter" => self.with_text_editor(EditorTab::insert_line_below),
+            "editor.action.insertLineBefore" => self.with_text_editor(EditorTab::insert_line_above),
+            "expandLineSelection" => self.with_text_editor(EditorTab::select_line),
             "editor.action.copyLinesUpAction" => self.with_text_editor(|t| t.copy_lines(false)),
             "editor.action.copyLinesDownAction" => self.with_text_editor(|t| t.copy_lines(true)),
             "editor.action.moveLinesUpAction" => self.with_text_editor(|t| t.move_lines(false)),
@@ -44,15 +52,68 @@ impl SabiWorkbench {
             // Find and replace
             "editor.action.startFindReplaceAction" => {
                 let mut focus = None;
+                let mut find_q = String::new();
+                let mut rep_q = String::new();
                 self.with_text_editor(|t| {
                     t.seed_find_from_selection();
                     t.find_open = true;
                     t.replace_open = true;
+                    find_q = t.find_query.clone();
+                    rep_q = t.replace_text.clone();
                     focus = Some(if t.find_query.is_empty() { InputFocus::EditorFind } else { InputFocus::EditorReplace });
                 });
                 if let Some(focus) = focus {
                     self.input_focus = focus;
+                    if focus == InputFocus::EditorFind {
+                        self.input_cursors.select_all(InputFocus::EditorFind, &find_q);
+                    } else {
+                        self.input_cursors.select_all(InputFocus::EditorReplace, &rep_q);
+                    }
                 }
+            }
+            "toggleFindCaseSensitive" => {
+                self.with_text_editor(|t| {
+                    t.find_options.match_case = !t.find_options.match_case;
+                    t.find_select_nearest();
+                });
+            }
+            "toggleFindWholeWord" => {
+                self.with_text_editor(|t| {
+                    t.find_options.whole_word = !t.find_options.whole_word;
+                    t.find_select_nearest();
+                });
+            }
+            "toggleFindRegex" => {
+                self.with_text_editor(|t| {
+                    t.find_options.is_regex = !t.find_options.is_regex;
+                    t.find_select_nearest();
+                });
+            }
+            "toggleFindInSelection" => {
+                self.with_text_editor(|t| {
+                    t.toggle_find_in_selection();
+                    t.find_select_nearest();
+                });
+            }
+            "togglePreserveCase" => {
+                self.with_text_editor(|t| {
+                    t.find_options.preserve_case = !t.find_options.preserve_case;
+                });
+            }
+            "toggleSearchCaseSensitive" => {
+                self.search_pattern.is_case_sensitive = !self.search_pattern.is_case_sensitive;
+                self.run_workspace_search(cx);
+            }
+            "toggleSearchWholeWord" => {
+                self.search_pattern.is_word_match = !self.search_pattern.is_word_match;
+                self.run_workspace_search(cx);
+            }
+            "toggleSearchRegex" => {
+                self.search_pattern.is_reg_exp = !self.search_pattern.is_reg_exp;
+                self.run_workspace_search(cx);
+            }
+            "toggleSearchPreserveCase" => {
+                self.search_pattern.preserve_case = !self.search_pattern.preserve_case;
             }
             "editor.action.previousMatchFindAction" => {
                 self.with_text_editor(|t| {
@@ -80,12 +141,15 @@ impl SabiWorkbench {
             "workbench.action.gotoLine" => self.open_quick_input_with(":"),
             "workbench.action.showAllSymbols" => self.open_quick_input_with("#"),
             "editor.action.marker.prevInFiles" => self.goto_problem(false),
+            "workbench.action.files.compareActiveFileWithSaved" => self.compare_active_file_with_saved(),
             "workbench.action.editor.nextChange" | "workbench.action.editor.previousChange" => {
                 let forward = id == "workbench.action.editor.nextChange";
-                let mut found = false;
-                self.with_text_editor(|t| found = t.go_to_change(forward));
-                if !found {
-                    self.status_message = "No changes in this file.".into();
+                if !self.diff_navigate(forward) {
+                    let mut found = false;
+                    self.with_text_editor(|t| found = t.go_to_change(forward));
+                    if !found {
+                        self.status_message = "No changes in this file.".into();
+                    }
                 }
             }
             // Views
@@ -174,9 +238,12 @@ impl SabiWorkbench {
         true
     }
 
-    /// Runs `f` on the active text editor (not on a webview).
+    /// Runs `f` on the active editable text editor (not on a webview or read-only staged diff).
     fn with_text_editor(&mut self, f: impl FnOnce(&mut EditorTab)) {
-        if let Some(tab) = self.active_tab_mut().filter(|t| t.webview.is_none()) {
+        if let Some(tab) = self
+            .active_tab_mut()
+            .filter(|t| t.webview.is_none() && !t.diff.as_ref().is_some_and(|d| d.modified_readonly))
+        {
             f(tab);
         }
     }
@@ -216,7 +283,9 @@ impl SabiWorkbench {
         // Keep an open settings.json editor in sync.
         for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
             if tab.file_path.as_deref() == Some(path.as_path()) && !tab.buffer.is_dirty() {
-                tab.buffer = sabicode_buffer::TextBuffer::from_text(&updated);
+                tab.buffer.replace_all_text(&updated);
+                tab.disk_stamp = sabicode_editor::read_disk_stamp(&path);
+                tab.clamp_cursors();
             }
         }
         let _ = self.config.load_jsonc(ConfigTarget::User, &updated);
@@ -234,8 +303,10 @@ impl SabiWorkbench {
         }
     }
 
-    /// Moves the second group's editors into the first. A file open in both keeps the editor with unsaved
-    /// changes (both, if both have them).
+    /// Moves the second group's editors into the first. A file open in both keeps one editor: the first
+    /// group's when both views share a buffer or the moved one has no unsaved changes, else the one with
+    /// unsaved changes (both, if both have them). A diff and a plain editor of the same file are different
+    /// editors.
     fn join_editor_groups(&mut self) {
         if !self.split_editor_active {
             return;
@@ -246,9 +317,11 @@ impl SabiWorkbench {
             if Some(tab.id) == active {
                 active_path = Some((tab.id, tab.file_path.clone()));
             }
-            let same = self.tabs.iter_mut().find(|t| tab.file_path.is_some() && t.file_path == tab.file_path);
+            let same = self.tabs.iter_mut().find(|t| {
+                tab.file_path.is_some() && t.file_path == tab.file_path && t.diff.is_some() == tab.diff.is_some() && t.title == tab.title
+            });
             match same {
-                Some(t) if !tab.is_dirty() => t.cursors = tab.cursors,
+                Some(t) if t.buffer.ptr_eq(&tab.buffer) || !tab.is_dirty() => t.cursors = tab.cursors,
                 Some(t) if !t.is_dirty() => *t = tab,
                 _ => self.tabs.push(tab),
             }
@@ -273,6 +346,7 @@ impl SabiWorkbench {
     fn open_quick_input_with(&mut self, query: &str) {
         self.open_quick_input(false);
         self.quick_input_query = query.to_string();
+        self.input_cursors.set_end(InputFocus::QuickInput, &self.quick_input_query);
     }
 
     /// `:line[:column]` (`parsePosition`): 0-based line and column, negative lines count from the end.
@@ -447,16 +521,46 @@ impl SabiWorkbench {
     }
 
     // ----------------------------------------------------------------------------------------------
-    // Focused text field (Edit > Paste, Ctrl+V)
+    // Focused text field (Copy, Cut, Paste, Select All)
     // ----------------------------------------------------------------------------------------------
 
-    fn focused_input_mut(&mut self) -> Option<&mut String> {
+    pub(crate) fn active_text_input_focus(&self) -> Option<InputFocus> {
         if self.quick_input_open {
-            return Some(&mut self.quick_input_query);
+            return Some(InputFocus::QuickInput);
         }
         match self.input_focus {
+            InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
+            other => Some(other),
+        }
+    }
+
+    fn focused_input_ref(&self, focus: InputFocus) -> Option<&str> {
+        match focus {
+            InputFocus::QuickInput => Some(self.quick_input_query.as_str()),
+            InputFocus::SearchQuery => Some(self.search_pattern.pattern.as_str()),
+            InputFocus::SearchReplace => Some(self.search_replace_text.as_str()),
+            InputFocus::SearchInclude => Some(self.search_include.as_str()),
+            InputFocus::SearchExclude => Some(self.search_exclude.as_str()),
+            InputFocus::EditorFind => self.active_tab().map(|t| t.find_query.as_str()),
+            InputFocus::EditorReplace => self.active_tab().map(|t| t.replace_text.as_str()),
+            InputFocus::ScmCommitMessage => Some(self.git_commit_message.as_str()),
+            InputFocus::ExtensionsSearch => Some(self.ext.query.as_str()),
+            InputFocus::DebugConsole => Some(self.dbg.console_input.as_str()),
+            InputFocus::DebugWatch => Some(self.dbg.watch_input.as_str()),
+            InputFocus::ExplorerInput => self.explorer.edit.as_ref().map(|e| e.text.as_str()),
+            InputFocus::SettingsSearch => Some(self.settings_ui.query.as_str()),
+            InputFocus::SettingsValue => self.settings_ui.editing.as_ref().map(|(_, t)| t.as_str()),
+            InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
+        }
+    }
+
+    fn focused_input_mut(&mut self, focus: InputFocus) -> Option<&mut String> {
+        match focus {
+            InputFocus::QuickInput => Some(&mut self.quick_input_query),
             InputFocus::SearchQuery => Some(&mut self.search_pattern.pattern),
             InputFocus::SearchReplace => Some(&mut self.search_replace_text),
+            InputFocus::SearchInclude => Some(&mut self.search_include),
+            InputFocus::SearchExclude => Some(&mut self.search_exclude),
             InputFocus::EditorFind => self.active_tab_mut().map(|t| &mut t.find_query),
             InputFocus::EditorReplace => self.active_tab_mut().map(|t| &mut t.replace_text),
             InputFocus::ScmCommitMessage => Some(&mut self.git_commit_message),
@@ -466,8 +570,61 @@ impl SabiWorkbench {
             InputFocus::ExplorerInput => self.explorer.edit.as_mut().map(|e| &mut e.text),
             InputFocus::SettingsSearch => Some(&mut self.settings_ui.query),
             InputFocus::SettingsValue => self.settings_ui.editing.as_mut().map(|(_, t)| t),
-            InputFocus::Editor | InputFocus::QuickInput | InputFocus::Terminal | InputFocus::Explorer => None,
+            InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
         }
+    }
+
+    fn after_focused_input_changed(&mut self, focus: InputFocus, cx: &mut Context<Self>) {
+        match focus {
+            InputFocus::QuickInput => {
+                self.quick_input_selected_idx = 0;
+            }
+            InputFocus::SearchQuery | InputFocus::SearchInclude | InputFocus::SearchExclude => {
+                self.run_workspace_search(cx);
+            }
+            InputFocus::EditorFind => self.with_text_editor(|t| {
+                t.find_select_nearest();
+            }),
+            InputFocus::ExtensionsSearch => self.ext_search(false, cx),
+            InputFocus::ExplorerInput => {
+                if let Some(e) = self.explorer.edit.as_mut() {
+                    e.selection = None;
+                    e.error = None;
+                }
+            }
+            InputFocus::SettingsSearch => self.settings_ui.scroll.scroll_to_item(0),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn select_all_in_focused_input(&mut self) -> bool {
+        let Some(focus) = self.active_text_input_focus() else { return false };
+        let Some(text) = self.focused_input_ref(focus).map(str::to_owned) else { return false };
+        self.input_cursors.select_all(focus, &text);
+        if focus == InputFocus::ExplorerInput
+            && let Some(e) = self.explorer.edit.as_mut()
+        {
+            e.selection = None;
+        }
+        true
+    }
+
+    pub(crate) fn copy_from_focused_input(&self) -> Option<String> {
+        let focus = self.active_text_input_focus()?;
+        let text = self.focused_input_ref(focus)?;
+        let cur = self.input_cursors.get(focus, text);
+        crate::text_input::copy_selection(text, cur)
+    }
+
+    pub(crate) fn cut_from_focused_input(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let focus = self.active_text_input_focus()?;
+        let text_len_snap = self.focused_input_ref(focus)?.to_owned();
+        let mut cur = self.input_cursors.get(focus, &text_len_snap);
+        let input = self.focused_input_mut(focus)?;
+        let removed = crate::text_input::cut_selection(input, &mut cur)?;
+        self.input_cursors.set(focus, cur);
+        self.after_focused_input_changed(focus, cx);
+        Some(removed)
     }
 
     /// Pastes into the terminal or the text field with the focus; false = the editor has it.
@@ -478,25 +635,21 @@ impl SabiWorkbench {
             }
             return true;
         }
-        let replace_selected = std::mem::take(&mut self.quick_input_select_all);
-        let Some(input) = self.focused_input_mut() else { return false };
-        if replace_selected {
-            input.clear();
-        }
-        // The fields are single-line.
-        input.push_str(&text.lines().collect::<Vec<_>>().join(" "));
-        if self.quick_input_open {
-            self.quick_input_selected_idx = 0;
-            return true;
-        }
-        match self.input_focus {
-            InputFocus::SearchQuery => self.run_workspace_search(),
-            InputFocus::EditorFind => self.with_text_editor(|t| {
-                t.find_next();
-            }),
-            InputFocus::ExtensionsSearch => self.ext_search(false, cx),
-            _ => {}
-        }
+        let Some(focus) = self.active_text_input_focus() else { return false };
+        let snap = match self.focused_input_ref(focus) {
+            Some(s) => s.to_owned(),
+            None => return false,
+        };
+        let mut cur = if std::mem::take(&mut self.quick_input_select_all) && focus == InputFocus::QuickInput {
+            crate::text_input::TextCursor::select_all(&snap)
+        } else {
+            self.input_cursors.get(focus, &snap)
+        };
+        let multiline = focus == InputFocus::ScmCommitMessage;
+        let Some(input) = self.focused_input_mut(focus) else { return false };
+        crate::text_input::insert_paste(input, &mut cur, text, multiline);
+        self.input_cursors.set(focus, cur);
+        self.after_focused_input_changed(focus, cx);
         true
     }
 
@@ -539,102 +692,256 @@ impl SabiWorkbench {
     }
 
     // ----------------------------------------------------------------------------------------------
-    // Find widget
+    // Floating In-Editor Find & Replace widget (`findWidget.css`)
     // ----------------------------------------------------------------------------------------------
 
-    /// In-editor find widget (`findWidget.css`), with the replace row when it is expanded.
+    /// Floating top-right in-editor find widget with Match Case, Whole Word, Regex, Find in Selection,
+    /// Preserve Case, live match counter (`"3 of 14"` / `"No results"`), and regex error validation.
     pub(crate) fn render_find_widget(&self, group_idx: usize, tab: &EditorTab, cx: &mut Context<Self>) -> gpui::Div {
         let focused_group = self.focused_group == group_idx;
-        let input = |text: &str, placeholder: &'static str, focus: InputFocus, cx: &mut Context<Self>| {
-            let focused = focused_group && self.input_focus == focus;
-            div()
-                .w(px(180.0))
-                .h(px(22.0))
-                .px(px(6.0))
-                .bg(tc(0x313131))
-                .border_1()
-                .border_color(if focused { self.c("focusBorder", 0x0078D4) } else { tc(0x3C3C3C) })
-                .rounded(px(2.0))
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.focused_group = group_idx;
-                        this.input_focus = focus;
-                        cx.notify();
-                    }),
-                )
-                .child(if text.is_empty() {
-                    div().text_color(tc(0x868686)).child(placeholder)
-                } else {
-                    div().child(SharedString::from(text.to_string()))
-                })
-        };
-        let button = |icon: &'static str, id: &'static str, cx: &mut Context<Self>| {
+        let opts = tab.find_options;
+        let (cur_match, total_matches, regex_err) = tab.find_status();
+        let has_error = regex_err.is_some();
+        let widget_bg = self.c("editorWidget.background", 0x202020);
+        let widget_border = self.c("editorWidget.border", 0x454545);
+        let widget_fg = self.c("editorWidget.foreground", 0xCCCCCC);
+        let input_bg = self.c("input.background", 0x313131);
+        let input_border = self.c("input.border", 0x3C3C3C);
+        let focus_border = self.c("focusBorder", 0x0078D4);
+        let error_border = self.c("inputValidation.errorBorder", 0xBE1100);
+        let error_bg = self.c("inputValidation.errorBackground", 0x5A1D1D);
+        let error_fg = self.c("inputValidation.errorForeground", 0xF48771);
+        let opt_active_bg = self.c("inputOption.activeBackground", 0x2489DB);
+        let opt_active_border = self.c("inputOption.activeBorder", 0x2488DB);
+        let opt_active_fg = self.c("inputOption.activeForeground", 0xFFFFFF);
+        let muted_fg = self.c("descriptionForeground", 0x9D9D9D);
+
+        let toggle_btn = |icon: &'static str, active: bool, cmd: &'static str, cx: &mut Context<Self>| {
             div()
                 .w(px(20.0))
                 .h(px(20.0))
+                .rounded(px(2.0))
+                .border_1()
+                .border_color(if active { opt_active_border } else { tca(0x00000000) })
+                .bg(if active { opt_active_bg } else { tca(0x00000000) })
+                .text_color(if active { opt_active_fg } else { widget_fg })
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(if active { opt_active_bg } else { tca(0xFFFFFF18) }).cursor_pointer())
+                .child(codicon(icon, 14.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.focused_group = group_idx;
+                        this.execute_command(cmd, None, cx);
+                        cx.notify();
+                    }),
+                )
+        };
+
+        let action_btn = |icon: &'static str, cmd: &'static str, cx: &mut Context<Self>| {
+            div()
+                .w(px(22.0))
+                .h(px(22.0))
                 .rounded(px(2.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
                 .child(codicon(icon, 14.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.focused_group = group_idx;
-                        this.execute_command(id, None, cx);
+                        this.execute_command(cmd, None, cx);
                         cx.notify();
                     }),
                 )
         };
-        let row = || div().h(px(26.0)).flex().flex_row().items_center().gap(px(4.0));
+
+        let find_focused = focused_group && self.input_focus == InputFocus::EditorFind;
+        let replace_focused = focused_group && self.input_focus == InputFocus::EditorReplace;
+        let match_label = if tab.find_query.is_empty() {
+            String::new()
+        } else if has_error {
+            "Error".to_string()
+        } else if total_matches == 0 {
+            "No results".to_string()
+        } else if let Some(cur) = cur_match {
+            format!("{cur} of {total_matches}")
+        } else {
+            format!("? of {total_matches}")
+        };
+        let no_results = !tab.find_query.is_empty() && (total_matches == 0 || has_error);
         let expanded = tab.replace_open;
-        div()
-            .mt(px(3.0))
+
+        let find_box = div()
+            .w(px(230.0))
+            .h(px(24.0))
             .px(px(6.0))
-            .bg(tc(0x202020))
+            .bg(input_bg)
             .border_1()
-            .border_color(tc(0x454545))
+            .border_color(if has_error {
+                error_border
+            } else if find_focused {
+                focus_border
+            } else {
+                input_border
+            })
+            .rounded(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.focused_group = group_idx;
+                    this.input_focus = InputFocus::EditorFind;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .text_size(px(13.0))
+                    .child(self.render_text_input(InputFocus::EditorFind, &tab.find_query, "Find", find_focused)),
+            )
+            .child(toggle_btn(codicons::CASE_SENSITIVE, opts.match_case, "toggleFindCaseSensitive", cx))
+            .child(toggle_btn(codicons::WHOLE_WORD, opts.whole_word, "toggleFindWholeWord", cx))
+            .child(toggle_btn(codicons::REGEX, opts.is_regex, "toggleFindRegex", cx));
+
+        let replace_box = div()
+            .w(px(230.0))
+            .h(px(24.0))
+            .px(px(6.0))
+            .bg(input_bg)
+            .border_1()
+            .border_color(if replace_focused { focus_border } else { input_border })
+            .rounded(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.focused_group = group_idx;
+                    this.input_focus = InputFocus::EditorReplace;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .text_size(px(13.0))
+                    .child(self.render_text_input(InputFocus::EditorReplace, &tab.replace_text, "Replace", replace_focused)),
+            )
+            .child(toggle_btn(codicons::PRESERVE_CASE, opts.preserve_case, "togglePreserveCase", cx));
+
+        div()
+            .absolute()
+            .top(px(0.0))
+            .right(px(24.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .bg(widget_bg)
+            .border_1()
+            .border_color(widget_border)
             .rounded(px(4.0))
-            .text_color(tc(0xCCCCCC))
+            .font_family(crate::UI_FONT)
+            .text_color(widget_fg)
+            .text_size(px(12.0))
             .flex()
             .flex_col()
+            .gap(px(4.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                row()
+                div()
+                    .h(px(24.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
                     .child(
                         div()
                             .w(px(18.0))
-                            .h(px(20.0))
+                            .h(px(22.0))
                             .rounded(px(2.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .hover(|s| s.bg(tca(0xFFFFFF18)).cursor_pointer())
                             .child(codicon(if expanded { codicons::CHEVRON_DOWN } else { codicons::CHEVRON_RIGHT }, 14.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.focused_group = group_idx;
                                     this.with_text_editor(|t| t.replace_open = !expanded);
                                     cx.notify();
                                 }),
                             ),
                     )
-                    .child(input(&tab.find_query, "Find", InputFocus::EditorFind, cx))
-                    .child(button(codicons::ARROW_LEFT, "editor.action.previousMatchFindAction", cx))
-                    .child(button(codicons::ARROW_RIGHT, "editor.action.nextMatchFindAction", cx))
-                    .child(button(codicons::CLOSE, "closeFindWidget", cx)),
+                    .child(find_box)
+                    .child(
+                        div()
+                            .min_w(px(64.0))
+                            .px(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(if no_results { error_fg } else { muted_fg })
+                            .whitespace_nowrap()
+                            .child(SharedString::from(match_label)),
+                    )
+                    .child(action_btn(codicons::ARROW_UP, "editor.action.previousMatchFindAction", cx))
+                    .child(action_btn(codicons::ARROW_DOWN, "editor.action.nextMatchFindAction", cx))
+                    .child(toggle_btn(codicons::LIST_SELECTION, opts.find_in_selection, "toggleFindInSelection", cx))
+                    .child(action_btn(codicons::CLOSE, "closeFindWidget", cx)),
             )
             .children(expanded.then(|| {
-                row()
+                div()
+                    .h(px(24.0))
                     .pl(px(22.0))
-                    .child(input(&tab.replace_text, "Replace", InputFocus::EditorReplace, cx))
-                    .child(button(codicons::REPLACE, "editor.action.replaceOne", cx))
-                    .child(button(codicons::REPLACE_ALL, "editor.action.replaceAll", cx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(replace_box)
+                    .child(action_btn(codicons::REPLACE, "editor.action.replaceOne", cx))
+                    .child(action_btn(codicons::REPLACE_ALL, "editor.action.replaceAll", cx))
+            }))
+            .children(regex_err.map(|err| {
+                let first_line = err.lines().next().unwrap_or("Invalid regular expression").to_string();
+                div()
+                    .ml(px(22.0))
+                    .max_w(px(340.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(2.0))
+                    .bg(error_bg)
+                    .border_1()
+                    .border_color(error_border)
+                    .text_color(error_fg)
+                    .text_size(px(11.0))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(SharedString::from(first_line))
             }))
     }
 }

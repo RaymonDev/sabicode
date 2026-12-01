@@ -47,6 +47,7 @@ impl ConfigurationService {
         defaults.insert("workbench.sideBar.location".into(), json!("left"));
         defaults.insert("files.encoding".into(), json!("utf8"));
         defaults.insert("files.autoSave".into(), json!("off"));
+        defaults.insert("files.hotExit".into(), json!("onExit"));
         defaults.insert("extensions.gallery.provider".into(), json!("both"));
 
         Self {

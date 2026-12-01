@@ -67,25 +67,30 @@ fresh, empty profiles for both.
 
 ## Features
 
-**Editor.** Rope-based buffer with multi-cursor editing (`Ctrl+D`, cursors above and below, all
-occurrences), find and replace (`Ctrl+F`, `Ctrl+H`), move and copy lines, line and block comments,
-auto-indent, folding, Go to Line, Bracket and Change, Go Back and Go Forward, word wrap (`Alt+Z`),
-horizontal scrolling, the font size and zoom (`Ctrl+=`, `Ctrl+-`), split editor groups, breadcrumbs, quick
-diff in the gutter and a minimap colored like the code. TextMate highlighting for every language VS Code
-ships a grammar for, plus semantic highlighting from language servers.
+**Editor.** Rope-based buffer with multi-cursor editing (`Ctrl+D`, cursors above and below, `Alt+Click`,
+all occurrences), find and replace with regular expressions, case preservation and find in selection
+(`Ctrl+F`, `Ctrl+H`), auto-closing and surrounding brackets and quotes, bracket matching, indent guides,
+word moves, line operations, line and block comments, auto-indent, folding, Go to Line, Bracket and Change,
+Go Back and Go Forward, word wrap (`Alt+Z`), horizontal scrolling, the font size and zoom (`Ctrl+=`,
+`Ctrl+-`), split editor groups that share the file, breadcrumbs, quick diff in the gutter, a minimap colored
+like the code, and dead keys, AltGr and input methods. A diff editor, side by side or inline, compares with
+Git or with the file on disk and reverts or stages single changes. TextMate highlighting for every language
+VS Code ships a grammar for, plus semantic highlighting from language servers.
 
 **Files and windows.** New, open and save files and folders through the system dialogs, Open Recent
-(`Ctrl+R`), Auto Save, several windows, and a confirmation before anything with unsaved changes closes.
+(`Ctrl+R`), Auto Save, several windows, and unsaved editors kept when the window closes (Hot Exit). A file
+changed on disk under unsaved edits shows a notice with Overwrite, Compare and Revert.
 The Explorer creates, renames and deletes files and folders (to the system trash). Each folder reopens
 with the editors it had, SabiCode starts in the folder you used last, and files opened from the file
 manager go to the window that is already open.
 
 **Workbench.** The full menu bar (File to Help, with keyboard navigation and mnemonics), right-click menus
 in the editor, the Explorer and the tabs, Explorer with Seti file icons, Quick Open (`Ctrl+P`), the Command
-Palette (`Ctrl+Shift+P`), Go to Symbol in the editor and the workspace, workspace search and replace, the
-Problems and Output panels, the Outline, color theme picker, the Settings editor (`Ctrl+,`) with the
-settings of your extensions, VS Code's keybindings, `settings.json` and `keybindings.json`, and a notice
-when a newer build is out.
+Palette (`Ctrl+Shift+P`), Go to Symbol in the editor and the workspace, workspace search and replace with
+include and exclude patterns, a resizable sidebar, panel and editor groups, the Problems and Output
+panels, the Outline, color theme picker, the Settings editor (`Ctrl+,`) with the settings of your
+extensions, VS Code's keybindings, `settings.json` and `keybindings.json`, and a notice when a newer build
+is out.
 
 **Language intelligence.** A native LSP client: completion, hover, signature help, go to definition,
 type definition, implementation and declaration, references, rename, code actions with the lightbulb,

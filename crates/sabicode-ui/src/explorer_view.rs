@@ -619,10 +619,7 @@ impl SabiWorkbench {
                             div().bg(self.c("editor.selectionBackground", 0x264F78)).child(SharedString::from(edit.text[r.clone()].to_string())),
                             div().child(SharedString::from(edit.text[r.end..].to_string())),
                         ],
-                        None => vec![
-                            div().child(SharedString::from(edit.text.clone())),
-                            div().w(px(1.0)).h(px(14.0)).bg(self.c("editorCursor.foreground", 0xAEAFAD)),
-                        ],
+                        None => vec![self.render_text_input(InputFocus::ExplorerInput, &edit.text, "", focused)],
                     }),
             )
             // Not a click elsewhere: the input stays open (see `explorer_blur`).

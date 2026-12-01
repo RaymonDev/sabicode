@@ -99,7 +99,7 @@ pub(crate) struct SettingsEditorState {
     pub editing: Option<(String, String)>,
     /// The select box open (`group|key`: a setting can be listed twice), and the option under the mouse.
     dropdown: Option<(String, Option<usize>)>,
-    scroll: ScrollHandle,
+    pub(crate) scroll: ScrollHandle,
 }
 
 impl SettingsEditorState {
@@ -186,6 +186,7 @@ fn builtin_settings(themes: &[String]) -> Vec<SettingDef> {
             "Enables the inlay hints in the editor.",
         ),
         def("editor.codeLens", Control::Bool, json!(true), "Controls whether the editor shows CodeLens."),
+        def("editor.minimap.enabled", Control::Bool, json!(true), "Controls whether the minimap is shown."),
         def("workbench.colorTheme", Control::Enum(themes), json!(sabicode_theme::DEFAULT_COLOR_THEME), "Specifies the color theme used in the workbench."),
         def("workbench.statusBar.visible", Control::Bool, json!(true), "Controls the visibility of the status bar at the bottom of the workbench."),
         def(
@@ -204,6 +205,16 @@ fn builtin_settings(themes: &[String]) -> Vec<SettingDef> {
             Control::Number { integer: true, min: Some(0.0), max: None },
             json!(1000),
             "Controls the delay in milliseconds after which an editor with unsaved changes is saved automatically. Only applies when `#files.autoSave#` is set to `afterDelay`.",
+        ),
+        def(
+            "files.hotExit",
+            enum_of(&[
+                ("off", "Disable hot exit. A prompt will show when attempting to close a window with editors that have unsaved changes."),
+                ("onExit", "Hot exit will be triggered when the last window is closed or when the workbench exits."),
+                ("onExitAndWindowClose", "Hot exit will be triggered when the last window is closed and also for any window with a folder opened regardless of whether it is the last window."),
+            ]),
+            json!("onExit"),
+            "Controls whether unsaved files are remembered between sessions, allowing the save prompt when exiting the editor to be skipped.",
         ),
         def(
             "window.zoomLevel",
@@ -783,7 +794,9 @@ impl SabiWorkbench {
         // Keep an open settings.json editor in sync.
         for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
             if tab.file_path.as_deref() == Some(path.as_path()) && !tab.buffer.is_dirty() {
-                tab.buffer = sabicode_buffer::TextBuffer::from_text(&updated);
+                tab.buffer.replace_all_text(&updated);
+                tab.disk_stamp = sabicode_editor::read_disk_stamp(&path);
+                tab.clamp_cursors();
             }
         }
         let _ = self.config.load_jsonc(target, &updated);
@@ -814,49 +827,9 @@ impl SabiWorkbench {
         }
     }
 
-    /// Keys typed into the search box or into a setting's input.
-    pub(crate) fn settings_key(&mut self, key: &str, typed: Option<&str>) {
-        match self.input_focus {
-            InputFocus::SettingsSearch => {
-                match key {
-                    "backspace" => {
-                        self.settings_ui.query.pop();
-                    }
-                    "escape" => self.settings_ui.query.clear(),
-                    "enter" => {}
-                    _ => match typed {
-                        Some(ch) => self.settings_ui.query.push_str(ch),
-                        None => return,
-                    },
-                }
-                self.settings_ui.scroll.scroll_to_item(0);
-            }
-            InputFocus::SettingsValue => match key {
-                "enter" | "tab" => {
-                    self.settings_commit_edit();
-                    self.input_focus = InputFocus::SettingsSearch;
-                }
-                "escape" => {
-                    self.settings_ui.editing = None;
-                    self.input_focus = InputFocus::SettingsSearch;
-                }
-                "backspace" => {
-                    if let Some((_, text)) = self.settings_ui.editing.as_mut() {
-                        text.pop();
-                    }
-                }
-                _ => {
-                    if let (Some(ch), Some((_, text))) = (typed, self.settings_ui.editing.as_mut()) {
-                        text.push_str(ch);
-                    }
-                }
-            },
-            _ => {}
-        }
-    }
-
     fn settings_reveal(&mut self, key: String) {
         self.settings_ui.query = key;
+        self.input_cursors.set_end(InputFocus::SettingsSearch, &self.settings_ui.query);
         self.settings_ui.scroll.scroll_to_item(0);
         self.input_focus = InputFocus::SettingsSearch;
     }
@@ -1070,12 +1043,12 @@ impl SabiWorkbench {
                                     .min_w(px(0.0))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .text_color(if query_text.is_empty() { self.c("input.placeholderForeground", 0x868686) } else { self.c("input.foreground", 0xCCCCCC) })
-                                    .child(SharedString::from(if query_text.is_empty() { "Search settings".to_string() } else { query_text.clone() }))
-                                    .children(search_focused.then(|| div().w(px(1.0)).h(px(16.0)).ml(px(1.0)).bg(tk("editorCursor.foreground", 0xAEAFAD)))),
+                                    .child(self.render_text_input(
+                                        InputFocus::SettingsSearch,
+                                        &query_text,
+                                        "Search settings",
+                                        search_focused,
+                                    )),
                             )
                             .child(div().text_size(px(12.0)).text_color(self.c("descriptionForeground", 0x9D9D9D)).child(SharedString::from(count_label)))
                             .children((!query_text.is_empty()).then(|| {
@@ -1582,14 +1555,14 @@ impl SabiWorkbench {
                     .whitespace_nowrap()
                     .text_color(self.settings_color(fg_key, "input.foreground", 0xCCCCCC))
                     .cursor_text()
-                    .child(SharedString::from(shown))
-                    .children(focused.then(|| div().w(px(1.0)).h(px(16.0)).ml(px(1.0)).bg(tk("editorCursor.foreground", 0xAEAFAD))))
+                    .child(self.render_text_input(InputFocus::SettingsValue, &shown, "", focused))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             if this.settings_ui.editing.as_ref().is_none_or(|(k, _)| k != &key) {
                                 this.settings_commit_edit();
                                 this.settings_ui.editing = Some((key.clone(), start.clone()));
+                                this.input_cursors.set_end(InputFocus::SettingsValue, &start);
                             }
                             this.settings_ui.dropdown = None;
                             this.input_focus = InputFocus::SettingsValue;
@@ -1656,7 +1629,7 @@ mod tests {
         let keys: Vec<&str> = font.settings.iter().map(|&i| model.defs[i].key.as_str()).collect();
         assert_eq!(keys, vec!["editor.fontSize"]);
         let files = editor.children.iter().find(|c| c.id == "editor/files").unwrap();
-        assert_eq!(files.settings.len(), 2);
+        assert_eq!(files.settings.len(), 3);
         assert!(editor.settings.iter().all(|&i| !model.defs[i].key.starts_with("editor.font")));
         assert!(pattern_matches("workbench.*.visible", "workbench.statusBar.visible"));
         assert!(!pattern_matches("editor.font*", "editor.formatOnSave"));

@@ -1,30 +1,40 @@
-//! The editor's minimap (`reference/vscode/src/vs/editor/browser/viewParts/minimap/minimap.ts`), drawn like
-//! VS Code's blocks mode at scale 1: one device pixel per character, three per line (a 2 px block and a
-//! 1 px gap), 8 px of gutter for the change markers. The slider shows on mouse over; a click centers the
-//! clicked line and dragging moves the slider. The lines and colors come from `EditorTab::minimap_lines`.
+//! The editor's minimap (`reference/vscode/src/vs/editor/browser/viewParts/minimap/minimap.ts`)
+//! and vertical overview scrollbar (`scrollbar.ts`).
+//! Dragging both the minimap slider and the vertical scrollbar thumb is driven from the root
+//! workbench mouse handlers so the drag never drops if the pointer leaves the narrow strip.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Rgba, canvas, div, fill, point, prelude::*, px, rgba, size};
+use gpui::{Bounds, Context, MouseButton, MouseDownEvent, Pixels, Rgba, canvas, div, fill, point, prelude::*, px, rgba, size};
 use sabicode_editor::EditorTab;
+use sabicode_lsp::DiagnosticSeverity;
 
-use crate::{SabiWorkbench, vscode_layout};
+use crate::{SabiWorkbench, editor_mouse::VSCROLLBAR_WIDTH_PX, vscode_layout};
 
 /// `MINIMAP_GUTTER_WIDTH` and the change markers in it (`GUTTER_DECORATION_WIDTH`, at x = 2), device px.
 const GUTTER_PX: f32 = 8.0;
 const DECORATION_X_PX: f32 = 2.0;
 const DECORATION_WIDTH_PX: f32 = 2.0;
 
-/// A slider drag in progress: where it started (y in the minimap, editor scroll) and how far the slider
-/// moves per scrolled line.
+/// A minimap slider drag in progress (driven globally from root `on_mouse_move`).
 #[derive(Clone, Copy, Debug)]
 pub struct MinimapDrag {
-    group: usize,
-    start_y: f32,
-    start_scroll: usize,
-    rows_per_line: f32,
-    row_px: f32,
+    pub(crate) group: usize,
+    pub(crate) origin_y: f32,
+    pub(crate) start_y: f32,
+    pub(crate) start_scroll: usize,
+    pub(crate) rows_per_line: f32,
+    pub(crate) row_px: f32,
+}
+
+/// A vertical editor scrollbar thumb drag in progress (driven globally from root `on_mouse_move`).
+#[derive(Clone, Copy, Debug)]
+pub struct VScrollDrag {
+    pub(crate) group: usize,
+    pub(crate) start_y: f32,
+    pub(crate) start_scroll: usize,
+    pub(crate) lines_per_px: f32,
 }
 
 impl SabiWorkbench {
@@ -66,6 +76,7 @@ impl SabiWorkbench {
         let added = self.theme_rgba(&["minimapGutter.addedBackground", "editorGutter.addedBackground"], 0x2EA043FF);
         let modified = self.theme_rgba(&["minimapGutter.modifiedBackground", "editorGutter.modifiedBackground"], 0x0078D4FF);
         let deleted = self.theme_rgba(&["minimapGutter.deletedBackground", "editorGutter.deletedBackground"], 0xF85149FF);
+        let find_hl = self.theme_rgba(&["minimap.findMatchHighlight", "editor.findMatchHighlightBackground"], 0xD18616CC);
         for (i, line) in lines.lines.iter().enumerate() {
             let y = i as f32 * row_px;
             if let Some(kind) = line.diff {
@@ -80,11 +91,13 @@ impl SabiWorkbench {
                 let x = gutter + start as f32 * char_px;
                 quads.push((x, y, (end - start) as f32 * char_px, block_px, rgba(color.to_u32())));
             }
+            if line.has_find_match {
+                quads.push((gutter, y, width - gutter, row_px.max(2.0), find_hl));
+            }
         }
 
         let origin_y = Rc::new(Cell::new(0.0f32));
         let paint_origin = Rc::clone(&origin_y);
-        let drag_origin = Rc::clone(&origin_y);
         let group = format!("minimap-{group_idx}");
         let dragging = self.minimap_drag.is_some_and(|d| d.group == group_idx);
         let slider = self.theme_rgba(&["minimapSlider.background"], 0x79797933);
@@ -128,7 +141,8 @@ impl SabiWorkbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    let y = f32::from(ev.position.y) - origin_y.get();
+                    let oy = origin_y.get();
+                    let y = f32::from(ev.position.y) - oy;
                     this.focused_group = group_idx;
                     let Some(tab) = this.active_tab_mut() else { return };
                     // Outside the slider: the clicked line comes to the middle of the editor first.
@@ -138,36 +152,163 @@ impl SabiWorkbench {
                     }
                     let rows_per_line = tab.minimap_layout(rows).ratio;
                     let start_scroll = tab.scroll_top_line;
-                    this.minimap_drag = Some(MinimapDrag { group: group_idx, start_y: y, start_scroll, rows_per_line, row_px });
+                    this.minimap_drag = Some(MinimapDrag {
+                        group: group_idx,
+                        origin_y: oy,
+                        start_y: y,
+                        start_scroll,
+                        rows_per_line,
+                        row_px,
+                    });
                     cx.stop_propagation();
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                let Some(drag) = this.minimap_drag.filter(|d| d.group == group_idx) else { return };
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    this.minimap_drag = None;
-                    cx.notify();
-                    return;
+    }
+
+    /// 10px vertical editor scrollbar + overview ruler ticks (diagnostics & find matches).
+    pub(crate) fn render_editor_vscrollbar(&self, group_idx: usize, tab: &EditorTab, cx: &mut Context<Self>) -> impl IntoElement {
+        let total = tab.buffer.len_lines().max(1);
+        let visible = tab.visible_line_count.max(1);
+        let max_scroll = total.saturating_sub(5);
+        let track_h = (visible as f32 * self.metrics.line_height).max(40.0);
+        let needs_scroll = total > visible;
+
+        let thumb_h = if needs_scroll {
+            ((visible as f32 / total as f32) * track_h).clamp(24.0, track_h)
+        } else {
+            0.0
+        };
+        let travel = (track_h - thumb_h).max(1.0);
+        let thumb_top = if max_scroll > 0 && needs_scroll {
+            (tab.scroll_top_line.min(max_scroll) as f32 / max_scroll as f32) * travel
+        } else {
+            0.0
+        };
+        let lines_per_px = if needs_scroll && max_scroll > 0 {
+            max_scroll as f32 / travel
+        } else {
+            0.0
+        };
+
+        // Overview ruler ticks: diagnostics + find matches.
+        let mut ticks: Vec<(f32, f32, Rgba)> = Vec::new();
+        let err_col = self.theme_rgba(&["editorOverviewRuler.errorForeground", "editorError.foreground"], 0xF14C4CCC);
+        let warn_col = self.theme_rgba(&["editorOverviewRuler.warningForeground", "editorWarning.foreground"], 0xCCA700CC);
+        let find_col = self.theme_rgba(&["editorOverviewRuler.findMatchForeground", "editor.findMatchHighlightBackground"], 0xD18616CC);
+
+        if let Some(path) = tab.file_path.as_deref() {
+            for diag in self.lsp_engine.diagnostics.iter().filter(|d| d.file_path == path) {
+                let col = match diag.severity {
+                    DiagnosticSeverity::Error => err_col,
+                    DiagnosticSeverity::Warning => warn_col,
+                    _ => continue,
+                };
+                let y = (diag.line as f32 / total as f32) * track_h;
+                ticks.push((y, 3.0, col));
+            }
+        }
+        if tab.find_open && !tab.find_query.is_empty() {
+            let (matches, _) = tab.find_matches();
+            if !matches.is_empty() {
+                // One tick per 2 px of track holding a match: a binary search per slot, so every match
+                // counts and the cost does not grow with the number of matches.
+                let rope = tab.buffer.rope();
+                let lines = rope.len_lines().max(1);
+                let slots = (track_h / 2.0).ceil().max(1.0) as usize;
+                let mut last_line = usize::MAX;
+                for slot in 0..slots {
+                    let first_line = slot * lines / slots;
+                    if first_line == last_line {
+                        continue;
+                    }
+                    last_line = first_line;
+                    let end_line = ((slot + 1) * lines / slots).max(first_line + 1);
+                    let start_char = rope.line_to_char(first_line);
+                    let end_char = if end_line >= lines { usize::MAX } else { rope.line_to_char(end_line) };
+                    let i = matches.partition_point(|r| r.start < start_char);
+                    if matches.get(i).is_some_and(|r| r.start < end_char) {
+                        ticks.push(((first_line as f32 / total as f32) * track_h, 2.0, find_col));
+                    }
                 }
-                if drag.rows_per_line <= 0.0 {
-                    return;
-                }
-                // `getDesiredScrollTopFromDelta`: the slider follows the mouse, the editor follows the slider.
-                let y = f32::from(ev.position.y) - drag_origin.get();
-                let lines = (y - drag.start_y) / drag.row_px / drag.rows_per_line;
-                let target = (drag.start_scroll as f32 + lines).round().max(0.0) as usize;
-                if let Some(tab) = this.active_tab_mut()
-                    && tab.scroll_top_line != target
-                {
-                    tab.scroll_to_line(target);
-                    cx.notify();
-                }
+            }
+        }
+
+        let origin_y = Rc::new(Cell::new(0.0f32));
+        let paint_origin = Rc::clone(&origin_y);
+        let dragging = self.vscroll_drag.is_some_and(|d| d.group == group_idx);
+        let slider = self.theme_rgba(&["scrollbarSlider.background"], 0x79797966);
+        let slider_hover = self.theme_rgba(&["scrollbarSlider.hoverBackground"], 0x646464B3);
+        let slider_active = self.theme_rgba(&["scrollbarSlider.activeBackground"], 0xBFBFBF66);
+        let border_col = self.c("editorOverviewRuler.border", 0x2B2B2B);
+
+        div()
+            .id(("vscroll", group_idx))
+            .relative()
+            .flex_shrink_0()
+            .w(px(VSCROLLBAR_WIDTH_PX))
+            .h_full()
+            .border_l_1()
+            .border_color(border_col)
+            .bg(self.c("editor.background", 0x1F1F1F))
+            .child(
+                canvas(
+                    move |bounds: Bounds<Pixels>, _, _| paint_origin.set(f32::from(bounds.origin.y)),
+                    move |bounds: Bounds<Pixels>, _, window, _| {
+                        let w = f32::from(bounds.size.width);
+                        for (y, h, color) in ticks {
+                            let origin = bounds.origin + point(px(1.0), px(y));
+                            window.paint_quad(fill(Bounds::new(origin, size(px((w - 2.0).max(2.0)), px(h))), color));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .children(needs_scroll.then(|| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .w_full()
+                    .top(px(thumb_top))
+                    .h(px(thumb_h))
+                    .bg(if dragging { slider_active } else { slider })
+                    .hover(move |s| s.bg(slider_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.focused_group = group_idx;
+                            let start_scroll = this.active_tab().map_or(0, |t| t.scroll_top_line);
+                            this.vscroll_drag = Some(VScrollDrag {
+                                group: group_idx,
+                                start_y: f32::from(ev.position.y),
+                                start_scroll,
+                                lines_per_px,
+                            });
+                            cx.notify();
+                        }),
+                    )
             }))
-            .on_mouse_up(
+            .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.minimap_drag = None;
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if !needs_scroll {
+                        return;
+                    }
+                    this.focused_group = group_idx;
+                    let y = (f32::from(ev.position.y) - origin_y.get()).clamp(0.0, track_h);
+                    let target = ((y / track_h) * total as f32).round() as usize;
+                    if let Some(tab) = this.active_tab_mut() {
+                        tab.scroll_to_line(target.saturating_sub(visible / 2));
+                        let start_scroll = tab.scroll_top_line;
+                        this.vscroll_drag = Some(VScrollDrag {
+                            group: group_idx,
+                            start_y: f32::from(ev.position.y),
+                            start_scroll,
+                            lines_per_px,
+                        });
+                    }
                     cx.notify();
                 }),
             )

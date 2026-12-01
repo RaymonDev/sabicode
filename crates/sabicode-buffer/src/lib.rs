@@ -1,11 +1,14 @@
-//! Rope-backed TextBuffer (`src/vs/editor/common/model/pieceTreeTextBuffer`)
+//! Rope-backed shared TextBuffer (`src/vs/editor/common/model/pieceTreeTextBuffer`)
 //! with UTF-8 ↔ UTF-16 position conversion (for LSP & VS Code Extension Host API),
-//! transaction undo/redo stack, line-ending preservation, and batch multi-cursor edits.
+//! transaction undo/redo stack, line-ending preservation, batch multi-cursor edits,
+//! and shared-model cloning across split editor panes & diff views.
 
+use parking_lot::RwLock;
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineEnding {
@@ -58,12 +61,13 @@ struct UndoEntry {
     forward_edits: Vec<TextEdit>,
     alt_version_before: u64,
     alt_version_after: u64,
+    /// `(anchor, head)` char offsets of all cursors before and after the transaction.
+    cursors_before: Vec<(usize, usize)>,
+    cursors_after: Vec<(usize, usize)>,
 }
 
-/// Mirrors VS Code's `TextModel` split between `versionId` (strictly increasing on every change,
-/// as LSP `didChange` requires) and `alternativeVersionId` (restored by undo/redo, used for dirty state).
 #[derive(Debug, Clone)]
-pub struct TextBuffer {
+struct TextBufferInner {
     rope: Rope,
     line_ending: LineEnding,
     version: u64,
@@ -76,54 +80,17 @@ pub struct TextBuffer {
     change_log: VecDeque<(u64, usize)>,
 }
 
-impl TextBuffer {
-    pub fn from_text(text: &str) -> Self {
-        let line_ending = LineEnding::detect(text);
-        Self {
-            rope: Rope::from_str(text),
-            line_ending,
-            version: 1,
-            alt_version: 1,
-            saved_alt_version: 1,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            change_log: VecDeque::new(),
-        }
-    }
+/// Mirrors VS Code's `TextModel` split between `versionId` (strictly increasing on every change,
+/// as LSP `didChange` requires) and `alternativeVersionId` (restored by undo/redo, used for dirty state).
+///
+/// Cloning a `TextBuffer` shares the same underlying text model, undo/redo stack, version and dirty state
+/// across split editor panes and diff views (like VS Code's shared `ITextModel`).
+#[derive(Debug, Clone)]
+pub struct TextBuffer {
+    inner: Arc<RwLock<TextBufferInner>>,
+}
 
-    pub fn rope(&self) -> &Rope {
-        &self.rope
-    }
-
-    pub fn text(&self) -> String {
-        self.rope.to_string()
-    }
-
-    pub fn len_chars(&self) -> usize {
-        self.rope.len_chars()
-    }
-
-    pub fn len_lines(&self) -> usize {
-        self.rope.len_lines()
-    }
-
-    pub fn line_ending(&self) -> LineEnding {
-        self.line_ending
-    }
-
-    /// Strictly increasing on every content change (including undo/redo).
-    pub fn version(&self) -> u64 {
-        self.version
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        self.alt_version != self.saved_alt_version
-    }
-
-    pub fn mark_saved(&mut self) {
-        self.saved_alt_version = self.alt_version;
-    }
-
+impl TextBufferInner {
     const CHANGE_LOG_CAPACITY: usize = 512;
 
     fn record_change(&mut self, first_char: usize) {
@@ -131,23 +98,6 @@ impl TextBuffer {
         self.change_log.push_back((self.version, line));
         if self.change_log.len() > Self::CHANGE_LOG_CAPACITY {
             self.change_log.pop_front();
-        }
-    }
-
-    /// First line that may differ from the document as it was at `version`, or `None` if nothing changed.
-    /// Falls back to line 0 when `version` is older than the retained change log.
-    pub fn first_changed_line_since(&self, version: u64) -> Option<usize> {
-        if version >= self.version {
-            return None;
-        }
-        match self.change_log.front() {
-            Some(&(oldest, _)) if oldest <= version + 1 => self
-                .change_log
-                .iter()
-                .filter(|(v, _)| *v > version)
-                .map(|(_, l)| *l)
-                .min(),
-            _ => Some(0),
         }
     }
 
@@ -160,8 +110,7 @@ impl TextBuffer {
         }
     }
 
-    /// Length of `line` in chars, excluding its trailing line break (`\n`, `\r\n` or `\r`).
-    pub fn line_content_len_chars(&self, line: usize) -> usize {
+    fn line_content_len_chars(&self, line: usize) -> usize {
         if line >= self.rope.len_lines() {
             return 0;
         }
@@ -175,27 +124,132 @@ impl TextBuffer {
         }
         len
     }
+}
+
+impl TextBuffer {
+    pub fn from_text(text: &str) -> Self {
+        let line_ending = LineEnding::detect(text);
+        Self {
+            inner: Arc::new(RwLock::new(TextBufferInner {
+                rope: Rope::from_str(text),
+                line_ending,
+                version: 1,
+                alt_version: 1,
+                saved_alt_version: 1,
+                undo_stack: Vec::new(),
+                redo_stack: Vec::new(),
+                change_log: VecDeque::new(),
+            })),
+        }
+    }
+
+    /// Returns a handle sharing the exact same underlying buffer, undo stack, and dirty state.
+    pub fn share(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Returns true if two `TextBuffer` handles point to the exact same underlying document model.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Replaces the entire buffer contents in place (used for external file reload or revert) while
+    /// preserving the shared identity across all split panes, clearing undo/redo and marking saved.
+    pub fn replace_all_text(&self, text: &str) {
+        let mut inner = self.inner.write();
+        inner.rope = Rope::from_str(text);
+        inner.line_ending = LineEnding::detect(text);
+        inner.version += 1;
+        inner.alt_version = inner.version;
+        inner.saved_alt_version = inner.alt_version;
+        inner.undo_stack.clear();
+        inner.redo_stack.clear();
+        inner.record_change(0);
+    }
+
+    /// O(1) cloned snapshot of the underlying `Rope` (Ropey clones via atomic refcount).
+    pub fn rope(&self) -> Rope {
+        self.inner.read().rope.clone()
+    }
+
+    pub fn text(&self) -> String {
+        self.inner.read().rope.to_string()
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.inner.read().rope.len_chars()
+    }
+
+    pub fn len_lines(&self) -> usize {
+        self.inner.read().rope.len_lines()
+    }
+
+    pub fn line_ending(&self) -> LineEnding {
+        self.inner.read().line_ending
+    }
+
+    /// Strictly increasing on every content change (including undo/redo).
+    pub fn version(&self) -> u64 {
+        self.inner.read().version
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        let inner = self.inner.read();
+        inner.alt_version != inner.saved_alt_version
+    }
+
+    pub fn mark_saved(&mut self) {
+        let mut inner = self.inner.write();
+        inner.saved_alt_version = inner.alt_version;
+    }
+
+    /// First line that may differ from the document as it was at `version`, or `None` if nothing changed.
+    /// Falls back to line 0 when `version` is older than the retained change log.
+    pub fn first_changed_line_since(&self, version: u64) -> Option<usize> {
+        let inner = self.inner.read();
+        if version >= inner.version {
+            return None;
+        }
+        match inner.change_log.front() {
+            Some(&(oldest, _)) if oldest <= version + 1 => inner
+                .change_log
+                .iter()
+                .filter(|(v, _)| *v > version)
+                .map(|(_, l)| *l)
+                .min(),
+            _ => Some(0),
+        }
+    }
+
+    /// Length of `line` in chars, excluding its trailing line break (`\n`, `\r\n` or `\r`).
+    pub fn line_content_len_chars(&self, line: usize) -> usize {
+        self.inner.read().line_content_len_chars(line)
+    }
 
     /// Converts a char index in the rope to a 0-based `(line, character_utf16)` VS Code / LSP `Position`.
     pub fn char_to_position(&self, char_idx: usize) -> Position {
-        let clamped = char_idx.min(self.rope.len_chars());
-        let line = self.rope.char_to_line(clamped);
-        let line_start_char = self.rope.line_to_char(line);
-        let line_start_utf16 = self.rope.char_to_utf16_cu(line_start_char);
-        let target_utf16 = self.rope.char_to_utf16_cu(clamped);
+        let inner = self.inner.read();
+        let clamped = char_idx.min(inner.rope.len_chars());
+        let line = inner.rope.char_to_line(clamped);
+        let line_start_char = inner.rope.line_to_char(line);
+        let line_start_utf16 = inner.rope.char_to_utf16_cu(line_start_char);
+        let target_utf16 = inner.rope.char_to_utf16_cu(clamped);
         Position::new(line, target_utf16 - line_start_utf16)
     }
 
     /// Converts a 0-based `(line, character_utf16)` VS Code / LSP `Position` to a char index in the rope.
     pub fn position_to_char(&self, pos: Position) -> usize {
-        let line = pos.line.min(self.rope.len_lines().saturating_sub(1));
-        let line_start_char = self.rope.line_to_char(line);
-        let content_end_char = line_start_char + self.line_content_len_chars(line);
+        let inner = self.inner.read();
+        let line = pos.line.min(inner.rope.len_lines().saturating_sub(1));
+        let line_start_char = inner.rope.line_to_char(line);
+        let content_end_char = line_start_char + inner.line_content_len_chars(line);
         let max_line_utf16 =
-            self.rope.char_to_utf16_cu(content_end_char) - self.rope.char_to_utf16_cu(line_start_char);
+            inner.rope.char_to_utf16_cu(content_end_char) - inner.rope.char_to_utf16_cu(line_start_char);
         let col_utf16 = pos.character_utf16.min(max_line_utf16);
-        let line_start_utf16 = self.rope.char_to_utf16_cu(line_start_char);
-        self.rope.utf16_cu_to_char(line_start_utf16 + col_utf16)
+        let line_start_utf16 = inner.rope.char_to_utf16_cu(line_start_char);
+        inner.rope.utf16_cu_to_char(line_start_utf16 + col_utf16)
     }
 
     /// Applies a batch of char-range edits (e.g. multi-cursor or LSP `WorkspaceEdit`) as a single undoable transaction.
@@ -205,31 +259,44 @@ impl TextBuffer {
 
     /// Like [`Self::apply_edits`]; with `merge` the edits join the previous undo transaction instead of
     /// starting a new one (consecutive typing undone as a unit, like VS Code's undo stops).
-    pub fn apply_edits_with_undo(&mut self, mut edits: Vec<TextEdit>, merge: bool) {
+    pub fn apply_edits_with_undo(&mut self, edits: Vec<TextEdit>, merge: bool) {
+        self.apply_edits_with_cursors_and_undo(edits, merge, Vec::new(), Vec::new());
+    }
+
+    /// Like [`Self::apply_edits_with_undo`], recording `(anchor, head)` cursor snapshots before and after
+    /// the transaction so multi-cursor undo/redo restores every cursor cleanly.
+    pub fn apply_edits_with_cursors_and_undo(
+        &mut self,
+        mut edits: Vec<TextEdit>,
+        merge: bool,
+        cursors_before: Vec<(usize, usize)>,
+        cursors_after: Vec<(usize, usize)>,
+    ) {
         if edits.is_empty() {
             return;
         }
+        let mut inner = self.inner.write();
         // Sort descending by start offset so earlier offsets remain valid
         edits.sort_by_key(|e| std::cmp::Reverse(e.range.start));
 
-        let alt_version_before = self.alt_version;
+        let alt_version_before = inner.alt_version;
         let mut inverse_edits = Vec::with_capacity(edits.len());
         let mut forward_edits = Vec::with_capacity(edits.len());
 
         for edit in &edits {
-            let start = edit.range.start.min(self.rope.len_chars());
-            let end = edit.range.end.min(self.rope.len_chars()).max(start);
+            let start = edit.range.start.min(inner.rope.len_chars());
+            let end = edit.range.end.min(inner.rope.len_chars()).max(start);
             if start == end && edit.new_text.is_empty() {
                 continue;
             }
-            let old_text = self.rope.slice(start..end).to_string();
+            let old_text = inner.rope.slice(start..end).to_string();
             let inserted_chars = edit.new_text.chars().count();
 
             let clamped = TextEdit {
                 range: start..end,
                 new_text: edit.new_text.clone(),
             };
-            self.apply_raw(&clamped);
+            inner.apply_raw(&clamped);
             forward_edits.push(clamped);
 
             inverse_edits.push(TextEdit {
@@ -245,67 +312,102 @@ impl TextBuffer {
         inverse_edits.reverse();
 
         // Fresh ids come from the monotonic `version`, so an alt id is never reused after undo.
-        self.version += 1;
-        self.alt_version = self.version;
+        inner.version += 1;
+        inner.alt_version = inner.version;
         let first = forward_edits.last().map_or(0, |e| e.range.start);
-        self.record_change(first);
+        inner.record_change(first);
+        let alt_after = inner.alt_version;
         if merge
-            && self.redo_stack.is_empty()
-            && let Some(prev) = self.undo_stack.last_mut()
+            && inner.redo_stack.is_empty()
+            && let Some(prev) = inner.undo_stack.last_mut()
         {
-            // Undo applies the newer inverses first; redo replays the older forward edits first.
             let mut inv = inverse_edits;
             inv.append(&mut prev.inverse_edits);
             prev.inverse_edits = inv;
             prev.forward_edits.append(&mut forward_edits);
-            prev.alt_version_after = self.alt_version;
+            prev.alt_version_after = alt_after;
+            if !cursors_after.is_empty() {
+                prev.cursors_after = cursors_after;
+            }
         } else {
-            self.undo_stack.push(UndoEntry {
+            inner.undo_stack.push(UndoEntry {
                 inverse_edits,
                 forward_edits,
                 alt_version_before,
-                alt_version_after: self.alt_version,
+                alt_version_after: alt_after,
+                cursors_before,
+                cursors_after,
             });
         }
-        self.redo_stack.clear();
+        inner.redo_stack.clear();
+    }
+
+    /// Updates the post-edit cursor snapshot of the most recent undo transaction.
+    pub fn set_last_undo_cursors_after(&mut self, cursors: Vec<(usize, usize)>) {
+        let mut inner = self.inner.write();
+        if let Some(last) = inner.undo_stack.last_mut() {
+            last.cursors_after = cursors;
+        }
     }
 
     /// Undoes the last transaction. Returns the char index where the caret should land.
     pub fn undo(&mut self) -> Option<usize> {
-        let entry = self.undo_stack.pop()?;
+        self.undo_with_cursors().map(|cs| cs.first().map_or(0, |&(_, head)| head))
+    }
+
+    /// Undoes the last transaction, restoring every saved `(anchor, head)` cursor if recorded.
+    pub fn undo_with_cursors(&mut self) -> Option<Vec<(usize, usize)>> {
+        let mut inner = self.inner.write();
+        let entry = inner.undo_stack.pop()?;
         for edit in &entry.inverse_edits {
-            self.apply_raw(edit);
+            inner.apply_raw(edit);
         }
-        // The last inverse applied restores the oldest edit: the caret goes where that edit started.
-        let caret = entry
-            .inverse_edits
-            .last()
-            .map(|e| e.range.start + e.new_text.chars().count());
-        self.version += 1;
-        self.alt_version = entry.alt_version_before;
+        let max = inner.rope.len_chars();
+        let cursors = if !entry.cursors_before.is_empty() {
+            entry.cursors_before.iter().map(|&(a, h)| (a.min(max), h.min(max))).collect()
+        } else {
+            let caret = entry
+                .inverse_edits
+                .last()
+                .map_or(0, |e| (e.range.start + e.new_text.chars().count()).min(max));
+            vec![(caret, caret)]
+        };
+        inner.version += 1;
+        inner.alt_version = entry.alt_version_before;
         let first = entry.inverse_edits.first().map_or(0, |e| e.range.start);
-        self.record_change(first);
-        self.redo_stack.push(entry);
-        caret.map(|c| c.min(self.rope.len_chars()))
+        inner.record_change(first);
+        inner.redo_stack.push(entry);
+        Some(cursors)
     }
 
     /// Redoes the last undone transaction. Returns the char index where the caret should land.
     pub fn redo(&mut self) -> Option<usize> {
-        let entry = self.redo_stack.pop()?;
+        self.redo_with_cursors().map(|cs| cs.first().map_or(0, |&(_, head)| head))
+    }
+
+    /// Redoes the last undone transaction, restoring every saved `(anchor, head)` cursor if recorded.
+    pub fn redo_with_cursors(&mut self) -> Option<Vec<(usize, usize)>> {
+        let mut inner = self.inner.write();
+        let entry = inner.redo_stack.pop()?;
         for edit in &entry.forward_edits {
-            self.apply_raw(edit);
+            inner.apply_raw(edit);
         }
-        // forward_edits are descending; the caret goes after the lowest (last) edit.
-        let caret = entry
-            .forward_edits
-            .last()
-            .map(|e| e.range.start + e.new_text.chars().count());
-        self.version += 1;
-        self.alt_version = entry.alt_version_after;
+        let max = inner.rope.len_chars();
+        let cursors = if !entry.cursors_after.is_empty() {
+            entry.cursors_after.iter().map(|&(a, h)| (a.min(max), h.min(max))).collect()
+        } else {
+            let caret = entry
+                .forward_edits
+                .last()
+                .map_or(0, |e| (e.range.start + e.new_text.chars().count()).min(max));
+            vec![(caret, caret)]
+        };
+        inner.version += 1;
+        inner.alt_version = entry.alt_version_after;
         let first = entry.forward_edits.last().map_or(0, |e| e.range.start);
-        self.record_change(first);
-        self.undo_stack.push(entry);
-        caret.map(|c| c.min(self.rope.len_chars()))
+        inner.record_change(first);
+        inner.undo_stack.push(entry);
+        Some(cursors)
     }
 }
 
@@ -340,6 +442,28 @@ mod tests {
     }
 
     #[test]
+    fn test_shared_buffer_syncs_edits_undo_and_save_across_split_views() {
+        let mut left = TextBuffer::from_text("hello");
+        let mut right = left.share();
+        assert!(left.ptr_eq(&right));
+
+        left.apply_edits(vec![TextEdit { range: 5..5, new_text: " world".into() }]);
+        assert_eq!(right.text(), "hello world");
+        assert!(right.is_dirty());
+
+        // Undo from the right pane updates the left pane too.
+        assert!(right.undo().is_some());
+        assert_eq!(left.text(), "hello");
+        assert!(!left.is_dirty());
+
+        // Replace-all reload preserves shared Arc identity.
+        left.replace_all_text("reloaded");
+        assert_eq!(right.text(), "reloaded");
+        assert!(left.ptr_eq(&right));
+        assert!(!right.is_dirty());
+    }
+
+    #[test]
     fn test_dirty_after_save_undo_and_divergent_edit() {
         let mut buf = TextBuffer::from_text("abc");
         buf.apply_edits(vec![TextEdit { range: 3..3, new_text: "X".into() }]);
@@ -365,11 +489,7 @@ mod tests {
 
     #[test]
     fn test_change_log_reports_first_changed_line() {
-        let mut buf = TextBuffer::from_text("a
-b
-c
-d
-");
+        let mut buf = TextBuffer::from_text("a\nb\nc\nd\n");
         let v0 = buf.version();
         assert_eq!(buf.first_changed_line_since(v0), None);
         buf.apply_edits(vec![TextEdit { range: 4..4, new_text: "X".into() }]); // line 2

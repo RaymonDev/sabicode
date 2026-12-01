@@ -1155,10 +1155,12 @@ impl SabiWorkbench {
     pub fn render_ref_rows(&self, cx: &mut Context<Self>) -> Vec<gpui::Div> {
         let quick_bg = self.c("quickInput.background", 0x222222);
         let sel = self.quick_input_selected_idx;
+        let first = (sel + 1).saturating_sub(14);
         self.lang_refs_filtered()
             .into_iter()
-            .take(12)
             .enumerate()
+            .skip(first)
+            .take(14)
             .filter_map(|(row, i)| {
                 let (l, label, preview) = self.lang.refs.get(i)?;
                 let icon = self.seti_icons.icon_for_file(&l.path.file_name()?.to_string_lossy(), None);

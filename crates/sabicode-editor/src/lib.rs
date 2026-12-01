@@ -13,9 +13,14 @@ use sabicode_syntax::{
 };
 use sabicode_theme::{ResolvedTokenStyle, Rgba, VsCodeTheme};
 mod commands;
+pub mod diff;
+mod editing;
+mod find;
 mod minimap;
 mod wrap;
 
+pub use diff::{DiffHunk, DiffModel, DiffRow, DiffRowKind, DiffViewState, InlineDiffRow, InlineRowKind};
+pub use find::FindOptions;
 pub use minimap::{MinimapLayout, MinimapLine, MinimapLines, minimap_layout};
 pub use wrap::{LineBreaks, WrapConfig, WrappingIndent, compute_line_breaks};
 
@@ -80,6 +85,8 @@ pub struct VisibleLine {
     pub row_indent: usize,
     /// The row ends the line: the line break, a caret after the text and ghost text below go with it.
     pub last_row: bool,
+    /// Vertical indentation guides `(visual_column, is_active)` drawn on this row (first row only).
+    pub indent_guides: Vec<(usize, bool)>,
 }
 
 /// A run of one line with uniform styling and decorations.
@@ -98,6 +105,12 @@ pub struct LineSegment {
     pub background: Option<Rgba>,
     /// Virtual text (an inlay hint): not part of the document, not selectable.
     pub inlay: bool,
+    /// Matching bracket pair highlight (`editorBracketMatch.background` / `.border`).
+    pub bracket_match: bool,
+    /// Find match highlight: `Some(true)` = current active match, `Some(false)` = other match.
+    pub find_match: Option<bool>,
+    /// Pre-edit IME composition text (drawn with a crisp 1px underline while composing).
+    pub ime_marked: bool,
 }
 
 /// A background range decoration (document highlights), in LSP coordinates.
@@ -205,6 +218,12 @@ struct LineDecorations {
     inlays: Vec<(usize, String, Rgba, Rgba)>,
     /// Semantic token styles: `(range, color, italic, bold)`.
     foregrounds: Vec<(Range<usize>, Option<Rgba>, Option<bool>, Option<bool>)>,
+    /// Line-local char columns of matching brackets on this line.
+    bracket_matches: Vec<usize>,
+    /// Line-local char ranges of find matches: `(range, is_current)`.
+    find_matches: Vec<(Range<usize>, bool)>,
+    /// Line-local char range of active IME pre-edit composition text.
+    ime_marked: Option<Range<usize>>,
 }
 
 fn inlay_segment((_, text, color, bg): &(usize, String, Rgba, Rgba)) -> LineSegment {
@@ -218,12 +237,15 @@ fn inlay_segment((_, text, color, bg): &(usize, String, Rgba, Rgba)) -> LineSegm
         caret_before: false,
         background: Some(*bg),
         inlay: true,
+        bracket_match: false,
+        find_match: None,
+        ime_marked: false,
     }
 }
 
 /// Splits highlight spans into drawable segments at every decoration boundary (all in line-local chars).
 fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usize) -> Vec<LineSegment> {
-    let LineDecorations { carets, selections, squiggles, backgrounds, inlays, foregrounds } = deco;
+    let LineDecorations { carets, selections, squiggles, backgrounds, inlays, foregrounds, bracket_matches, find_matches, ime_marked } = deco;
     let tab_size = tab_size.max(1);
     // Visual column, for expanding `	` to the next tab stop.
     let mut vcol = 0usize;
@@ -236,6 +258,15 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
     }
     cuts.extend(inlays.iter().map(|i| i.0));
     for (r, ..) in foregrounds {
+        cuts.extend([r.start, r.end]);
+    }
+    for &b in bracket_matches {
+        cuts.extend([b, b + 1]);
+    }
+    for (r, _) in find_matches {
+        cuts.extend([r.start, r.end]);
+    }
+    if let Some(r) = ime_marked {
         cuts.extend([r.start, r.end]);
     }
     cuts.sort_unstable();
@@ -285,6 +316,9 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
                     caret_before: carets.contains(&a) && !caret_shown,
                     background: backgrounds.iter().find(|(r, _)| r.start <= a && a < r.end).map(|(_, c)| *c),
                     inlay: false,
+                    bracket_match: bracket_matches.contains(&a),
+                    find_match: find_matches.iter().find(|(r, _)| r.start <= a && a < r.end).map(|(_, cur)| *cur),
+                    ime_marked: ime_marked.as_ref().is_some_and(|r| r.start <= a && a < r.end),
                 });
             }
             piece_start = piece_end;
@@ -400,6 +434,29 @@ fn map_offset(p: usize, edits: &[TextEdit]) -> usize {
     (p as isize + shift).max(0) as usize
 }
 
+/// On-disk metadata stamp captured at open, save, or reload to detect external edits before saving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskStamp {
+    pub modified: Option<std::time::SystemTime>,
+    pub len: u64,
+}
+
+/// Conflict state when a dirty editor's backing file changed or was removed on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskConflict {
+    Modified,
+    Deleted,
+}
+
+/// Reads the current on-disk `(mtime, byte_len)` stamp for `path`, if it exists.
+pub fn read_disk_stamp(path: &Path) -> Option<DiskStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(DiskStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
 #[derive(Clone)]
 pub struct EditorTab {
     /// Stable identity while the tab lives (indexes shift when tabs close; dialogs answer later).
@@ -418,6 +475,11 @@ pub struct EditorTab {
     pub find_open: bool,
     /// The find widget shows its replace row.
     pub replace_open: bool,
+    /// Options for the in-editor Find & Replace widget (`Aa`, `ab`, `.*`, Find in Selection, Preserve Case).
+    pub find_options: FindOptions,
+    /// Captured char range when `find_options.find_in_selection` is active.
+    pub find_selection_scope: Option<Range<usize>>,
+    find_cache: RefCell<Option<find::FindCache>>,
     pub git_head_text: Option<String>,
     view_cache: RefCell<Option<DocumentViewCache>>,
     /// TextMate grammar registry + root scope for this document's language, if it has a grammar.
@@ -431,6 +493,17 @@ pub struct EditorTab {
     last_edit: Option<(EditKind, u64, Vec<Cursor>)>,
     /// `editor.tabSize`: tabs render up to the next multiple of it.
     pub tab_size: usize,
+    /// `editor.insertSpaces`: insert spaces instead of `\t` when indenting.
+    pub insert_spaces: bool,
+    /// Sticky UTF-16 columns preserved across consecutive Up/Down/Page moves (`leftoverVisibleColumns`).
+    desired_columns: Vec<Option<usize>>,
+    /// The cursors `desired_columns` belong to: any other cursor change (a click, Find, Go to Line)
+    /// drops the sticky columns.
+    desired_columns_for: Vec<Cursor>,
+    /// Offsets of closing brackets/quotes that were auto-inserted (for overtype skipping), valid while
+    /// the buffer is at `auto_closed_version`. Typing inside the pair maps them; any other edit drops them.
+    auto_closed_positions: Vec<usize>,
+    auto_closed_version: u64,
     /// Set for webview panels (`vscode.WebviewPanel`): the tab shows that webview instead of text.
     pub webview: Option<u64>,
     /// Folding ranges from a language server / extension: `(buffer version, line count, ranges)`.
@@ -454,6 +527,14 @@ pub struct EditorTab {
     pub scroll_top_row: usize,
     /// Inlay hints drawn on each visible line in the last frame `(char column, text)`: wrapping counts them.
     wrap_inlays: RefCell<HashMap<usize, Vec<(usize, String)>>>,
+    /// On-disk metadata captured at open/save/reload (detects external changes while dirty).
+    pub disk_stamp: Option<DiskStamp>,
+    /// Set when the backing file changed or disappeared on disk while this editor has unsaved edits.
+    pub disk_conflict: Option<DiskConflict>,
+    /// When `Some`, this tab renders as a 2-way Diff Editor (original read-only vs live shared modified buffer).
+    pub diff: Option<DiffViewState>,
+    /// Active IME pre-edit composition char range in `self.buffer` (underlined while composing).
+    pub ime_marked_range: Option<Range<usize>>,
 }
 
 /// One line laid out in rows: where each char column is drawn (tabs expanded, inlay hints injected) and
@@ -529,6 +610,9 @@ impl EditorTab {
             replace_text: String::new(),
             find_open: false,
             replace_open: false,
+            find_options: FindOptions::default(),
+            find_selection_scope: None,
+            find_cache: RefCell::new(None),
             git_head_text: None,
             view_cache: RefCell::new(None),
             syntax: None,
@@ -537,6 +621,11 @@ impl EditorTab {
             next_edit_kind: None,
             last_edit: None,
             tab_size: 4,
+            insert_spaces: true,
+            desired_columns: Vec::new(),
+            desired_columns_for: Vec::new(),
+            auto_closed_positions: Vec::new(),
+            auto_closed_version: 0,
             webview: None,
             provider_folds: None,
             folds_generation: 0,
@@ -548,6 +637,64 @@ impl EditorTab {
             word_wrap_override: None,
             scroll_top_row: 0,
             wrap_inlays: RefCell::new(HashMap::new()),
+            disk_stamp: None,
+            disk_conflict: None,
+            diff: None,
+            ime_marked_range: None,
+        }
+    }
+
+    /// Creates a new editor view (with a fresh `id` and independent cursors/scroll/find caches)
+    /// sharing the exact same underlying `TextBuffer` (used for Split Editor and Diff Editor).
+    pub fn share_view(&self) -> Self {
+        let mut tab = Self::with_buffer(
+            self.title.clone(),
+            self.file_path.clone(),
+            self.encoding,
+            self.language.clone(),
+            self.buffer.share(),
+        );
+        tab.cursors = self.cursors.clone();
+        tab.scroll_top_line = self.scroll_top_line;
+        tab.visible_line_count = self.visible_line_count;
+        tab.folded_start_lines = self.folded_start_lines.clone();
+        tab.git_head_text = self.git_head_text.clone();
+        tab.syntax = self.syntax.clone();
+        tab.tab_size = self.tab_size;
+        tab.insert_spaces = self.insert_spaces;
+        tab.wrap = self.wrap;
+        tab.word_wrap_override = self.word_wrap_override;
+        tab.scroll_top_row = self.scroll_top_row;
+        tab.disk_stamp = self.disk_stamp;
+        tab.disk_conflict = self.disk_conflict;
+        tab
+    }
+
+    /// Clamps cursors and scroll offsets to the current shared buffer bounds (e.g. after a split pane shrank it).
+    pub fn clamp_cursors(&mut self) {
+        let max_c = self.buffer.len_chars();
+        for c in &mut self.cursors {
+            c.head = c.head.min(max_c);
+            c.anchor = c.anchor.min(max_c);
+        }
+        if self.cursors.is_empty() {
+            self.cursors.push(Cursor::new(0));
+        }
+        let max_line = self.buffer.len_lines().saturating_sub(1);
+        if self.scroll_top_line > max_line {
+            self.scroll_top_line = max_line;
+            self.scroll_top_row = 0;
+        }
+    }
+
+    /// Checks whether the backing file changed or disappeared on disk since `self.disk_stamp`.
+    pub fn check_disk_conflict(&self) -> Option<DiskConflict> {
+        let path = self.file_path.as_deref()?;
+        let prev = self.disk_stamp?;
+        match read_disk_stamp(path) {
+            None => Some(DiskConflict::Deleted),
+            Some(now) if now != prev => Some(DiskConflict::Modified),
+            Some(_) => None,
         }
     }
 
@@ -594,6 +741,7 @@ impl EditorTab {
             TextBuffer::from_text(&decoded.text),
         );
         tab.attach_syntax(syntax_reg);
+        tab.disk_stamp = read_disk_stamp(path);
         Ok(tab)
     }
 
@@ -613,6 +761,8 @@ impl EditorTab {
         };
         write_text_file_atomic(path, &self.buffer.text(), self.encoding)?;
         self.buffer.mark_saved();
+        self.disk_stamp = read_disk_stamp(path);
+        self.disk_conflict = None;
         Ok(true)
     }
 
@@ -682,9 +832,19 @@ impl EditorTab {
         self.cursors = kept;
     }
 
+    pub(crate) fn clear_desired_columns(&mut self) {
+        self.desired_columns.clear();
+    }
+
+    pub(crate) fn update_last_undo_cursors_after(&mut self) {
+        let after: Vec<(usize, usize)> = self.cursors.iter().map(|c| (c.anchor, c.head)).collect();
+        self.buffer.set_last_undo_cursors_after(after);
+    }
+
     /// Applies one edit per cursor as a single undoable transaction and maps every cursor through it.
     /// When `collapse` is set, each cursor ends up as a caret after its own edit.
     fn apply_cursor_edits(&mut self, edits: Vec<TextEdit>, collapse: bool) {
+        self.clear_desired_columns();
         let kind = self.next_edit_kind.take();
         let merge = match (kind, &self.last_edit) {
             (Some(k), Some((pk, version, cursors))) => {
@@ -692,6 +852,7 @@ impl EditorTab {
             }
             _ => false,
         };
+        let cursors_before: Vec<(usize, usize)> = self.cursors.iter().map(|c| (c.anchor, c.head)).collect();
         let mut sorted = edits;
         sorted.sort_by_key(|e| e.range.start);
         // Drop overlapping edits (can only happen with overlapping cursors, which dedup prevents).
@@ -701,6 +862,7 @@ impl EditorTab {
                 non_overlapping.push(e);
             }
         }
+        let auto_closed = self.auto_closed_after(&non_overlapping);
         for c in &mut self.cursors {
             let head = map_offset(c.head, &non_overlapping);
             let anchor = map_offset(c.anchor, &non_overlapping);
@@ -710,15 +872,38 @@ impl EditorTab {
                 Cursor { head, anchor }
             };
         }
-        self.buffer.apply_edits_with_undo(non_overlapping, merge);
+        self.buffer
+            .apply_edits_with_cursors_and_undo(non_overlapping, merge, cursors_before, Vec::new());
+        self.set_auto_closed(auto_closed);
         let max = self.buffer.len_chars();
         for c in &mut self.cursors {
             c.head = c.head.min(max);
             c.anchor = c.anchor.min(max);
         }
         self.dedup_cursors();
+        self.update_last_undo_cursors_after();
         self.ensure_primary_cursor_visible();
         self.last_edit = kind.map(|k| (k, self.buffer.version(), self.cursors.clone()));
+    }
+
+    /// The auto-closed characters mapped through `edits` (sorted, non-overlapping, pre-edit offsets):
+    /// typing before a closing character moves it, deleting or replacing it drops it.
+    pub(crate) fn auto_closed_after(&self, edits: &[TextEdit]) -> Vec<usize> {
+        self.auto_closed()
+            .iter()
+            .filter(|&&p| !edits.iter().any(|e| e.range.start <= p && p < e.range.end))
+            .map(|&p| map_offset(p, edits))
+            .collect()
+    }
+
+    pub(crate) fn set_auto_closed(&mut self, positions: Vec<usize>) {
+        self.auto_closed_positions = positions;
+        self.auto_closed_version = self.buffer.version();
+    }
+
+    /// Auto-closed characters, if no other edit happened since they were recorded or mapped.
+    pub(crate) fn auto_closed(&self) -> &[usize] {
+        if self.auto_closed_version == self.buffer.version() { &self.auto_closed_positions } else { &[] }
     }
 
     /// Converts an LSP position (`line`, UTF-16 column) to a char index.
@@ -874,12 +1059,24 @@ impl EditorTab {
     pub fn backspace(&mut self) {
         self.dedup_cursors();
         self.next_edit_kind = self.cursors.iter().all(Cursor::is_empty).then_some(EditKind::DeletingLeft);
+        let rope = self.buffer.rope();
+        let total = rope.len_chars();
+        // Auto-closing pair delete (`AutoClosingDelete`): if every cursor is a caret sitting right
+        // between an empty auto-closing pair (`(|)`, `""`, `{|}`), delete both characters together.
+        let delete_pair = self.cursors.iter().all(|c| {
+            c.is_empty()
+                && c.head > 0
+                && c.head < total
+                && self.is_auto_closing_pair(rope.char(c.head - 1), rope.char(c.head))
+        });
         let edits = self
             .cursors
             .iter()
             .map(|c| {
                 let range = if !c.is_empty() {
                     c.selection_range()
+                } else if delete_pair {
+                    self.prev_boundary(c.head)..self.next_boundary(c.head)
                 } else {
                     self.prev_boundary(c.head)..c.head
                 };
@@ -892,36 +1089,69 @@ impl EditorTab {
         self.apply_cursor_edits(edits, true);
     }
 
-    /// Inserts a newline at every cursor, preserving that line's leading indentation (plus one level after `{`).
+    /// Inserts a newline at every cursor, preserving indentation, respecting `tab_size` / `insert_spaces`,
+    /// and splitting matching bracket pairs (`{|}`) across three lines with an indented middle line.
     pub fn insert_newline_auto_indent(&mut self) {
         self.dedup_cursors();
-        let eol = self.buffer.line_ending().as_str();
-        let edits = self
-            .cursors
-            .iter()
-            .map(|c| {
-                let rope = self.buffer.rope();
-                let range = c.selection_range();
-                let line_idx = rope.char_to_line(range.start.min(rope.len_chars()));
-                let line_start = rope.line_to_char(line_idx);
-                let line_str = rope.line(line_idx).to_string();
-                let leading_ws: String = line_str
-                    .chars()
-                    .take_while(|c| *c == ' ' || *c == '\t')
-                    .collect();
-                let before_cursor = rope.slice(line_start..range.start).to_string();
-                let extra = if before_cursor.trim_end().ends_with(['{', '[', '(']) {
-                    if leading_ws.starts_with('\t') { "\t" } else { "    " }
+        self.auto_closed_positions.clear();
+        let eol = self.buffer.line_ending().as_str().to_string();
+        let unit = self.indent_unit();
+        let rope = self.buffer.rope();
+        let total = rope.len_chars();
+
+        // Check if any cursor sits directly between a bracket pair (`{|}`, `(|)`, `[|]`).
+        let mut edits = Vec::with_capacity(self.cursors.len());
+        let mut middle_carets: Vec<Option<usize>> = Vec::with_capacity(self.cursors.len());
+        for c in &self.cursors {
+            let range = c.selection_range();
+            let line_idx = rope.char_to_line(range.start.min(total));
+            let line_start = rope.line_to_char(line_idx);
+            let line_str = rope.line(line_idx).to_string();
+            let leading_ws: String = line_str
+                .chars()
+                .take_while(|ch| *ch == ' ' || *ch == '\t')
+                .collect();
+            let before_cursor = rope.slice(line_start..range.start).to_string();
+            let between_brackets = range.is_empty()
+                && range.start > 0
+                && range.end < total
+                && self.is_bracket_pair(rope.char(range.start - 1), rope.char(range.end));
+            if between_brackets {
+                let middle = format!("{eol}{leading_ws}{unit}");
+                let middle_len = middle.chars().count();
+                edits.push(TextEdit {
+                    range,
+                    new_text: format!("{middle}{eol}{leading_ws}"),
+                });
+                middle_carets.push(Some(middle_len));
+            } else {
+                let extra = if before_cursor.trim_end().ends_with(['{', '[', '('])
+                    || (matches!(self.language.id.as_str(), "python" | "yaml")
+                        && before_cursor.trim_end().ends_with(':'))
+                {
+                    unit.as_str()
                 } else {
                     ""
                 };
-                TextEdit {
+                edits.push(TextEdit {
                     range,
                     new_text: format!("{eol}{leading_ws}{extra}"),
-                }
-            })
-            .collect();
-        self.apply_cursor_edits(edits, true);
+                });
+                middle_carets.push(None);
+            }
+        }
+        if middle_carets.iter().any(Option::is_some) {
+            let starts = editing::starts_after_edits(&edits);
+            let cursors: Vec<Cursor> = edits
+                .iter()
+                .zip(&middle_carets)
+                .zip(starts)
+                .map(|((e, mid), base)| Cursor::new(base + mid.unwrap_or_else(|| e.new_text.chars().count())))
+                .collect();
+            self.apply_edits_with_cursors(edits, cursors);
+        } else {
+            self.apply_cursor_edits(edits, true);
+        }
     }
 
     /// Toggles line comments on every line touched by a cursor or selection (`Ctrl+/`).
@@ -1004,24 +1234,36 @@ impl EditorTab {
         self.last_edit = None;
     }
 
-    /// Undo (`Ctrl+Z`), placing a single caret at the restored location.
+    /// Undo (`Ctrl+Z`), restoring all cursors and selections from before the transaction.
     pub fn undo(&mut self) -> bool {
-        match self.buffer.undo() {
-            Some(caret) => {
-                self.cursors = vec![Cursor::new(caret)];
+        self.clear_desired_columns();
+        self.auto_closed_positions.clear();
+        match self.buffer.undo_with_cursors() {
+            Some(cs) => {
+                self.cursors = cs.into_iter().map(|(anchor, head)| Cursor { anchor, head }).collect();
+                if self.cursors.is_empty() {
+                    self.cursors.push(Cursor::new(0));
+                }
                 self.ensure_primary_cursor_visible();
+                self.last_edit = None;
                 true
             }
             None => false,
         }
     }
 
-    /// Redo (`Ctrl+Y` / `Ctrl+Shift+Z`), placing a single caret after the re-applied edit.
+    /// Redo (`Ctrl+Y` / `Ctrl+Shift+Z`), restoring all cursors and selections from after the transaction.
     pub fn redo(&mut self) -> bool {
-        match self.buffer.redo() {
-            Some(caret) => {
-                self.cursors = vec![Cursor::new(caret)];
+        self.clear_desired_columns();
+        self.auto_closed_positions.clear();
+        match self.buffer.redo_with_cursors() {
+            Some(cs) => {
+                self.cursors = cs.into_iter().map(|(anchor, head)| Cursor { anchor, head }).collect();
+                if self.cursors.is_empty() {
+                    self.cursors.push(Cursor::new(0));
+                }
                 self.ensure_primary_cursor_visible();
+                self.last_edit = None;
                 true
             }
             None => false,
@@ -1071,6 +1313,8 @@ impl EditorTab {
 
     pub fn move_left(&mut self) {
         self.break_undo_group();
+        self.clear_desired_columns();
+        self.auto_closed_positions.clear();
         let moved: Vec<Cursor> = self
             .cursors
             .iter()
@@ -1089,6 +1333,8 @@ impl EditorTab {
 
     pub fn move_right(&mut self) {
         self.break_undo_group();
+        self.clear_desired_columns();
+        self.auto_closed_positions.clear();
         let moved: Vec<Cursor> = self
             .cursors
             .iter()
@@ -1105,46 +1351,72 @@ impl EditorTab {
         self.ensure_primary_cursor_visible();
     }
 
-    fn move_vertical(&mut self, down: bool) {
+    fn move_vertical_impl(&mut self, down: bool, extend: bool) {
         self.break_undo_group();
+        self.auto_closed_positions.clear();
         if self.wrap.is_some() {
-            let moved: Vec<Cursor> = self.cursors.iter().map(|c| Cursor::new(self.row_target(c.head, down))).collect();
+            let moved: Vec<Cursor> = self
+                .cursors
+                .iter()
+                .map(|c| {
+                    let head = self.row_target(c.head, down);
+                    if extend { Cursor { anchor: c.anchor, head } } else { Cursor::new(head) }
+                })
+                .collect();
             self.cursors = moved;
             self.dedup_cursors();
             self.ensure_primary_cursor_visible();
             return;
         }
+        // Sticky column (`leftoverVisibleColumns`): remember each cursor's original column across short/blank lines.
+        if self.desired_columns.len() != self.cursors.len() || self.desired_columns_for != self.cursors {
+            self.desired_columns = self
+                .cursors
+                .iter()
+                .map(|c| Some(self.buffer.char_to_position(c.head).character_utf16))
+                .collect();
+        }
         let last_line = self.buffer.len_lines().saturating_sub(1);
         let moved: Vec<Cursor> = self
             .cursors
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(i, c)| {
                 let pos = self.buffer.char_to_position(c.head);
+                let target_col = self.desired_columns.get(i).copied().flatten().unwrap_or(pos.character_utf16);
                 let target_line = if down {
                     (pos.line + 1).min(last_line)
                 } else {
                     pos.line.saturating_sub(1)
                 };
-                if target_line == pos.line {
+                let head = if target_line == pos.line {
                     // VS Code moves to line start/end when already on the first/last line.
                     let line_start = self.buffer.rope().line_to_char(pos.line);
-                    let target = if down {
+                    if down {
                         line_start + self.buffer.line_content_len_chars(pos.line)
                     } else {
                         line_start
-                    };
-                    Cursor::new(target)
+                    }
                 } else {
-                    Cursor::new(
-                        self.buffer
-                            .position_to_char(Position::new(target_line, pos.character_utf16)),
-                    )
-                }
+                    self.buffer
+                        .position_to_char(Position::new(target_line, target_col))
+                };
+                if extend { Cursor { anchor: c.anchor, head } } else { Cursor::new(head) }
             })
             .collect();
+        let prev_len = self.cursors.len();
         self.cursors = moved;
         self.dedup_cursors();
+        if self.cursors.len() != prev_len {
+            // Cursors merged: the columns no longer line up with them.
+            self.desired_columns.clear();
+        }
+        self.desired_columns_for = self.cursors.clone();
         self.ensure_primary_cursor_visible();
+    }
+
+    fn move_vertical(&mut self, down: bool) {
+        self.move_vertical_impl(down, false);
     }
 
     pub fn move_up(&mut self) {
@@ -1159,6 +1431,7 @@ impl EditorTab {
     /// growing the selection; otherwise the selection collapses.
     fn move_cursors_with(&mut self, extend: bool, target: impl Fn(&Self, &Cursor) -> usize) {
         self.break_undo_group();
+        self.auto_closed_positions.clear();
         let moved: Vec<Cursor> = self
             .cursors
             .iter()
@@ -1178,6 +1451,7 @@ impl EditorTab {
 
     /// `cursorHome`: VS Code's "smart home" — first non-whitespace character, or column 0 when already there.
     pub fn move_home(&mut self, extend: bool) {
+        self.clear_desired_columns();
         self.move_cursors_with(extend, |this, c| {
             let rope = this.buffer.rope();
             let line = rope.char_to_line(c.head.min(rope.len_chars()));
@@ -1196,6 +1470,7 @@ impl EditorTab {
 
     /// `cursorEnd`: end of the line's content (before the line ending).
     pub fn move_end(&mut self, extend: bool) {
+        self.clear_desired_columns();
         self.move_cursors_with(extend, |this, c| {
             let rope = this.buffer.rope();
             let line = rope.char_to_line(c.head.min(rope.len_chars()));
@@ -1205,6 +1480,7 @@ impl EditorTab {
 
     /// `cursorTop` / `cursorBottom` (Ctrl+Home / Ctrl+End).
     pub fn move_document_edge(&mut self, end: bool, extend: bool) {
+        self.clear_desired_columns();
         self.move_cursors_with(extend, |this, _| if end { this.buffer.len_chars() } else { 0 });
         if !extend {
             self.cursors.truncate(1);
@@ -1213,30 +1489,14 @@ impl EditorTab {
 
     /// `cursorLeft`/`cursorRight`/`cursorUp`/`cursorDown` with Shift: extend the selection by one unit.
     pub fn extend_selection(&mut self, key: &str) {
+        if key == "up" || key == "down" {
+            self.move_vertical_impl(key == "down", true);
+            return;
+        }
+        self.clear_desired_columns();
         self.move_cursors_with(true, |this, c| match key {
             "left" => this.prev_boundary(c.head),
             "right" => this.next_boundary(c.head),
-            "up" | "down" if this.wrap.is_some() => this.row_target(c.head, key == "down"),
-            "up" | "down" => {
-                let pos = this.buffer.char_to_position(c.head);
-                let last_line = this.buffer.len_lines().saturating_sub(1);
-                let target_line = if key == "down" {
-                    (pos.line + 1).min(last_line)
-                } else {
-                    pos.line.saturating_sub(1)
-                };
-                if target_line == pos.line {
-                    let line_start = this.buffer.rope().line_to_char(pos.line);
-                    if key == "down" {
-                        line_start + this.buffer.line_content_len_chars(pos.line)
-                    } else {
-                        line_start
-                    }
-                } else {
-                    this.buffer
-                        .position_to_char(Position::new(target_line, pos.character_utf16))
-                }
-            }
             _ => c.head,
         });
     }
@@ -1348,7 +1608,8 @@ impl EditorTab {
 
     /// Lays out `line` in rows under the current wrapping (one row when wrapping is off).
     fn row_layout(&self, line: usize) -> RowLayout {
-        let raw: Vec<char> = line_without_eol(self.buffer.rope(), line).chars().collect();
+        let rope = self.buffer.rope();
+        let raw: Vec<char> = line_without_eol(&rope, line).chars().collect();
         let inlays = self.wrap_inlays.borrow();
         let hints = inlays.get(&line).map(Vec::as_slice).unwrap_or(&[]);
         let (text, map) = wrap::drawn_text(&raw, hints, self.tab_size);
@@ -1481,36 +1742,6 @@ impl EditorTab {
         }
     }
 
-    /// In-file Find Next (`Ctrl+F` / `F3`), wrapping around to the top of the document.
-    pub fn find_next(&mut self) -> bool {
-        if self.find_query.is_empty() {
-            return false;
-        }
-        let rope = self.buffer.rope();
-        let full = rope.to_string();
-        let needle = &self.find_query;
-        let from_char = self.primary_cursor().selection_range().end.min(rope.len_chars());
-        let from_byte = rope.char_to_byte(from_char);
-
-        let found_byte = full[from_byte..]
-            .find(needle.as_str())
-            .map(|off| from_byte + off)
-            .or_else(|| full.find(needle.as_str()));
-
-        if let Some(b_start) = found_byte {
-            let c_start = rope.byte_to_char(b_start);
-            let c_end = c_start + needle.chars().count();
-            self.cursors = vec![Cursor {
-                anchor: c_start,
-                head: c_end,
-            }];
-            self.ensure_primary_cursor_visible();
-            true
-        } else {
-            false
-        }
-    }
-
     /// Recomputes fold regions and quick-diff markers only when the buffer or HEAD text changed.
     fn ensure_view_cache(&self) {
         let head_key = self
@@ -1601,7 +1832,8 @@ impl EditorTab {
 
     /// Tokenizes `line` (whose start state must be known), storing its spans and the next line's state.
     fn tokenize_cached_line(&self, cache: &mut TokenizationCache, line: usize, theme: &VsCodeTheme) {
-        let text = line_without_eol(self.buffer.rope(), line);
+        let rope = self.buffer.rope();
+        let text = line_without_eol(&rope, line);
         let (tokens, next) = cache.grammar.tokenize_line(&text, &cache.states[line], line == 0);
         let spans = spans_from_tokens(&text, &tokens, theme, &mut cache.style_cache);
         if cache.spans.len() <= line {
@@ -1663,6 +1895,19 @@ impl EditorTab {
         let total_lines = rope.len_lines();
 
         let primary_pos = self.buffer.char_to_position(self.primary_cursor().head);
+        let primary_sel = self.primary_cursor().selection_range();
+        let bracket_pair = self.matching_brackets();
+        let active_find_matches = if self.find_open && !self.find_query.is_empty() {
+            Some(self.find_matches().0)
+        } else {
+            None
+        };
+        let find_scope = if self.find_open && self.find_options.find_in_selection {
+            self.find_selection_scope.clone()
+        } else {
+            None
+        };
+        let find_scope_bg = theme.color_or("editor.findRangeHighlightBackground", Rgba::new(0x3A, 0x3D, 0x41, 0x66));
         let mut out = Vec::with_capacity(self.visible_line_count);
         let mut line_idx = self.scroll_top_line.min(total_lines.saturating_sub(1));
         let mut skip_rows = self.scroll_top_row;
@@ -1673,7 +1918,7 @@ impl EditorTab {
             let fold_end = cache.folds.get(&line_idx).copied();
             let is_folded = self.folded_start_lines.contains(&line_idx) && fold_end.is_some();
 
-            let raw_line = line_without_eol(rope, line_idx);
+            let raw_line = line_without_eol(&rope, line_idx);
             let mut spans = match has_textmate.then(|| self.textmate_spans(line_idx, theme, deadline)) {
                 Some(Some(s)) => s,
                 Some(None) => {
@@ -1704,11 +1949,14 @@ impl EditorTab {
             let mut carets = Vec::new();
             let mut selections = Vec::new();
             let mut eol_selected = false;
+            let total_chars = rope.len_chars();
             for c in &self.cursors {
-                if (line_start..=line_end).contains(&c.head) {
-                    carets.push(c.head - line_start);
+                let head = c.head.min(total_chars);
+                let anchor = c.anchor.min(total_chars);
+                if (line_start..=line_end).contains(&head) {
+                    carets.push(head - line_start);
                 }
-                let r = c.selection_range();
+                let r = if head <= anchor { head..anchor } else { anchor..head };
                 if !r.is_empty() && r.start <= line_end && r.end > line_start {
                     let s = r.start.max(line_start) - line_start;
                     let e = r.end.min(line_end) - line_start;
@@ -1750,13 +1998,38 @@ impl EditorTab {
                 let e = if end.line == line_idx { utf16_col_to_char(&raw_line, end.character_utf16) } else { line_len };
                 s..e
             };
-            let backgrounds: Vec<(Range<usize>, Rgba)> = decorations
+            let mut backgrounds: Vec<(Range<usize>, Rgba)> = decorations
                 .highlights
                 .iter()
                 .filter(|h| h.start.line <= line_idx && line_idx <= h.end.line)
                 .map(|h| (to_chars(&h.start, &h.end), h.color))
                 .filter(|(r, _)| r.end > r.start)
                 .collect();
+            if let Some(scope) = &find_scope
+                && scope.start < line_end
+                && scope.end > line_start
+            {
+                let s = scope.start.max(line_start) - line_start;
+                let e = scope.end.min(line_end) - line_start;
+                if e > s {
+                    backgrounds.push((s..e, find_scope_bg));
+                }
+            }
+            let mut line_find_matches: Vec<(Range<usize>, bool)> = Vec::new();
+            if let Some(matches) = &active_find_matches {
+                // Binary search to first match whose end > line_start
+                let first = matches.partition_point(|r| r.end <= line_start);
+                for r in &matches[first..] {
+                    if r.start >= line_end {
+                        break;
+                    }
+                    let s = r.start.max(line_start) - line_start;
+                    let e = r.end.min(line_end) - line_start;
+                    if e > s {
+                        line_find_matches.push((s..e, *r == primary_sel));
+                    }
+                }
+            }
             let mut inlays: Vec<(usize, String, Rgba, Rgba)> = decorations
                 .inlays
                 .iter()
@@ -1774,7 +2047,31 @@ impl EditorTab {
                 .map(|f| (to_chars(&f.start, &f.end), f.color, f.italic, f.bold))
                 .filter(|(r, ..)| r.end > r.start)
                 .collect();
-            let deco = LineDecorations { carets: carets.clone(), selections, squiggles: line_squiggles, backgrounds, inlays, foregrounds };
+            let mut bracket_matches = Vec::new();
+            if let Some((b1, b2)) = bracket_pair {
+                for b in [b1, b2] {
+                    if b >= line_start && b < line_end {
+                        bracket_matches.push(b - line_start);
+                    }
+                }
+            }
+            let line_ime = self
+                .ime_marked_range
+                .as_ref()
+                .filter(|r| r.start < line_end && r.end > line_start)
+                .map(|r| (r.start.max(line_start) - line_start)..(r.end.min(line_end) - line_start))
+                .filter(|r| !r.is_empty());
+            let deco = LineDecorations {
+                carets: carets.clone(),
+                selections,
+                squiggles: line_squiggles,
+                backgrounds,
+                inlays,
+                foregrounds,
+                bracket_matches,
+                find_matches: line_find_matches,
+                ime_marked: line_ime,
+            };
             let segments = build_segments(&spans, &deco, self.tab_size);
             // A caret at the end of the line is drawn before trailing virtual text instead.
             let caret_at_end = carets.contains(&line_len) && !segments.iter().any(|s| s.inlay && s.caret_before);
@@ -1795,6 +2092,7 @@ impl EditorTab {
                 row_start: 0,
                 row_indent: 0,
                 last_row: true,
+                indent_guides: Vec::new(),
             };
             let breaks = self.wrap.and_then(|config| {
                 let drawn: Vec<char> = line.segments.iter().flat_map(|s| s.text.chars()).collect();
@@ -1829,6 +2127,7 @@ impl EditorTab {
                             row_start: range.start,
                             row_indent: if row == 0 { 0 } else { breaks.indent },
                             last_row: last,
+                            indent_guides: Vec::new(),
                         });
                     }
                     skip_rows = 0;
@@ -1838,6 +2137,15 @@ impl EditorTab {
             match fold_end {
                 Some(end) if is_folded => line_idx = end + 1,
                 _ => line_idx += 1,
+            }
+        }
+        let vis_indices: Vec<usize> = out.iter().filter(|l| l.wrap_row == 0).map(|l| l.line_index).collect();
+        let guides = editing::compute_indent_guides(&rope, &vis_indices, primary_pos.line, self.tab_size);
+        for vline in &mut out {
+            if vline.wrap_row == 0
+                && let Some(g) = guides.get(&vline.line_index)
+            {
+                vline.indent_guides = g.clone();
             }
         }
         self.tokenization_pending.set(pending);
@@ -2132,6 +2440,32 @@ mod tests {
         assert_eq!(tab.buffer.text(), "");
         tab.redo();
         assert_eq!(tab.buffer.text(), "abcd");
+    }
+
+    #[test]
+    fn test_share_view_syncs_buffer_and_detects_disk_conflict() {
+        let reg = SyntaxRegistry::new();
+        let path = std::env::temp_dir().join(format!("sabicode_conflict_{}.rs", std::process::id()));
+        std::fs::write(&path, "let a = 1;\n").unwrap();
+        let left = EditorTab::open_file(&path, &reg).unwrap();
+        let mut right = left.share_view();
+        assert_ne!(left.id, right.id, "split view gets a fresh tab id");
+        assert!(left.buffer.ptr_eq(&right.buffer));
+
+        // Typing in right updates left immediately and marks both dirty.
+        right.cursors = vec![Cursor::new(10)];
+        right.insert_text(" // edit");
+        assert_eq!(left.buffer.text(), "let a = 1; // edit\n");
+        assert!(left.is_dirty() && right.is_dirty());
+        assert_eq!(left.check_disk_conflict(), None);
+
+        // External write changes length -> DiskConflict::Modified detected!
+        std::fs::write(&path, "let a = 999999;\n").unwrap();
+        assert_eq!(left.check_disk_conflict(), Some(DiskConflict::Modified));
+
+        // External delete -> DiskConflict::Deleted detected!
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(left.check_disk_conflict(), Some(DiskConflict::Deleted));
     }
 }
 

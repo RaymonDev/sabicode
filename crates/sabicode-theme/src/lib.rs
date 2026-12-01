@@ -59,14 +59,17 @@ pub mod codicons {
     pub const SYMBOL_STRUCT: &str = "\u{ea91}";
     pub const GO_TO_FILE: &str = "\u{ea94}";
     pub const SYMBOL_ENUM: &str = "\u{ea95}";
+    pub const ARROW_DOWN: &str = "\u{ea9a}";
     pub const ARROW_LEFT: &str = "\u{ea9b}";
     pub const ARROW_RIGHT: &str = "\u{ea9c}";
+    pub const ARROW_UP: &str = "\u{eaa1}";
     pub const BELL: &str = "\u{eaa2}";
     pub const BUG: &str = "\u{eaaf}";
     pub const CASE_SENSITIVE: &str = "\u{eab1}";
     pub const CHECK: &str = "\u{eab2}";
     pub const CHEVRON_DOWN: &str = "\u{eab4}";
     pub const CHEVRON_RIGHT: &str = "\u{eab6}";
+    pub const CHEVRON_UP: &str = "\u{eab7}";
     pub const CHROME_CLOSE: &str = "\u{eab8}";
     pub const CHROME_MAXIMIZE: &str = "\u{eab9}";
     pub const CHROME_MINIMIZE: &str = "\u{eaba}";
@@ -79,8 +82,11 @@ pub mod codicons {
     pub const CODE: &str = "\u{eac4}";
     pub const COLLAPSE_ALL: &str = "\u{eac5}";
     pub const DASH: &str = "\u{eacc}";
+    pub const DIFF: &str = "\u{eae1}";
+    pub const DIFF_SINGLE: &str = "\u{ec22}";
     pub const DISCARD: &str = "\u{eae2}";
     pub const EMPTY_WINDOW: &str = "\u{eae4}";
+    pub const EXCLUDE: &str = "\u{eae5}";
     pub const EXTENSIONS: &str = "\u{eae6}";
     pub const FILES: &str = "\u{eaf0}";
     pub const FILTER: &str = "\u{eaf1}";
@@ -104,6 +110,7 @@ pub mod codicons {
     pub const SYMBOL_SNIPPET: &str = "\u{eb66}";
     pub const WHOLE_WORD: &str = "\u{eb7e}";
     pub const LIST_FLAT: &str = "\u{eb84}";
+    pub const LIST_SELECTION: &str = "\u{eb85}";
     pub const LIST_TREE: &str = "\u{eb86}";
     pub const DEBUG_ALT: &str = "\u{eb91}";
     pub const ACCOUNT: &str = "\u{eb99}";

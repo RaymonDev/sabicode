@@ -10,9 +10,9 @@ use super::*;
 
 /// Whole lines `start..=end` touched by one or more cursors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LineBlock {
-    start: usize,
-    end: usize,
+pub(crate) struct LineBlock {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 /// Shift of the document position `pos` after applying `edits` (expressed against the old document).
@@ -44,27 +44,30 @@ fn index_of(hay: &[char], needle: &[char], from: isize) -> Option<usize> {
 
 impl EditorTab {
     /// Applies `edits` as one undo step and places `cursors` (already in post-edit offsets).
-    fn apply_edits_with_cursors(&mut self, mut edits: Vec<TextEdit>, cursors: Vec<Cursor>) {
+    pub(crate) fn apply_edits_with_cursors(&mut self, mut edits: Vec<TextEdit>, cursors: Vec<Cursor>) {
         if edits.is_empty() {
             return;
         }
+        self.clear_desired_columns();
+        let cursors_before: Vec<(usize, usize)> = self.cursors.iter().map(|c| (c.anchor, c.head)).collect();
         edits.sort_by_key(|e| e.range.start);
-        self.buffer.apply_edits_with_undo(edits, false);
+        self.buffer.apply_edits_with_cursors_and_undo(edits, false, cursors_before, Vec::new());
         let max = self.buffer.len_chars();
         self.cursors = cursors
             .into_iter()
             .map(|c| Cursor { head: c.head.min(max), anchor: c.anchor.min(max) })
             .collect();
         self.dedup_cursors();
+        self.update_last_undo_cursors_after();
         self.ensure_primary_cursor_visible();
         self.last_edit = None;
     }
 
-    fn line_end(&self, line: usize) -> usize {
+    pub(crate) fn line_end(&self, line: usize) -> usize {
         self.buffer.rope().line_to_char(line) + self.buffer.line_content_len_chars(line)
     }
 
-    fn line_of(&self, pos: usize) -> usize {
+    pub(crate) fn line_of(&self, pos: usize) -> usize {
         let rope = self.buffer.rope();
         rope.char_to_line(pos.min(rope.len_chars()))
     }
@@ -81,7 +84,7 @@ impl EditorTab {
     }
 
     /// Line blocks of all cursors, sorted; blocks sharing a line (or touching, with `adjacent`) are joined.
-    fn line_blocks(&self, adjacent: bool) -> Vec<LineBlock> {
+    pub(crate) fn line_blocks(&self, adjacent: bool) -> Vec<LineBlock> {
         let mut blocks: Vec<LineBlock> = self.cursors.iter().map(|c| self.cursor_lines(c)).collect();
         blocks.sort_by_key(|b| (b.start, b.end));
         let mut out: Vec<LineBlock> = Vec::new();
@@ -220,8 +223,8 @@ impl EditorTab {
             let r = c.selection_range();
             let (start_line, end_line) = (self.line_of(r.start), self.line_of(r.end));
             let (start_base, end_base) = (rope.line_to_char(start_line), rope.line_to_char(end_line));
-            let start_text: Vec<char> = line_without_eol(rope, start_line).chars().collect();
-            let end_text: Vec<char> = line_without_eol(rope, end_line).chars().collect();
+            let start_text: Vec<char> = line_without_eol(&rope, start_line).chars().collect();
+            let end_text: Vec<char> = line_without_eol(&rope, end_line).chars().collect();
             let (start_col, end_col) = (r.start - start_base, r.end - end_base);
 
             let mut found = last_index_of(&start_text, &open, (start_col + open.len()) as isize)
@@ -409,49 +412,6 @@ impl EditorTab {
         if !r.is_empty() && self.line_of(r.start) == self.line_of(r.end) {
             self.find_query = self.buffer.rope().slice(r).to_string();
         }
-    }
-
-    /// `editor.action.previousMatchFindAction`, wrapping around to the end of the document.
-    pub fn find_previous(&mut self) -> bool {
-        if self.find_query.is_empty() {
-            return false;
-        }
-        let rope = self.buffer.rope();
-        let text = rope.to_string();
-        let before = rope.char_to_byte(self.primary_cursor().selection_range().start.min(rope.len_chars()));
-        let found = text[..before].rfind(&self.find_query).or_else(|| text.rfind(&self.find_query));
-        let Some(b) = found else { return false };
-        let start = rope.byte_to_char(b);
-        self.cursors = vec![Cursor { anchor: start, head: start + self.find_query.chars().count() }];
-        self.ensure_primary_cursor_visible();
-        true
-    }
-
-    /// `editor.action.replaceOne`: replaces the selected match and goes to the next one; with no match
-    /// selected it only goes to the next one.
-    pub fn replace_one(&mut self) -> bool {
-        let r = self.primary_cursor().selection_range();
-        if !self.find_query.is_empty() && self.buffer.rope().slice(r.clone()) == self.find_query.as_str() {
-            let edit = TextEdit { range: r.clone(), new_text: self.replace_text.clone() };
-            let caret = r.start + edit.new_text.chars().count();
-            self.apply_edits_with_cursors(vec![edit], vec![Cursor::new(caret)]);
-        }
-        self.find_next()
-    }
-
-    /// `editor.action.replaceAll`; returns the number of replacements.
-    pub fn replace_all(&mut self) -> usize {
-        let edits: Vec<TextEdit> = self
-            .matches_of(&self.find_query)
-            .into_iter()
-            .map(|range| TextEdit { range, new_text: self.replace_text.clone() })
-            .collect();
-        let count = edits.len();
-        if count > 0 {
-            let caret = map_offset(self.primary_cursor().head, &edits);
-            self.apply_edits_with_cursors(edits, vec![Cursor::new(caret)]);
-        }
-        count
     }
 
     /// `editor.action.jumpToBracket`: from a bracket to its pair, else to the end of the enclosing pair, else

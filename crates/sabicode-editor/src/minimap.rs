@@ -20,11 +20,12 @@ pub struct MinimapLayout {
 }
 
 /// One line of the minimap: non-blank runs as `(first column, end column, color)`, in visual columns
-/// (tabs expanded), plus the line's change marker.
+/// (tabs expanded), plus the line's change marker and whether it has a Find match.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MinimapLine {
     pub runs: Vec<(u32, u32, Rgba)>,
     pub diff: Option<GutterDiffKind>,
+    pub has_find_match: bool,
 }
 
 /// What the minimap shows for one layout. Cached until the text, the theme, the layout or the
@@ -44,6 +45,7 @@ pub(crate) struct MinimapKey {
     max_columns: usize,
     tokenized: usize,
     head: Option<(usize, usize)>,
+    find_key: Option<(String, FindOptions, Option<Range<usize>>)>,
 }
 
 /// Time spent per frame tokenizing lines that only the minimap shows (the rest comes on later frames).
@@ -120,6 +122,13 @@ impl EditorTab {
         self.ensure_view_cache();
         let has_textmate = self.sync_token_cache(theme);
         let tokenized = self.token_cache.borrow().as_ref().map_or(0, |c| c.states.len());
+        let find_key = (self.find_open && !self.find_query.is_empty()).then(|| {
+            (
+                self.find_query.clone(),
+                self.find_options,
+                self.find_options.find_in_selection.then(|| self.find_selection_scope.clone()).flatten(),
+            )
+        });
         let key = MinimapKey {
             version: self.buffer.version(),
             theme: theme.name.clone(),
@@ -128,6 +137,7 @@ impl EditorTab {
             max_columns,
             tokenized,
             head: self.git_head_text.as_deref().map(|s| (s.as_ptr() as usize, s.len())),
+            find_key,
         };
         if let Some((cached_key, lines)) = self.minimap_cache.borrow().as_ref()
             && *cached_key == key
@@ -138,6 +148,17 @@ impl EditorTab {
         let background = theme.color_or("minimap.background", theme.color_or("editor.background", Rgba::new(0x1F, 0x1F, 0x1F, 0xFF)));
         let rope = self.buffer.rope();
         let end = (first_line + rows).min(rope.len_lines());
+        let mut find_match_lines: HashSet<usize> = HashSet::new();
+        if self.find_open && !self.find_query.is_empty() {
+            let (matches, _) = self.find_matches();
+            for r in matches.iter() {
+                let s = rope.char_to_line(r.start.min(rope.len_chars()));
+                let e = rope.char_to_line(r.end.saturating_sub(1).min(rope.len_chars()));
+                for l in s.max(first_line)..=e.min(end.saturating_sub(1)) {
+                    find_match_lines.insert(l);
+                }
+            }
+        }
         let deadline = Instant::now() + MINIMAP_TOKENIZATION_BUDGET;
         let mut pending = false;
         let mut lines = Vec::with_capacity(end - first_line);
@@ -162,11 +183,12 @@ impl EditorTab {
                     }
                 }
                 let runs = runs.unwrap_or_else(|| {
-                    let spans = highlight_line(&line_without_eol(rope, line), &self.language.id, theme);
+                    let spans = highlight_line(&line_without_eol(&rope, line), &self.language.id, theme);
                     line_runs(&spans, self.tab_size.max(1), max_columns, background)
                 });
                 let diff = view.as_ref().and_then(|v| v.diff_markers.get(&line).copied());
-                lines.push(MinimapLine { runs, diff });
+                let has_find_match = find_match_lines.contains(&line);
+                lines.push(MinimapLine { runs, diff, has_find_match });
             }
         }
         if pending {

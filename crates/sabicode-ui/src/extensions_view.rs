@@ -773,14 +773,14 @@ impl SabiWorkbench {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w(px(0.0))
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(if query.is_empty() { tc(0x868686) } else { tc(0xCCCCCC) })
-                                    .child(if query.is_empty() {
-                                        SharedString::from("Search Extensions in Marketplace")
-                                    } else {
-                                        SharedString::from(format!("{query}{}", if focused { "|" } else { "" }))
-                                    }),
+                                    .child(self.render_text_input(
+                                        InputFocus::ExtensionsSearch,
+                                        &query,
+                                        "Search Extensions in Marketplace",
+                                        focused,
+                                    )),
                             )
                             .children((!query.is_empty()).then(|| {
                                 div()

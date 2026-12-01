@@ -20,8 +20,8 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, AppContext, Context, MouseButton, PathPromptOptions, PromptLevel, SharedString, div, prelude::*, px};
-use sabicode_core::session::{Recent, Session, SessionTab};
-use sabicode_editor::EditorTab;
+use sabicode_core::session::{HotExitEntry, HotExitManifest, Recent, Session, SessionTab};
+use sabicode_editor::{DiskConflict, EditorTab, read_disk_stamp};
 
 use crate::palette::tc;
 use crate::{InputFocus, QuickInputMode, SabiWorkbench};
@@ -46,9 +46,12 @@ pub struct FilesState {
     /// Entry picked in Open Recent, opened by `sabicode.files.openRecentPick`.
     pending_recent: Option<RecentItem>,
     /// Next `Untitled-N` number.
-    untitled: usize,
-    /// Fingerprint of the last saved session (open editors + active one).
+    pub(crate) untitled: usize,
+    /// Fingerprint of the last saved session (open editors + active one + layout).
     session_sig: u64,
+    /// Hot Exit backup fingerprint and debounce timestamp.
+    hot_exit_sig: u64,
+    hot_exit_dirty_since: Option<Instant>,
     /// This window's entry for later launches, and the requests they sent.
     pub instance: Option<sabicode_core::instance::Registration>,
     pub instance_rx: Option<Receiver<sabicode_core::instance::OpenRequest>>,
@@ -74,7 +77,7 @@ struct RecentItem {
 impl FilesState {
     /// Remembers an editor that is about to close.
     pub(crate) fn note_closed(&mut self, tab: &EditorTab) {
-        let Some(path) = tab.file_path.clone().filter(|_| tab.webview.is_none()) else { return };
+        let Some(path) = tab.file_path.clone().filter(|_| tab.webview.is_none() && tab.diff.is_none()) else { return };
         let position = tab.buffer.char_to_position(tab.primary_cursor().head.min(tab.buffer.len_chars()));
         self.closed.retain(|c| c.path != path);
         self.closed.push(SessionTab { path, line: position.line, column: position.character_utf16 });
@@ -172,28 +175,131 @@ impl SabiWorkbench {
         true
     }
 
-    /// Ctrl+S: saves the active editor, asking for a name when it is untitled.
+    /// Ctrl+S: saves the active editor, asking for a name when untitled, or warning if the file
+    /// changed externally on disk while dirty.
     fn files_save_active(&mut self, cx: &mut Context<Self>) {
-        match self.active_tab().map(|t| (t.id, t.file_path.is_none() && t.webview.is_none())) {
-            Some((id, true)) => self.files_save_as(id, cx, None),
-            Some(_) => self.save_active_tab(),
-            None => {}
+        if self.active_tab().is_some_and(|t| t.diff.as_ref().is_some_and(|d| d.modified_readonly)) {
+            self.status_message = "Staged index diff is read-only.".into();
+            return;
+        }
+        let Some((id, untitled, conflict, title)) = self.active_tab().map(|t| {
+            let c = t.disk_conflict.or_else(|| t.check_disk_conflict());
+            (t.id, t.file_path.is_none() && t.webview.is_none(), c, t.title.clone())
+        }) else {
+            return;
+        };
+        if untitled {
+            self.files_save_as(id, cx, None);
+            return;
+        }
+        if let Some(conflict) = conflict {
+            if let Some(path) = self.tab_by_id(id).and_then(|t| t.file_path.clone()) {
+                self.set_disk_conflict_for_path(&path, Some(conflict));
+            }
+            let Some(window) = self.files.window else {
+                self.save_active_tab();
+                return;
+            };
+            let (msg, detail, buttons) = match conflict {
+                DiskConflict::Modified => (
+                    format!("The content of {title} is newer on disk."),
+                    "Choose Overwrite to save your changes over the file on disk, or Revert to load the version from disk.".to_string(),
+                    ["Overwrite", "Revert", "Cancel"],
+                ),
+                DiskConflict::Deleted => (
+                    format!("{title} was deleted from disk."),
+                    "Choose Save to recreate the file with your current edits.".to_string(),
+                    ["Save", "Cancel", ""],
+                ),
+            };
+            cx.spawn(async move |this, cx| {
+                let Ok(rx) = cx.update_window(window, |_, window, cx| {
+                    if conflict == DiskConflict::Deleted {
+                        window.prompt(PromptLevel::Warning, &msg, Some(&detail), &["Save", "Cancel"], cx)
+                    } else {
+                        window.prompt(PromptLevel::Warning, &msg, Some(&detail), &buttons, cx)
+                    }
+                }) else {
+                    return;
+                };
+                let Ok(answer) = rx.await else { return };
+                let _ = this.update(cx, |wb, cx| {
+                    match (conflict, answer) {
+                        (_, 0) => wb.force_save_tab(id),
+                        (DiskConflict::Modified, 1) => {
+                            wb.activate_tab_by_id(id);
+                            wb.files_revert();
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        self.save_active_tab();
+    }
+
+    /// Saves tab `id` unconditionally (after user confirms Overwrite / Save to Recreate).
+    pub(crate) fn force_save_tab(&mut self, id: u64) {
+        if let Some(path) = self.tab_by_id(id).and_then(|t| t.file_path.clone()) {
+            self.set_disk_conflict_for_path(&path, None);
+        }
+        let saved_active = (self.focused_group, self.active_tab_idx, self.active_split_tab_idx);
+        if self.activate_tab_by_id(id) {
+            self.save_active_tab();
+            (self.focused_group, self.active_tab_idx, self.active_split_tab_idx) = saved_active;
         }
     }
 
-    /// Revert File: drops the unsaved changes and loads the file from disk again.
-    fn files_revert(&mut self) {
+    pub(crate) fn set_disk_conflict_for_path(&mut self, path: &Path, conflict: Option<DiskConflict>) {
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+            if tab.file_path.as_deref() == Some(path) {
+                tab.disk_conflict = conflict;
+            }
+        }
+    }
+
+    pub(crate) fn sync_disk_stamp_for_path(&mut self, path: &Path) {
+        let stamp = read_disk_stamp(path);
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+            if tab.file_path.as_deref() == Some(path) {
+                tab.disk_stamp = stamp;
+                tab.disk_conflict = None;
+            }
+        }
+    }
+
+    /// Revert File: drops the unsaved changes and loads the file from disk again across all split panes.
+    pub(crate) fn files_revert(&mut self) {
         let registry = std::sync::Arc::clone(&self.syntax_registry);
-        let Some(tab) = self.active_tab_mut().filter(|t| t.webview.is_none()) else { return };
-        let Some(path) = tab.file_path.clone() else { return };
+        let Some((path, position)) = self.active_tab().filter(|t| t.webview.is_none()).and_then(|t| {
+            let p = t.file_path.clone()?;
+            let pos = t.buffer.char_to_position(t.primary_cursor().head.min(t.buffer.len_chars()));
+            Some((p, pos))
+        }) else {
+            return;
+        };
         match sabicode_fs::read_text_file(&path) {
             Ok(decoded) => {
-                let position = tab.buffer.char_to_position(tab.primary_cursor().head.min(tab.buffer.len_chars()));
-                tab.buffer = sabicode_buffer::TextBuffer::from_text(&decoded.text);
-                tab.encoding = decoded.encoding;
-                tab.break_undo_group();
-                tab.attach_syntax(&registry);
-                tab.reveal_line_column(position.line, position.character_utf16);
+                let stamp = read_disk_stamp(&path);
+                if let Some(tab) = self.active_tab_mut() {
+                    // Replace in-place so all split views sharing this buffer update together.
+                    tab.buffer.replace_all_text(&decoded.text);
+                    tab.encoding = decoded.encoding;
+                    tab.break_undo_group();
+                    tab.attach_syntax(&registry);
+                    tab.reveal_line_column(position.line, position.character_utf16);
+                }
+                for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+                    if t.file_path.as_deref() == Some(path.as_path()) {
+                        t.encoding = decoded.encoding;
+                        t.disk_stamp = stamp;
+                        t.disk_conflict = None;
+                        t.clamp_cursors();
+                    }
+                }
                 self.status_message = format!("Reverted {}", display_name(&path));
                 self.lsp_sync_all();
                 self.refresh_git_state();
@@ -254,12 +360,25 @@ impl SabiWorkbench {
             self.status_message = format!("{} is already open.", display_name(&folder));
             return;
         }
+        if self.hot_exit_mode() == "onExitAndWindowClose" {
+            self.files_save_session();
+            self.files_flush_hot_exit();
+            match spawn_window(&folder) {
+                Ok(()) => {
+                    self.files.closing = true;
+                    cx.quit();
+                }
+                Err(e) => self.status_message = format!("Could not open {}: {e}", folder.display()),
+            }
+            return;
+        }
         let dirty = self.dirty_tab_ids();
         self.confirm_unsaved(
             dirty,
             cx,
             Box::new(move |wb, cx| {
                 wb.files_save_session();
+                HotExitManifest::clear_workspace(&wb.workspace_root);
                 match spawn_window(&folder) {
                     Ok(()) => {
                         wb.files.closing = true;
@@ -353,9 +472,11 @@ impl SabiWorkbench {
     pub(crate) fn render_recent_rows(&self, cx: &mut Context<Self>) -> Vec<gpui::Div> {
         let selected = self.quick_input_selected_idx;
         let quick_bg = self.c("quickInput.background", 0x222222);
+        let first = (selected + 1).saturating_sub(14);
         self.recent_filtered()
             .into_iter()
             .enumerate()
+            .skip(first)
             .take(14)
             .map(|(idx, item)| {
                 let is_sel = idx == selected;
@@ -487,15 +608,40 @@ impl SabiWorkbench {
     // Closing editors and the window
     // ----------------------------------------------------------------------------------------------
 
-    /// Closes an editor the user asked to close, offering to save unsaved changes first.
+    /// Returns true if another open tab (not in `closing`) shares the same `TextBuffer` as `tab`.
+    fn buffer_open_elsewhere(&self, tab: &EditorTab, closing: &[u64]) -> bool {
+        self.tabs
+            .iter()
+            .chain(self.split_tabs.iter())
+            .any(|other| !closing.contains(&other.id) && other.id != tab.id && other.buffer.ptr_eq(&tab.buffer))
+    }
+
+    /// Closes an editor the user asked to close, offering to save unsaved changes only when this is
+    /// the last view of a dirty buffer.
     pub(crate) fn files_request_close_tab(&mut self, id: u64, cx: &mut Context<Self>) {
-        let dirty: Vec<u64> = self.tab_by_id(id).filter(|t| t.is_dirty()).map(|t| t.id).into_iter().collect();
+        let dirty: Vec<u64> = self
+            .tab_by_id(id)
+            .filter(|t| t.is_dirty() && !self.buffer_open_elsewhere(t, &[id]))
+            .map(|t| t.id)
+            .into_iter()
+            .collect();
         self.confirm_unsaved(dirty, cx, Box::new(move |wb, _| wb.close_tab_by_id(id)));
     }
 
-    /// Closes editors `ids`, asking once about the ones with unsaved changes.
+    /// Closes editors `ids`, asking once about the ones whose buffers have no remaining open view.
     fn files_close_tabs(&mut self, ids: Vec<u64>, cx: &mut Context<Self>) {
-        let dirty: Vec<u64> = ids.iter().copied().filter(|id| self.tab_by_id(*id).is_some_and(EditorTab::is_dirty)).collect();
+        let mut dirty: Vec<u64> = Vec::new();
+        for &id in &ids {
+            if let Some(tab) = self.tab_by_id(id)
+                && tab.is_dirty()
+                && !self.buffer_open_elsewhere(tab, &ids)
+                && !dirty
+                    .iter()
+                    .any(|&d| self.tab_by_id(d).is_some_and(|dt| dt.buffer.ptr_eq(&tab.buffer)))
+            {
+                dirty.push(id);
+            }
+        }
         self.confirm_unsaved(
             dirty,
             cx,
@@ -507,6 +653,100 @@ impl SabiWorkbench {
         );
     }
 
+    /// `files.hotExit`: `"off"`, `"onExit"` (default), or `"onExitAndWindowClose"`.
+    pub(crate) fn hot_exit_mode(&self) -> String {
+        self.config.get_str("files.hotExit").unwrap_or_else(|| "onExit".into())
+    }
+
+    /// Collects all dirty file-backed buffers (deduplicated across split panes) and untitled tabs.
+    fn hot_exit_items(&self) -> Vec<(HotExitEntry, String)> {
+        let mut out: Vec<(HotExitEntry, String)> = Vec::new();
+        let mut seen_buffers: Vec<sabicode_buffer::TextBuffer> = Vec::new();
+        let mut idx = 0usize;
+        for (group, list) in [(0usize, &self.tabs), (1usize, &self.split_tabs)] {
+            for tab in list {
+                if tab.webview.is_some() || tab.diff.as_ref().is_some_and(|d| d.modified_readonly) {
+                    continue;
+                }
+                let is_untitled_with_content = tab.file_path.is_none() && (!tab.buffer.text().is_empty() || tab.is_dirty());
+                if !tab.is_dirty() && !is_untitled_with_content {
+                    continue;
+                }
+                if seen_buffers.iter().any(|b| b.ptr_eq(&tab.buffer)) {
+                    continue;
+                }
+                seen_buffers.push(tab.buffer.share());
+                let pos = tab.buffer.char_to_position(tab.primary_cursor().head.min(tab.buffer.len_chars()));
+                let entry = HotExitEntry {
+                    backup_id: format!("backup-{idx}"),
+                    title: tab.title.clone(),
+                    file_path: tab.file_path.clone(),
+                    group,
+                    language_id: tab.language.id.clone(),
+                    line: pos.line,
+                    column: pos.character_utf16,
+                };
+                out.push((entry, tab.buffer.text()));
+                idx += 1;
+            }
+        }
+        out
+    }
+
+    fn hot_exit_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (group, list) in [(0usize, &self.tabs), (1usize, &self.split_tabs)] {
+            for tab in list {
+                if tab.webview.is_some() || tab.diff.as_ref().is_some_and(|d| d.modified_readonly) {
+                    continue;
+                }
+                if tab.is_dirty() || tab.file_path.is_none() {
+                    group.hash(&mut h);
+                    tab.file_path.hash(&mut h);
+                    tab.title.hash(&mut h);
+                    tab.buffer.version().hash(&mut h);
+                    tab.is_dirty().hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// Synchronously writes (or clears) Hot Exit backups for this workspace.
+    pub(crate) fn files_flush_hot_exit(&mut self) {
+        self.files.hot_exit_dirty_since = None;
+        self.files.hot_exit_sig = self.hot_exit_signature();
+        if self.hot_exit_mode() == "off" {
+            HotExitManifest::clear_workspace(&self.workspace_root);
+            return;
+        }
+        let items = self.hot_exit_items();
+        HotExitManifest::save_workspace(&self.workspace_root, &items, HotExitManifest::ticket());
+    }
+
+    /// Called by the pump: debounces Hot Exit backup writes (~1s after edits) so sudden crashes recover too.
+    pub(crate) fn files_hot_exit_tick(&mut self) {
+        if self.hot_exit_mode() == "off" {
+            return;
+        }
+        let sig = self.hot_exit_signature();
+        if sig != self.files.hot_exit_sig {
+            self.files.hot_exit_sig = sig;
+            self.files.hot_exit_dirty_since = Some(Instant::now());
+        } else if self
+            .files
+            .hot_exit_dirty_since
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1000))
+        {
+            self.files.hot_exit_dirty_since = None;
+            let items = self.hot_exit_items();
+            let root = self.workspace_root.clone();
+            let ticket = HotExitManifest::ticket();
+            std::thread::spawn(move || HotExitManifest::save_workspace(&root, &items, ticket));
+        }
+    }
+
     /// The window's close button, Close Window and Exit.
     pub(crate) fn files_close_window(&mut self, cx: &mut Context<Self>) {
         if self.files_should_close(cx) {
@@ -515,12 +755,18 @@ impl SabiWorkbench {
         }
     }
 
-    /// Whether the window may close now; with unsaved changes it asks first (and closes afterwards).
+    /// Whether the window may close now. When `files.hotExit` is enabled (`onExit` / `onExitAndWindowClose`),
+    /// dirty and untitled buffers are flushed to disk backups and the window closes immediately without prompting.
     pub(crate) fn files_should_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.files.closing {
             return true;
         }
         self.files_save_session();
+        if self.hot_exit_mode() != "off" {
+            self.files_flush_hot_exit();
+            return true;
+        }
+        HotExitManifest::clear_workspace(&self.workspace_root);
         let dirty = self.dirty_tab_ids();
         if dirty.is_empty() {
             return true;
@@ -590,22 +836,43 @@ impl SabiWorkbench {
     // Session
     // ----------------------------------------------------------------------------------------------
 
-    /// The editors to remember for this workspace (file-backed text editors, both groups).
+    /// The editors and layout geometry to remember for this workspace (file-backed text editors, both groups).
     fn session_snapshot(&self) -> Session {
-        let mut tabs: Vec<SessionTab> = Vec::new();
-        for tab in self.tabs.iter().chain(self.split_tabs.iter()) {
-            let Some(path) = tab.file_path.clone() else { continue };
-            if tab.webview.is_some() || tabs.iter().any(|t| t.path == path) {
-                continue;
+        let collect_group = |list: &[EditorTab], active_idx: usize| -> (Vec<SessionTab>, usize) {
+            let mut out = Vec::new();
+            let mut active = 0usize;
+            for (idx, tab) in list.iter().enumerate() {
+                let Some(path) = tab.file_path.clone() else { continue };
+                if tab.webview.is_some() || tab.diff.is_some() || out.iter().any(|t: &SessionTab| t.path == path) {
+                    continue;
+                }
+                if idx == active_idx {
+                    active = out.len();
+                }
+                let rope = tab.buffer.rope();
+                let head = tab.primary_cursor().head.min(rope.len_chars());
+                let line = rope.char_to_line(head);
+                out.push(SessionTab { path, line, column: head - rope.line_to_char(line) });
             }
-            let rope = tab.buffer.rope();
-            let head = tab.primary_cursor().head.min(rope.len_chars());
-            let line = rope.char_to_line(head);
-            tabs.push(SessionTab { path, line, column: head - rope.line_to_char(line) });
+            (out, active)
+        };
+        let (tabs, active) = collect_group(&self.tabs, self.active_tab_idx);
+        let (split_tabs, active_split) = if self.split_editor_active {
+            collect_group(&self.split_tabs, self.active_split_tab_idx)
+        } else {
+            (Vec::new(), 0)
+        };
+        Session {
+            tabs,
+            active,
+            split_tabs,
+            active_split,
+            split_open: self.split_editor_active && !self.split_tabs.is_empty(),
+            focused_group: self.focused_group,
+            sidebar_width: Some(self.sidebar_width.round().max(170.0) as u32),
+            panel_height: Some(self.panel_height.round().max(100.0) as u32),
+            split_ratio_pct: Some((self.split_ratio * 1000.0).round().clamp(150.0, 850.0) as u16),
         }
-        let active_path = self.active_tab().and_then(|t| t.file_path.clone());
-        let active = active_path.and_then(|p| tabs.iter().position(|t| t.path == p)).unwrap_or(0);
-        Session { tabs, active }
     }
 
     pub(crate) fn files_save_session(&mut self) {
@@ -656,7 +923,11 @@ impl SabiWorkbench {
         let mut due = Vec::new();
         let mut dirty = Vec::new();
         for tab in self.tabs.iter().chain(self.split_tabs.iter()) {
-            if !tab.buffer.is_dirty() || tab.file_path.is_none() || tab.webview.is_some() {
+            if !tab.buffer.is_dirty()
+                || tab.file_path.is_none()
+                || tab.webview.is_some()
+                || tab.diff.as_ref().is_some_and(|d| d.modified_readonly)
+            {
                 continue;
             }
             dirty.push(tab.id);
@@ -691,15 +962,23 @@ impl SabiWorkbench {
         }
     }
 
-    /// Saves a file editor without dialogs or messages (Auto Save). Untitled editors are left alone.
+    /// Saves a file editor without dialogs or messages (Auto Save). Skips files with external disk conflicts.
     fn files_save_quietly(&mut self, id: u64) {
-        let Some(tab) = self.tab_by_id_mut(id).filter(|t| t.file_path.is_some() && t.webview.is_none() && t.is_dirty()) else {
+        let Some(tab) = self.tab_by_id_mut(id).filter(|t| {
+            t.file_path.is_some()
+                && t.webview.is_none()
+                && !t.diff.as_ref().is_some_and(|d| d.modified_readonly)
+                && t.is_dirty()
+                && t.disk_conflict.is_none()
+                && t.check_disk_conflict().is_none()
+        }) else {
             return;
         };
         let title = tab.title.clone();
         match tab.save() {
             Ok(true) => {
                 let (path, lang, text) = (tab.file_path.clone().unwrap_or_default(), tab.language.id.clone(), tab.buffer.text());
+                self.sync_disk_stamp_for_path(&path);
                 self.lsp_sync_all();
                 self.lsp.did_save(&path, &lang, &text);
                 self.reload_settings_if_needed(&path, &text);
@@ -749,7 +1028,19 @@ impl SabiWorkbench {
     // ----------------------------------------------------------------------------------------------
 
     pub(crate) fn dirty_tab_ids(&self) -> Vec<u64> {
-        self.tabs.iter().chain(self.split_tabs.iter()).filter(|t| t.is_dirty()).map(|t| t.id).collect()
+        // Deduplicate by shared TextBuffer so split panes of one dirty file only appear once.
+        let mut out = Vec::new();
+        let mut seen: Vec<sabicode_buffer::TextBuffer> = Vec::new();
+        for t in self.tabs.iter().chain(self.split_tabs.iter()) {
+            if t.is_dirty()
+                && !t.diff.as_ref().is_some_and(|d| d.modified_readonly)
+                && !seen.iter().any(|b| b.ptr_eq(&t.buffer))
+            {
+                seen.push(t.buffer.share());
+                out.push(t.id);
+            }
+        }
+        out
     }
 
     fn tab_by_id(&self, id: u64) -> Option<&EditorTab> {
@@ -866,6 +1157,15 @@ fn session_signature(session: &Session) -> u64 {
         t.path.hash(&mut h);
     }
     session.active.hash(&mut h);
+    for t in &session.split_tabs {
+        t.path.hash(&mut h);
+    }
+    session.active_split.hash(&mut h);
+    session.split_open.hash(&mut h);
+    session.focused_group.hash(&mut h);
+    session.sidebar_width.hash(&mut h);
+    session.panel_height.hash(&mut h);
+    session.split_ratio_pct.hash(&mut h);
     h.finish()
 }
 

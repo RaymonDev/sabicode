@@ -387,15 +387,24 @@ pub fn git_commit(workspace_root: &Path, message: &str) -> Result<String, String
     }
 }
 
-/// Retrieves the `HEAD` version of `relative_path` (`git show HEAD:<relative_path>`), used by Quick Diff.
+/// Retrieves the `HEAD` version of `file_path` (`git show HEAD:./<rel>`), used by Quick Diff & Diff Editor.
 pub fn git_show_head_file(workspace_root: &Path, file_path: &Path) -> Option<String> {
+    git_show_ref_file(workspace_root, file_path, "HEAD")
+}
+
+/// Retrieves the staged/index version of `file_path` (`git show :./<rel>`), used by the Diff Editor.
+pub fn git_show_index_file(workspace_root: &Path, file_path: &Path) -> Option<String> {
+    git_show_ref_file(workspace_root, file_path, "")
+}
+
+fn git_show_ref_file(workspace_root: &Path, file_path: &Path, git_ref: &str) -> Option<String> {
     let rel = file_path
         .strip_prefix(workspace_root)
         .ok()?
         .to_string_lossy()
         .replace('\\', "/");
-    // `HEAD:./path` is resolved relative to the cwd, so this also works when the workspace is a repo subfolder.
-    let spec = format!("HEAD:./{rel}");
+    // `<ref>:./path` is resolved relative to cwd, so it also works when the workspace is a repo subfolder.
+    let spec = format!("{git_ref}:./{rel}");
     let out = git_command()
         .args(["show", &spec])
         .current_dir(workspace_root)
@@ -405,6 +414,30 @@ pub fn git_show_head_file(workspace_root: &Path, file_path: &Path) -> Option<Str
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         None
+    }
+}
+
+/// Stages a unified diff patch into the git index (`git apply --cached --unidiff-zero -`).
+pub fn git_apply_patch_cached(workspace_root: &Path, patch: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let top = repo_toplevel(workspace_root).unwrap_or_else(|| workspace_root.to_path_buf());
+    let mut child = git_command()
+        .args(["apply", "--cached", "--unidiff-zero", "-"])
+        .current_dir(&top)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(patch.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
 }
 

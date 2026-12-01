@@ -578,9 +578,10 @@ impl SabiWorkbench {
                     .border_color(if focused { tc(0x0078D4) } else { tc(0x3C3C3C) })
                     .flex()
                     .items_center()
+                    .overflow_hidden()
                     .text_size(px(12.0))
-                    .text_color(if input.is_empty() { tc(0x868686) } else { tc(0xCCCCCC) })
-                    .child(SharedString::from(if input.is_empty() && !focused { "+ Add Expression".to_string() } else { format!("{input}{}", if focused { "|" } else { "" }) }))
+                    .cursor_text()
+                    .child(self.render_text_input(InputFocus::DebugWatch, &input, "+ Add Expression", focused))
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         this.input_focus = InputFocus::DebugWatch;
                         cx.notify();
@@ -849,9 +850,15 @@ impl SabiWorkbench {
                     .gap(px(6.0))
                     .font_family(MONO_FONT)
                     .text_size(px(12.0))
-                    .text_color(tc(0xCCCCCC))
+                    .cursor_text()
                     .child(codicon(codicons::CHEVRON_RIGHT, 14.0))
-                    .child(SharedString::from(format!("{input}{}", if focused { "|" } else { "" })))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(self.render_text_input(InputFocus::DebugConsole, &input, "Evaluate expression...", focused)),
+                    )
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         this.input_focus = InputFocus::DebugConsole;
                         cx.notify();

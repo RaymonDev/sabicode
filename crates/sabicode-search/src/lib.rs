@@ -218,6 +218,36 @@ pub fn index_workspace_files(root: &Path, max_files: usize) -> Vec<WorkspaceFile
     index_workspace_files_with_options(root, max_files, true)
 }
 
+/// Indexes multiple workspace root folders (multi-root `.code-workspace`).
+/// When `roots.len() > 1`, prefixes each entry's `relative_path` and `dir_display` with its folder name.
+pub fn index_workspace_roots(
+    roots: &[(PathBuf, String)],
+    max_files: usize,
+    use_ignore_files: bool,
+) -> Vec<WorkspaceFileEntry> {
+    if roots.len() == 1 {
+        return index_workspace_files_with_options(&roots[0].0, max_files, use_ignore_files);
+    }
+    let mut out = Vec::new();
+    let per_root = (max_files / roots.len().max(1)).max(500);
+    for (root_path, folder_name) in roots {
+        if out.len() >= max_files {
+            break;
+        }
+        let budget = per_root.min(max_files.saturating_sub(out.len()));
+        for mut e in index_workspace_files_with_options(root_path, budget, use_ignore_files) {
+            e.relative_path = format!("{folder_name}/{}", e.relative_path);
+            e.dir_display = if e.dir_display.is_empty() {
+                folder_name.clone()
+            } else {
+                format!("{folder_name}/{}", e.dir_display)
+            };
+            out.push(e);
+        }
+    }
+    out
+}
+
 /// Like [`index_workspace_files`], with `use_ignore_files` controlling `.gitignore` / default directory excludes.
 pub fn index_workspace_files_with_options(
     root: &Path,
@@ -540,6 +570,24 @@ pub fn search_workspace(
 ) -> Result<WorkspaceSearchResult, String> {
     let never_cancel = AtomicBool::new(false);
     search_workspace_cancellable(root, files, query, &never_cancel)
+}
+
+/// Like [`search_workspace_cancellable`], searching across multiple workspace roots when `use_ignore_files == false`.
+pub fn search_workspace_roots_cancellable(
+    roots: &[(PathBuf, String)],
+    files: &[WorkspaceFileEntry],
+    query: &TextSearchQuery,
+    cancelled: &AtomicBool,
+) -> Result<WorkspaceSearchResult, String> {
+    let candidates: Vec<WorkspaceFileEntry>;
+    let slice = if files.is_empty() || !query.use_ignore_files {
+        candidates = index_workspace_roots(roots, 10_000, query.use_ignore_files);
+        &candidates
+    } else {
+        files
+    };
+    let primary = roots.first().map(|(p, _)| p.as_path()).unwrap_or_else(|| Path::new("."));
+    search_workspace_cancellable(primary, slice, query, cancelled)
 }
 
 /// Like [`search_workspace`], aborting promptly when `cancelled` becomes `true`.

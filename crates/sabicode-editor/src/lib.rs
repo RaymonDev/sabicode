@@ -18,6 +18,7 @@ mod brackets;
 mod commands;
 pub mod diff;
 mod editing;
+pub mod emmet;
 mod find;
 pub mod merge;
 mod minimap;

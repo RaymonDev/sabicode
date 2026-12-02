@@ -489,7 +489,7 @@ impl SabiWorkbench {
                 let preview = self
                     .tabs
                     .iter()
-                    .chain(self.split_tabs.iter())
+                    .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
                     .find(|t| t.file_path.as_deref() == Some(l.path.as_path()))
                     .map(|t| t.buffer.rope().line(line.min(t.buffer.rope().len_lines().saturating_sub(1))).to_string())
                     .or_else(|| fs::read_to_string(&l.path).ok().and_then(|s| s.lines().nth(line).map(str::to_string)))
@@ -736,7 +736,7 @@ impl SabiWorkbench {
                 let line_count = self
                     .tabs
                     .iter()
-                    .chain(self.split_tabs.iter())
+                    .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
                     .find(|t| t.file_path.as_deref() == Some(path.as_path()))
                     .map(|t| t.buffer.rope().len_lines())
                     .unwrap_or(0);

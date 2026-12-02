@@ -312,7 +312,7 @@ impl SabiWorkbench {
                     .map(|a| a.iter().filter_map(|e| range4(&e["range"]).map(|(s, en)| (s, en, e["text"].as_str().unwrap_or("").to_string()))).collect())
                     .unwrap_or_default();
                 let n = edits.len();
-                if let Some(tab) = self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).find(|t| t.file_path.as_deref() == Some(path.as_path())) {
+                if let Some(tab) = self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())).find(|t| t.file_path.as_deref() == Some(path.as_path())) {
                     tab.apply_position_edits(edits);
                 }
                 self.status_message = if n == 0 { "Already formatted.".into() } else { format!("Formatted ({n} edits).") };

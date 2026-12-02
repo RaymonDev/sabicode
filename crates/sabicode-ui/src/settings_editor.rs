@@ -213,6 +213,35 @@ fn builtin_settings(themes: &[String], icon_themes: &[String]) -> Vec<SettingDef
         def("workbench.iconTheme", Control::Enum(icon_choices), json!(sabicode_theme::DEFAULT_ICON_THEME), "Specifies the file icon theme used in the workbench or 'null' to not show any file icons."),
         def("mediaPreview.video.autoPlay", Control::Bool, json!(false), "Controls whether videos automatically start playing when opened in the media preview."),
         def("mediaPreview.video.loop", Control::Bool, json!(false), "Controls whether videos loop continuously in the media preview."),
+        def("emmet.triggerExpansionOnTab", Control::Bool, json!(false), "When enabled, Emmet abbreviations are expanded when pressing TAB, even when completions do not show up. When disabled, completions that show up can still be accepted by pressing TAB."),
+        def(
+            "emmet.showExpandedAbbreviation",
+            enum_of(&[
+                ("always", "Show expanded Emmet abbreviations as suggestions."),
+                ("never", "Never show expanded Emmet abbreviations as suggestions."),
+            ]),
+            json!("always"),
+            "Shows expanded Emmet abbreviations as suggestions.",
+        ),
+        def("zenMode.hideActivityBar", Control::Bool, json!(true), "Controls whether turning on Zen Mode also hides the activity bar."),
+        def("zenMode.hideStatusBar", Control::Bool, json!(true), "Controls whether turning on Zen Mode also hides the status bar at the bottom of the workbench."),
+        def("zenMode.hideLineNumbers", Control::Bool, json!(true), "Controls whether turning on Zen Mode also hides the editor line numbers."),
+        def("zenMode.centerLayout", Control::Bool, json!(true), "Controls whether turning on Zen Mode also centers the layout."),
+        def(
+            "zenMode.showTabs",
+            enum_of(&[
+                ("multiple", "Each editor is displayed as a tab in the editor title area."),
+                ("single", "The active editor is displayed as a single large tab in the editor title area."),
+                ("none", "The editor title area is not displayed."),
+            ]),
+            json!("multiple"),
+            "Controls whether turning on Zen Mode should show multiple editor tabs, a single editor tab, or hide the editor title area completely.",
+        ),
+        def("zenMode.fullScreen", Control::Bool, json!(true), "Controls whether turning on Zen Mode also puts the workbench into full screen mode."),
+        def("workbench.localHistory.enabled", Control::Bool, json!(true), "Controls whether the local file history is enabled. When enabled, the file contents of an editor that is saved will be stored in a backup location to be able to restore or review the contents later."),
+        def("workbench.localHistory.maxFileEntries", integer(0.0), json!(50), "Controls the maximum number of local file history entries per file."),
+        def("workbench.localHistory.maxFileSize", integer(1.0), json!(256), "Controls the file size limit (in KB) when considering a file to add to the local history."),
+        def("workbench.localHistory.mergeWindow", integer(0.0), json!(10), "Configure an interval in seconds during which the last entry in local file history is replaced with the entry that is being added."),
         def("workbench.statusBar.visible", Control::Bool, json!(true), "Controls the visibility of the status bar at the bottom of the workbench."),
         def("workbench.editor.enablePreview", Control::Bool, json!(true), "Controls whether opened editors show as preview editors. Preview editors do not stay open, are reused until explicitly set to be kept open, and show file names in italics."),
         def("explorer.autoReveal", Control::Bool, json!(true), "Controls whether the Explorer should automatically reveal and select files when opening them."),
@@ -264,6 +293,12 @@ fn builtin_settings(themes: &[String], icon_themes: &[String]) -> Vec<SettingDef
             ]),
             json!("default"),
             "Configure whether you receive automatic updates. Requires a restart after change. The updates are fetched from SabiCode's releases on GitHub.",
+        ),
+        def(
+            "remote.autoForwardPorts",
+            Control::Bool,
+            json!(true),
+            "When enabled, new running processes detected in the integrated terminal are automatically forwarded to the PORTS view.",
         ),
         def(
             "extensions.gallery.microsoft",
@@ -836,7 +871,7 @@ impl SabiWorkbench {
             return false;
         }
         // Keep an open settings.json editor in sync.
-        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
             if tab.file_path.as_deref() == Some(path.as_path()) && !tab.buffer.is_dirty() {
                 tab.buffer.replace_all_text(&updated);
                 tab.disk_stamp = sabicode_editor::read_disk_stamp(&path);

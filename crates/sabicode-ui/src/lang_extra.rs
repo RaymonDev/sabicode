@@ -82,7 +82,7 @@ impl SabiWorkbench {
                 let ranges = lf::parse_folding_ranges(&result);
                 if !ranges.is_empty() {
                     // Apply LSP folding ranges to every open view of this file (including split panes).
-                    for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+                    for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
                         if tab.file_path.as_deref() == Some(path.as_path()) {
                             tab.set_provider_folds(version, ranges.clone());
                         }
@@ -90,7 +90,7 @@ impl SabiWorkbench {
                 }
             }
             DocFeature::Semantic => {
-                let Some(tab) = self.tabs.iter().chain(self.split_tabs.iter()).find(|t| t.file_path.as_deref() == Some(path.as_path())) else { return };
+                let Some(tab) = self.tabs.iter().chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter())).find(|t| t.file_path.as_deref() == Some(path.as_path())) else { return };
                 let lang = tab.language.id.clone();
                 let line_count = tab.buffer.rope().len_lines();
                 let legend = match &source {

@@ -133,7 +133,7 @@ impl SabiWorkbench {
         let indent = WrappingIndent::from_setting(&self.config.get_str("editor.wrappingIndent").unwrap_or_default());
         // (leaving 2px for the cursor to have space after the last character)
         let viewport_column = ((self.editor_text_width() - 2.0) / self.metrics.char_width).floor().max(1.0) as usize;
-        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
             let mode = match tab.word_wrap_override {
                 Some(true) => "on",
                 Some(false) => "off",

@@ -100,7 +100,7 @@ impl SabiWorkbench {
                 }
             }
             "customDocumentChanged" => {
-                if let Some(t) = self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).find(|t| t.webview == Some(handle)) {
+                if let Some(t) = self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())).find(|t| t.webview == Some(handle)) {
                     t.custom_dirty = true;
                 }
             }
@@ -123,12 +123,14 @@ impl SabiWorkbench {
                     // `ViewColumn.Beside` (-2) / a column > 1 opens in the side group.
                     let beside = p["viewColumn"].as_i64().is_some_and(|c| c == -2 || c > 1);
                     if beside {
-                        self.split_editor_active = true;
-                        self.split_tabs.push(tab);
-                        self.active_split_tab_idx = self.split_tabs.len() - 1;
-                        if !preserve {
-                            self.focused_group = 1;
+                        let prev_focus = self.focused_group;
+                        if self.group_count() == 1 {
+                            self.create_split_group(0, crate::editor_grid::GroupDirection::Right, vec![tab]);
+                        } else {
+                            self.split_tabs.push(tab);
+                            self.active_split_tab_idx = self.split_tabs.len() - 1;
                         }
+                        self.focused_group = if preserve { prev_focus } else { 1 };
                     } else {
                         self.tabs.push(tab);
                         self.active_tab_idx = self.tabs.len() - 1;
@@ -145,7 +147,7 @@ impl SabiWorkbench {
                 self.wv.host.borrow_mut().post_message(handle, p["message"].clone());
             }
             "webviewSetTitle" => {
-                if let Some(t) = self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).find(|t| t.webview == Some(handle)) {
+                if let Some(t) = self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())).find(|t| t.webview == Some(handle)) {
                     t.title = p["title"].as_str().unwrap_or("").to_string();
                 }
                 if let Some(e) = self.wv.panels.get_mut(&handle) {
@@ -240,7 +242,7 @@ impl SabiWorkbench {
         if let Some(handle) = self.wv.saving.remove(&id) {
             match result {
                 Ok(Value::Bool(true)) => {
-                    if let Some(t) = self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).find(|t| t.webview == Some(handle)) {
+                    if let Some(t) = self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())).find(|t| t.webview == Some(handle)) {
                         t.custom_dirty = false;
                         self.status_message = format!("Saved {}", t.title);
                     }

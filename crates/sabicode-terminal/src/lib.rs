@@ -1414,6 +1414,8 @@ mod anyhow_like {
 
 pub struct TerminalService {
     pub sessions: Vec<TerminalSession>,
+    /// Terminal groups (`terminalGroup.ts`): each group lists the session `id`s of side-by-side split panes.
+    pub groups: Vec<Vec<usize>>,
     pub active_idx: usize,
     next_id: usize,
     /// Size used for new terminals (kept in sync with the panel by the UI).
@@ -1427,6 +1429,7 @@ impl TerminalService {
     pub fn new(_workspace_root: &Path) -> Self {
         Self {
             sessions: Vec::new(),
+            groups: Vec::new(),
             active_idx: 0,
             next_id: 1,
             rows: 10,
@@ -1446,6 +1449,7 @@ impl TerminalService {
             self.cols,
             Some(launch),
         ));
+        self.groups.push(vec![id]);
         self.active_idx = self.sessions.len() - 1;
         self.active_idx
     }
@@ -1455,8 +1459,120 @@ impl TerminalService {
         self.next_id += 1;
         self.sessions
             .push(TerminalSession::with_size(id, profile, cwd, self.rows, self.cols));
+        self.groups.push(vec![id]);
         self.active_idx = self.sessions.len() - 1;
         self.active_idx
+    }
+
+    /// Splits the currently active terminal side-by-side within its terminal group (`workbench.action.terminal.split`).
+    pub fn split_active_terminal(&mut self, profile: ShellProfile, cwd: PathBuf) -> usize {
+        if self.sessions.is_empty() {
+            return self.create_terminal(profile, cwd);
+        }
+        let active_id = self.sessions[self.active_idx].id;
+        let id = self.next_id;
+        self.next_id += 1;
+        let group_idx = self
+            .groups
+            .iter()
+            .position(|g| g.contains(&active_id))
+            .unwrap_or_else(|| {
+                self.groups.push(vec![active_id]);
+                self.groups.len() - 1
+            });
+        let pos_in_group = self.groups[group_idx]
+            .iter()
+            .position(|&gid| gid == active_id)
+            .map(|p| p + 1)
+            .unwrap_or(self.groups[group_idx].len());
+        self.groups[group_idx].insert(pos_in_group, id);
+        let pane_count = self.groups[group_idx].len().max(1) as u16;
+        let pane_cols = (self.cols / pane_count).max(16);
+        self.sessions
+            .push(TerminalSession::with_size(id, profile, cwd, self.rows, pane_cols));
+        self.active_idx = self.sessions.len() - 1;
+        self.resize_group(group_idx);
+        self.active_idx
+    }
+
+    /// Returns the session indices belonging to the currently active terminal group (left to right).
+    pub fn active_group_indices(&self) -> Vec<usize> {
+        let Some(active) = self.sessions.get(self.active_idx) else {
+            return Vec::new();
+        };
+        let active_id = active.id;
+        if let Some(group) = self.groups.iter().find(|g| g.contains(&active_id)) {
+            let idxs: Vec<usize> = group
+                .iter()
+                .filter_map(|&gid| self.sessions.iter().position(|s| s.id == gid))
+                .collect();
+            if !idxs.is_empty() {
+                return idxs;
+            }
+        }
+        vec![self.active_idx]
+    }
+
+    /// Focuses the next split pane within the active terminal group (`Alt+Right`).
+    pub fn focus_next_pane(&mut self) -> bool {
+        let panes = self.active_group_indices();
+        if panes.len() <= 1 {
+            return false;
+        }
+        if let Some(pos) = panes.iter().position(|&i| i == self.active_idx) {
+            self.active_idx = panes[(pos + 1) % panes.len()];
+            return true;
+        }
+        false
+    }
+
+    /// Focuses the previous split pane within the active terminal group (`Alt+Left`).
+    pub fn focus_prev_pane(&mut self) -> bool {
+        let panes = self.active_group_indices();
+        if panes.len() <= 1 {
+            return false;
+        }
+        if let Some(pos) = panes.iter().position(|&i| i == self.active_idx) {
+            self.active_idx = panes[(pos + panes.len() - 1) % panes.len()];
+            return true;
+        }
+        false
+    }
+
+    /// Flattened `(session_idx, pane_pos_in_group, group_len)` list in terminal-tabs display order.
+    pub fn session_group_tree(&self) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::with_capacity(self.sessions.len());
+        let mut seen = Vec::with_capacity(self.sessions.len());
+        for group in &self.groups {
+            let live: Vec<usize> = group
+                .iter()
+                .filter_map(|&gid| self.sessions.iter().position(|s| s.id == gid))
+                .collect();
+            let len = live.len();
+            for (pos, idx) in live.into_iter().enumerate() {
+                out.push((idx, pos, len));
+                seen.push(idx);
+            }
+        }
+        for idx in 0..self.sessions.len() {
+            if !seen.contains(&idx) {
+                out.push((idx, 0, 1));
+            }
+        }
+        out
+    }
+
+    fn resize_group(&mut self, group_idx: usize) {
+        let Some(ids) = self.groups.get(group_idx).cloned() else {
+            return;
+        };
+        let count = ids.len().max(1) as u16;
+        let pane_cols = (self.cols / count).max(16);
+        for gid in ids {
+            if let Some(s) = self.sessions.iter_mut().find(|s| s.id == gid) {
+                s.resize(self.rows, pane_cols);
+            }
+        }
     }
 
     /// Makes sure at least one terminal exists (VS Code creates one when the terminal panel opens).
@@ -1470,12 +1586,39 @@ impl TerminalService {
         self.kill_terminal(self.active_idx);
     }
 
-    /// Ends and removes terminal `index`; the active terminal stays active (the next one when it is this one).
+    /// Ends and removes terminal `index`; prefers focusing a sibling pane in the same split group.
     pub fn kill_terminal(&mut self, index: usize) {
         if index < self.sessions.len() {
             let mut s = self.sessions.remove(index);
+            let killed_id = s.id;
             s.kill();
-            if index < self.active_idx {
+            let mut sibling_id = None;
+            let mut affected_group = None;
+            for (gi, g) in self.groups.iter_mut().enumerate() {
+                if let Some(pos) = g.iter().position(|&id| id == killed_id) {
+                    g.remove(pos);
+                    if !g.is_empty() {
+                        sibling_id = Some(g[pos.min(g.len() - 1)]);
+                        affected_group = Some(gi);
+                    }
+                    break;
+                }
+            }
+            self.groups.retain(|g| !g.is_empty());
+            if let Some(gi) = affected_group
+                && gi < self.groups.len()
+            {
+                self.resize_group(gi);
+            }
+            if index == self.active_idx {
+                if let Some(sid) = sibling_id
+                    && let Some(new_idx) = self.sessions.iter().position(|s| s.id == sid)
+                {
+                    self.active_idx = new_idx;
+                } else if self.active_idx >= self.sessions.len() {
+                    self.active_idx = self.sessions.len().saturating_sub(1);
+                }
+            } else if index < self.active_idx {
                 self.active_idx -= 1;
             }
         }
@@ -1492,12 +1635,18 @@ impl TerminalService {
         self.sessions.get_mut(self.active_idx)
     }
 
-    /// Resizes every terminal to the panel's character grid.
+    /// Resizes every terminal to the panel's character grid (dividing columns across split panes in each group).
     pub fn resize_all(&mut self, rows: u16, cols: u16) {
         self.rows = rows;
         self.cols = cols;
-        for s in &mut self.sessions {
-            s.resize(rows, cols);
+        if self.groups.is_empty() {
+            for s in &mut self.sessions {
+                s.resize(rows, cols);
+            }
+            return;
+        }
+        for gi in 0..self.groups.len() {
+            self.resize_group(gi);
         }
     }
 
@@ -1769,5 +1918,58 @@ mod tests {
         for p in profiles {
             assert_eq!(ShellProfile::from_id(p.id()), Some(p));
         }
+    }
+
+    #[test]
+    fn terminal_groups_split_focus_resize_and_kill_preserve_siblings() {
+        let mut svc = TerminalService::new(Path::new("."));
+        svc.rows = 12;
+        svc.cols = 100;
+        let mk = |id: usize| TerminalSession {
+            id,
+            profile: ShellProfile::default_for_os(),
+            title: format!("t{id}"),
+            cwd: PathBuf::new(),
+            parser: vt100::Parser::new_with_callbacks(
+                NonZeroU16::new(12).unwrap(),
+                NonZeroU16::new(100).unwrap(),
+                20,
+                TermCallbacks::default(),
+            ),
+            pty: None,
+            rows: 12,
+            cols: 100,
+            exit_code: None,
+            spawn_error: None,
+            launch: None,
+            capture: None,
+            selection: None,
+        };
+        svc.sessions.push(mk(1));
+        svc.groups.push(vec![1]);
+        svc.sessions.push(mk(2));
+        svc.groups[0].push(2);
+        svc.sessions.push(mk(3));
+        svc.groups.push(vec![3]);
+        svc.active_idx = 0;
+
+        svc.resize_all(12, 100);
+        assert_eq!(svc.sessions[0].size(), (12, 50));
+        assert_eq!(svc.sessions[1].size(), (12, 50));
+        assert_eq!(svc.sessions[2].size(), (12, 100));
+
+        assert_eq!(svc.active_group_indices(), vec![0, 1]);
+        assert!(svc.focus_next_pane());
+        assert_eq!(svc.active_idx, 1);
+        assert!(svc.focus_prev_pane());
+        assert_eq!(svc.active_idx, 0);
+
+        let tree = svc.session_group_tree();
+        assert_eq!(tree, vec![(0, 0, 2), (1, 1, 2), (2, 0, 1)]);
+
+        svc.kill_terminal(0);
+        assert_eq!(svc.sessions.len(), 2);
+        assert_eq!(svc.active_idx, 0); // sibling id=2 is now at idx 0
+        assert_eq!(svc.sessions[0].size(), (12, 100));
     }
 }

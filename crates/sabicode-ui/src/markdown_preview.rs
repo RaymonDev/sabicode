@@ -437,42 +437,34 @@ impl SabiWorkbench {
         };
         let preview_title = format!("Preview {}", source.title);
 
-        if to_side {
-            self.split_editor_active = true;
-            if let Some(idx) = self.split_tabs.iter().position(|t| {
-                matches!(t.special, Some(SpecialTab::MarkdownPreview { .. }))
-                    && (t.buffer.ptr_eq(&source.buffer) || t.title == preview_title)
-            }) {
-                self.active_split_tab_idx = idx;
-                return;
-            }
-            let preview = EditorTab::new_markdown_preview(&source);
-            self.split_tabs.push(preview);
-            self.active_split_tab_idx = self.split_tabs.len() - 1;
-        } else {
-            let target = if self.focused_group == 1 && self.split_editor_active {
-                &mut self.split_tabs
-            } else {
-                &mut self.tabs
-            };
-            if let Some(idx) = target.iter().position(|t| {
-                matches!(t.special, Some(SpecialTab::MarkdownPreview { .. }))
-                    && (t.buffer.ptr_eq(&source.buffer) || t.title == preview_title)
-            }) {
-                if self.focused_group == 1 && self.split_editor_active {
-                    self.active_split_tab_idx = idx;
-                } else {
-                    self.active_tab_idx = idx;
+        let is_preview = |t: &EditorTab| {
+            matches!(t.special, Some(SpecialTab::MarkdownPreview { .. }))
+                && (t.buffer.ptr_eq(&source.buffer) || t.title == preview_title)
+        };
+        let src_group = self.focused_group_or_first();
+        let target = if to_side {
+            // `ViewColumn.Beside` with `preserveFocus`: the next group in grid order, split off to the right
+            // when there is none; the focus stays on the source editor.
+            let order = self.editor_grid.leaf_order();
+            let pos = order.iter().position(|&g| g == src_group).unwrap_or(0);
+            match order.get(pos + 1) {
+                Some(&g) => g,
+                None => {
+                    let preview = EditorTab::new_markdown_preview(&source);
+                    self.create_split_group(src_group, crate::editor_grid::GroupDirection::Right, vec![preview]);
+                    self.focused_group = src_group;
+                    return;
                 }
-                return;
             }
-            let preview = EditorTab::new_markdown_preview(&source);
-            target.push(preview);
-            if self.focused_group == 1 && self.split_editor_active {
-                self.active_split_tab_idx = target.len() - 1;
-            } else {
-                self.active_tab_idx = target.len() - 1;
-            }
+        } else {
+            src_group
+        };
+        if let Some(idx) = self.group_tabs(target).iter().position(is_preview) {
+            self.set_group_active_idx(target, idx);
+        } else if let Some(tabs) = self.group_tabs_mut(target) {
+            tabs.push(EditorTab::new_markdown_preview(&source));
+            let idx = tabs.len() - 1;
+            self.set_group_active_idx(target, idx);
         }
     }
 
@@ -493,7 +485,7 @@ impl SabiWorkbench {
         else {
             return;
         };
-        for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
             if t.buffer.ptr_eq(&buf)
                 && let Some(SpecialTab::MarkdownPreview { sync_line, .. }) = t.special.as_mut()
             {

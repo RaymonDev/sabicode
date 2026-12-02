@@ -2,6 +2,7 @@ pub mod command;
 pub mod config;
 pub mod context_key;
 pub mod fuzzy;
+pub mod history;
 pub mod instance;
 pub mod jsonc;
 pub mod keybinding;
@@ -11,6 +12,7 @@ pub mod session;
 pub mod paths;
 pub mod variables;
 pub mod wake;
+pub mod workspace;
 
 pub use command::{CommandDescriptor, CommandError, CommandRegistry};
 pub use config::{ConfigTarget, ConfigurationService};

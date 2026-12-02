@@ -1098,6 +1098,20 @@ impl LanguageClient {
         self.notify("workspace/didChangeWatchedFiles", json!({ "changes": items }));
     }
 
+    /// Sends `workspace/didChangeWorkspaceFolders` when multi-root workspace folders are added or removed.
+    pub fn did_change_workspace_folders(&self, added: &[(PathBuf, String)], removed: &[(PathBuf, String)]) {
+        if (added.is_empty() && removed.is_empty()) || !self.is_ready() {
+            return;
+        }
+        let map_folder = |(p, name): &(PathBuf, String)| json!({ "uri": path_to_uri(p), "name": name });
+        let added_json: Vec<Value> = added.iter().map(map_folder).collect();
+        let removed_json: Vec<Value> = removed.iter().map(map_folder).collect();
+        self.notify(
+            "workspace/didChangeWorkspaceFolders",
+            json!({ "event": { "added": added_json, "removed": removed_json } }),
+        );
+    }
+
     fn position_params(path: &Path, line: usize, character: usize) -> Value {
         json!({
             "textDocument": { "uri": path_to_uri(path) },
@@ -1421,6 +1435,16 @@ impl LspManager {
         }
         for client in self.clients.values() {
             client.did_change_watched_files(changes);
+        }
+    }
+
+    /// Broadcasts `workspace/didChangeWorkspaceFolders` to all running LSP servers.
+    pub fn did_change_workspace_folders(&mut self, added: &[(PathBuf, String)], removed: &[(PathBuf, String)]) {
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        for client in self.clients.values() {
+            client.did_change_workspace_folders(added, removed);
         }
     }
 

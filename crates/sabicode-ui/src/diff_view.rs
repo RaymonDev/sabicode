@@ -129,20 +129,13 @@ impl SabiWorkbench {
         };
 
         // Focus existing diff tab if already open in the active group.
-        let group_tabs = if self.focused_group == 1 && self.split_editor_active {
-            &self.split_tabs
-        } else {
-            &self.tabs
-        };
+        let group = self.focused_group_or_first();
+        let group_tabs = self.group_tabs(group);
         if let Some(idx) = group_tabs
             .iter()
             .position(|t| t.diff.is_some() && t.title == title && t.file_path.as_deref() == Some(path))
         {
-            if self.focused_group == 1 && self.split_editor_active {
-                self.active_split_tab_idx = idx;
-            } else {
-                self.active_tab_idx = idx;
-            }
+            self.set_group_active_idx(group, idx);
             self.input_focus = InputFocus::Editor;
             return;
         }
@@ -164,7 +157,7 @@ impl SabiWorkbench {
             let mut t = if let Some(existing) = self
                 .tabs
                 .iter()
-                .chain(self.split_tabs.iter())
+                .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
                 .find(|t| t.diff.is_none() && t.file_path.as_deref() == Some(path))
             {
                 existing.share_view()
@@ -195,13 +188,7 @@ impl SabiWorkbench {
         }
         tab.diff = Some(diff_state);
 
-        if self.focused_group == 1 && self.split_editor_active {
-            self.split_tabs.push(tab);
-            self.active_split_tab_idx = self.split_tabs.len() - 1;
-        } else {
-            self.tabs.push(tab);
-            self.active_tab_idx = self.tabs.len() - 1;
-        }
+        self.push_tab_in_focused_group(tab);
         self.input_focus = InputFocus::Editor;
     }
 
@@ -230,13 +217,7 @@ impl SabiWorkbench {
         }
         tab.diff = Some(diff_state);
 
-        if self.focused_group == 1 && self.split_editor_active {
-            self.split_tabs.push(tab);
-            self.active_split_tab_idx = self.split_tabs.len() - 1;
-        } else {
-            self.tabs.push(tab);
-            self.active_tab_idx = self.tabs.len() - 1;
-        }
+        self.push_tab_in_focused_group(tab);
         self.input_focus = InputFocus::Editor;
     }
 
@@ -307,7 +288,7 @@ impl SabiWorkbench {
                 self.status_message = format!("Staged hunk in {rel}");
                 if let Some(p) = path {
                     let updated_index = git_show_index_file(&self.workspace_root, &p).unwrap_or_default();
-                    for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+                    for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
                         if let Some(d) = tab.diff.as_mut()
                             && !d.modified_readonly
                             && d.repo_relative_path.as_deref() == Some(rel.as_str())
@@ -547,7 +528,7 @@ impl SabiWorkbench {
                                 .when(!readonly && mod_line_target.is_some(), |d| {
                                     let target = mod_line_target.unwrap();
                                     let right_pane_x = {
-                                        let b = self.editor_bounds[group_idx.min(1)].get();
+                                        let b = self.group_bounds_slot(group_idx).get();
                                         let w = f32::from(b.size.width);
                                         if w > 0.0 { f32::from(b.origin.x) + w * 0.5 + 42.0 } else { 0.0 }
                                     };
@@ -725,7 +706,7 @@ impl SabiWorkbench {
                     .flex_col()
                     .overflow_hidden()
                     .child({
-                        let slot = std::rc::Rc::clone(&self.editor_bounds[group_idx.min(1)]);
+                        let slot = self.group_bounds_slot(group_idx);
                         gpui::canvas(
                             move |bounds: gpui::Bounds<gpui::Pixels>, _, _| slot.set(bounds),
                             |_, _, _, _| {},

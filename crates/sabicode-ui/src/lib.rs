@@ -14,7 +14,7 @@ use gpui::{
     AnyElement, App, Application, AssetSource, Bounds, Context, FocusHandle, Focusable,
     Keystroke as GpuiKeystroke, MouseButton, Result as GpuiResult, ScrollWheelEvent, SharedString,
     UniformListScrollHandle, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px,
-    relative, rgb, rgba, size, svg, uniform_list,
+    rgb, rgba, size, svg, uniform_list,
 };
 use sabicode_buffer::TextEdit;
 use sabicode_core::{
@@ -34,7 +34,7 @@ use sabicode_lsp::{
 };
 use sabicode_search::{
     PatternInfo, QuickOpenFileMatch, TextSearchQuery, WorkspaceFileEntry, WorkspaceSearchResult,
-    index_workspace_files, quick_open_files, replace_all_in_workspace,
+    quick_open_files, replace_all_in_workspace,
 };
 use sabicode_syntax::SyntaxRegistry;
 use sabicode_terminal::{ShellProfile, TerminalService};
@@ -63,17 +63,22 @@ mod palette;
 pub mod perf;
 mod tasks_view;
 mod text_input;
+mod editor_grid;
 mod editor_mouse;
 mod exthost_features;
 mod lang_features;
 mod lang_extra;
 mod hierarchy_view;
+mod layout_aux;
 mod webview_view;
 mod view_options;
 mod update_view;
 mod settings_editor;
 mod keybindings_editor;
 mod status_pickers;
+mod timeline_view;
+mod workspace_roots;
+mod remote_view;
 mod exthost_view;
 mod extensions_view;
 
@@ -182,6 +187,7 @@ impl PanelTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SashKind {
     Sidebar,
+    SecondarySidebar,
     Panel,
     Split,
 }
@@ -193,13 +199,14 @@ pub(crate) struct SashDrag {
     pub start_val: f32,
 }
 
-/// Active tab drag-to-reorder / cross-group move state.
+/// Active tab drag-to-reorder, cross-group move, or edge-drop split state.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TabDrag {
     pub from_group: usize,
     pub from_idx: usize,
     pub over_group: Option<usize>,
     pub over_idx: Option<usize>,
+    pub drop_zone: Option<(usize, editor_grid::DropZone)>,
     pub moved: bool,
 }
 
@@ -238,6 +245,8 @@ pub enum InputFocus {
     KeybindingsSearch,
     /// The Keyboard Shortcuts editor's inline `when` input.
     KeybindingsWhen,
+    /// The PORTS panel's inline port forwarding input (`3000` or `8080:3000`).
+    PortForwardInput,
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +272,11 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("workbench.view.extensions", "View", "Show Extensions"),
     ("workbench.actions.view.problems", "View", "Focus Problems (Errors, Warnings, Infos)"),
     ("workbench.action.toggleSidebarVisibility", "View", "Toggle Primary Side Bar Visibility"),
+    ("workbench.action.toggleAuxiliaryBar", "View", "Toggle Secondary Side Bar Visibility"),
+    ("workbench.action.closeAuxiliaryBar", "View", "Hide Secondary Side Bar"),
+    ("workbench.action.toggleZenMode", "View", "Toggle Zen Mode"),
+    ("workbench.action.toggleCenteredLayout", "View", "Toggle Centered Layout"),
+    ("timeline.refresh", "Timeline", "Refresh Timeline"),
     ("workbench.action.togglePanel", "View", "Toggle Panel Visibility"),
     ("workbench.action.splitEditor", "View", "Split Editor"),
     ("workbench.action.closeActiveEditor", "View", "Close Editor"),
@@ -274,6 +288,14 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("workbench.action.files.newUntitledFile", "File", "New Untitled Text File"),
     ("workbench.action.files.openFile", "File", "Open File..."),
     ("workbench.action.files.openFolder", "File", "Open Folder..."),
+    ("workbench.action.openWorkspace", "File", "Open Workspace from File..."),
+    ("workbench.action.addRootFolder", "Workspaces", "Add Folder to Workspace..."),
+    ("workbench.action.removeRootFolder", "Workspaces", "Remove Folder from Workspace..."),
+    ("workbench.action.saveWorkspaceAs", "File", "Save Workspace As..."),
+    ("workbench.action.remote.showMenu", "Remote", "Open a Remote Window..."),
+    ("workbench.action.remote.close", "Remote", "Close Remote Connection"),
+    ("remote.tunnel.forwardInline", "Ports", "Forward a Port"),
+    ("remote.tunnel.scan", "Ports", "Scan Listening Ports"),
     ("workbench.action.openRecent", "File", "Open Recent..."),
     ("workbench.action.newWindow", "", "New Window"),
     ("workbench.action.closeWindow", "", "Close Window"),
@@ -303,8 +325,21 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("workbench.action.toggleStatusbarVisibility", "View", "Toggle Status Bar Visibility"),
     ("workbench.action.editorLayoutSingle", "View", "Single Column Editor Layout"),
     ("workbench.action.editorLayoutTwoColumns", "View", "Two Columns Editor Layout"),
+    ("workbench.action.editorLayoutTwoRows", "View", "Two Rows Editor Layout"),
+    ("workbench.action.editorLayoutThreeColumns", "View", "Three Columns Editor Layout"),
+    ("workbench.action.editorLayoutTwoByTwoGrid", "View", "2x2 Grid Editor Layout"),
+    ("workbench.action.splitEditorDown", "View", "Split Editor Down"),
+    ("workbench.action.splitEditorUp", "View", "Split Editor Up"),
+    ("workbench.action.splitEditorLeft", "View", "Split Editor Left"),
+    ("workbench.action.joinAllGroups", "View", "Join All Editor Groups"),
     ("workbench.action.focusFirstEditorGroup", "View", "Focus First Editor Group"),
     ("workbench.action.focusSecondEditorGroup", "View", "Focus Second Editor Group"),
+    ("workbench.action.focusThirdEditorGroup", "View", "Focus Third Editor Group"),
+    ("workbench.action.focusFourthEditorGroup", "View", "Focus Fourth Editor Group"),
+    ("workbench.action.focusFifthEditorGroup", "View", "Focus Fifth Editor Group"),
+    ("workbench.action.focusSixthEditorGroup", "View", "Focus Sixth Editor Group"),
+    ("workbench.action.focusSeventhEditorGroup", "View", "Focus Seventh Editor Group"),
+    ("workbench.action.focusEighthEditorGroup", "View", "Focus Eighth Editor Group"),
     ("workbench.action.focusNextGroup", "View", "Focus Next Editor Group"),
     ("workbench.action.focusPreviousGroup", "View", "Focus Previous Editor Group"),
     ("workbench.action.navigateBack", "Go", "Go Back"),
@@ -332,6 +367,10 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("imagePreview.zoomOut", "Image Preview", "Zoom Out"),
     ("imagePreview.reopenAsText", "Image Preview", "Reopen as Text"),
     ("imagePreview.reopenAsPreview", "Image Preview", "Reopen as Image Preview"),
+    ("editor.emmet.action.expandAbbreviation", "Emmet", "Expand Abbreviation"),
+    ("editor.emmet.action.wrapWithAbbreviation", "Emmet", "Wrap with Abbreviation"),
+    ("editor.emmet.action.balanceOut", "Emmet", "Balance (outward)"),
+    ("editor.emmet.action.removeTag", "Emmet", "Remove Tag"),
     ("workbench.action.terminal.runActiveFile", "Terminal", "Run Active File In Active Terminal"),
     ("workbench.action.terminal.runSelectedText", "Terminal", "Run Selected Text In Active Terminal"),
     ("workbench.action.openDocumentationUrl", "Help", "Documentation"),
@@ -340,6 +379,9 @@ pub const WORKBENCH_COMMANDS: &[(&str, &str, &str)] = &[
     ("workbench.action.openLicenseUrl", "Help", "View License"),
     ("workbench.action.showAboutDialog", "Help", "About"),
     ("workbench.action.terminal.new", "Terminal", "Create New Terminal"),
+    ("workbench.action.terminal.split", "Terminal", "Split Terminal"),
+    ("workbench.action.terminal.focusNextPane", "Terminal", "Focus Next Terminal in Terminal Group"),
+    ("workbench.action.terminal.focusPreviousPane", "Terminal", "Focus Previous Terminal in Terminal Group"),
     ("workbench.action.terminal.newWithProfile", "Terminal", "Create New Terminal (With Profile)"),
     ("workbench.action.terminal.toggleTerminal", "Terminal", "Toggle Terminal"),
     ("workbench.action.terminal.kill", "Terminal", "Kill the Active Terminal Instance"),
@@ -489,6 +531,9 @@ const COMMANDS_TO_SKIP_SHELL: &[&str] = &[
     "workbench.action.togglePanel",
     "workbench.action.terminal.toggleTerminal",
     "workbench.action.terminal.new",
+    "workbench.action.terminal.split",
+    "workbench.action.terminal.focusNextPane",
+    "workbench.action.terminal.focusPreviousPane",
     "workbench.action.terminal.newWithProfile",
     "workbench.action.terminal.copySelection",
     "workbench.action.terminal.paste",
@@ -497,6 +542,8 @@ const COMMANDS_TO_SKIP_SHELL: &[&str] = &[
     "workbench.action.terminal.findNext",
     "workbench.action.terminal.findPrevious",
     "workbench.action.toggleSidebarVisibility",
+    "workbench.action.toggleAuxiliaryBar",
+    "workbench.action.toggleZenMode",
     "workbench.view.explorer",
     "workbench.view.scm",
     "workbench.view.extensions",
@@ -532,6 +579,8 @@ pub enum QuickInputMode {
 pub struct SabiWorkbench {
     focus_handle: FocusHandle,
     pub workspace_root: PathBuf,
+    pub workspace_folders: Vec<sabicode_core::workspace::WorkspaceFolder>,
+    pub workspace_file: Option<PathBuf>,
     pub expanded_dirs: HashSet<PathBuf>,
     pub tree_rows: Vec<TreeRow>,
     pub indexed_files: Vec<WorkspaceFileEntry>,
@@ -618,6 +667,13 @@ pub struct SabiWorkbench {
     image_pan_drag: Option<media_view::ImagePanDrag>,
     pub active_activity: ActivityView,
     pub sidebar_visible: bool,
+    pub secondary_sidebar_visible: bool,
+    pub secondary_sidebar_width: f32,
+    pub secondary_sidebar_view: layout_aux::SecondaryView,
+    pub zen_mode: Option<layout_aux::ZenModeSnapshot>,
+    pub zen_last_esc: Option<std::time::Instant>,
+    pub centered_layout: bool,
+    pub timeline: timeline_view::TimelineState,
     pub panel_visible: bool,
     pub active_panel_tab: PanelTab,
     pub tabs: Vec<EditorTab>,
@@ -626,6 +682,9 @@ pub struct SabiWorkbench {
     pub split_tabs: Vec<EditorTab>,
     pub active_split_tab_idx: usize,
     pub split_editor_active: bool,
+    pub editor_grid: editor_grid::GridNode,
+    pub extra_groups: Vec<editor_grid::ExtraEditorGroup>,
+    pub grid_sash_drag: Option<editor_grid::GridBranchSashDrag>,
     pub focused_group: usize,
     /// Active text input focus (`Editor`, `QuickInput`, `SearchQuery`, `SearchReplace`, `EditorFind`, `ScmCommitMessage`, `Terminal`)
     pub input_focus: InputFocus,
@@ -708,6 +767,8 @@ pub struct SabiWorkbench {
     pending_format_save: Option<(u64, u64, std::time::Instant)>,
     /// Reusable Quick Pick state (`QuickInputMode::Picker`).
     pub(crate) picker: status_pickers::PickerState,
+    /// Remote connections (SSH, WSL, Docker / Dev Containers) and Port Forwarding (`PORTS`).
+    pub(crate) remote: remote_view::RemoteState,
     /// Notifications Center popover toggled by the Status Bar bell icon.
     pub(crate) notifications_open: bool,
     /// Command picked in the palette, run after the palette has closed.
@@ -884,6 +945,10 @@ impl SabiWorkbench {
     ) -> Self {
         // GPUI shows the window when it creates it, just before building this view.
         perf::phase("window_shown");
+        let initial_ws_file = open_files
+            .iter()
+            .find(|p| sabicode_core::workspace::is_code_workspace_file(p))
+            .cloned();
         let mut expanded_dirs = HashSet::new();
         let crates_dir = workspace_root.join("crates");
         let sabicode_dir = crates_dir.join("sabicode");
@@ -1131,7 +1196,7 @@ impl SabiWorkbench {
                         wb.terminal_dirty_since = None;
                         wb.refresh_tree();
                     }
-                    let fs_changed = wb.handle_fs_events(now) | wb.exthost_pump(cx) | wb.debug_pump() | wb.tasks_pump() | wb.lang_pump() | wb.webview_events(cx);
+                    let fs_changed = wb.handle_fs_events(now) | wb.exthost_pump(cx) | wb.debug_pump() | wb.tasks_pump() | wb.lang_pump() | wb.webview_events(cx) | wb.remote_auto_detect_ports_tick();
                     let lsp_events = wb.lsp.poll();
                     let lsp_changed = !lsp_events.is_empty() || fs_changed;
                     if lsp_changed {
@@ -1152,7 +1217,7 @@ impl SabiWorkbench {
                     }
                     let hover_changed = wb.hover_dwell_tick() | wb.format_on_save_timeout_tick();
                     // Keep painting while the TextMate tokenizer is still catching up on visible lines.
-                    let tokenizing = wb.tabs.iter().chain(wb.split_tabs.iter()).any(|t| t.tokenization_pending());
+                    let tokenizing = wb.tabs.iter().chain(wb.split_tabs.iter()).chain(wb.extra_groups.iter().flat_map(|g| g.tabs.iter())).any(|t| t.tokenization_pending());
                     if changed || tokenizing || lsp_changed || hover_changed {
                         cx.notify();
                     }
@@ -1181,11 +1246,17 @@ impl SabiWorkbench {
         .detach();
 
         let workspace_root_for_watch = workspace_root.clone();
+        let initial_auto_forward_ports = config.get_bool("remote.autoForwardPorts").unwrap_or(true);
         palette::set_theme(&theme);
         perf::phase("workbench_init");
+        let initial_ws_folders = vec![sabicode_core::workspace::WorkspaceFolder::from_path(
+            workspace_root.clone(),
+        )];
         let mut wb = Self {
             focus_handle: cx.focus_handle(),
             workspace_root,
+            workspace_folders: initial_ws_folders,
+            workspace_file: None,
             expanded_dirs,
             tree_rows,
             indexed_files,
@@ -1201,6 +1272,13 @@ impl SabiWorkbench {
             image_pan_drag: None,
             active_activity: ActivityView::Explorer,
             sidebar_visible: true,
+            secondary_sidebar_visible: false,
+            secondary_sidebar_width: vscode_layout::DEFAULT_SIDEBAR_WIDTH_PX,
+            secondary_sidebar_view: layout_aux::SecondaryView::Outline,
+            zen_mode: None,
+            zen_last_esc: None,
+            centered_layout: false,
+            timeline: timeline_view::TimelineState::default(),
             panel_visible: true,
             active_panel_tab: PanelTab::Terminal,
             tabs,
@@ -1208,6 +1286,19 @@ impl SabiWorkbench {
             split_tabs,
             active_split_tab_idx: initial_active_split,
             split_editor_active: initial_split_open,
+            editor_grid: if initial_split_open {
+                editor_grid::GridNode::Branch {
+                    orientation: editor_grid::SplitOrientation::Horizontal,
+                    children: vec![
+                        (editor_grid::GridNode::Leaf { group_idx: 0 }, initial_split_ratio),
+                        (editor_grid::GridNode::Leaf { group_idx: 1 }, (1.0 - initial_split_ratio).max(0.15)),
+                    ],
+                }
+            } else {
+                editor_grid::GridNode::Leaf { group_idx: 0 }
+            },
+            extra_groups: Vec::new(),
+            grid_sash_drag: None,
             focused_group: initial_focused_group,
             input_focus: InputFocus::Editor,
             input_cursors: text_input::InputCursors::default(),
@@ -1268,6 +1359,10 @@ impl SabiWorkbench {
             fs_dirty_since: None,
             pending_format_save: None,
             picker: Default::default(),
+            remote: remote_view::RemoteState {
+                auto_forward: initial_auto_forward_ports,
+                ..Default::default()
+            },
             notifications_open: false,
             deferred_command: None,
             ext: Default::default(),
@@ -1315,6 +1410,10 @@ impl SabiWorkbench {
         };
         wb.files.untitled = restored_untitled_max;
         wb.pending_media_webviews = initial_media_tabs;
+        // If launched with a `.code-workspace` file, load its multi-root folders & settings automatically.
+        if let Some(ws_path) = initial_ws_file {
+            wb.open_code_workspace_file(&ws_path);
+        }
         // Installed extensions: themes, grammars, snippets, keybindings and setting defaults.
         perf::phase("workbench_fields");
         wb.reload_extension_contributions();
@@ -1332,23 +1431,44 @@ impl SabiWorkbench {
         self.git_generation += 1;
         let (generation, git_generation) = (self.refresh_generation, self.git_generation);
         let root = self.workspace_root.clone();
+        let root_pairs = self.workspace_root_pairs();
         let open_paths: Vec<PathBuf> = self
-            .tabs
-            .iter()
-            .chain(self.split_tabs.iter())
+            .all_tabs()
             .filter_map(|t| t.file_path.clone())
             .collect();
         cx.spawn(async move |this, cx| {
             let (files, engine, git, heads) = cx
                 .background_executor()
                 .spawn(async move {
-                    let files = index_workspace_files(&root, 3000);
+                    let files = sabicode_search::index_workspace_roots(&root_pairs, 3000, true);
                     let engine = LspIntelligenceEngine::new(&root, &files);
-                    let git = query_repository_state(&root);
+                    let mut git = query_repository_state(&root);
+                    // Aggregate Git working-tree/staged changes from secondary roots in multi-root workspaces.
+                    for (extra_root, _) in root_pairs.iter().skip(1) {
+                        let extra_git = query_repository_state(extra_root);
+                        if extra_git.is_git_repo {
+                            git.is_git_repo = true;
+                            for c in extra_git.staged_changes {
+                                if !git.staged_changes.iter().any(|x| x.path == c.path) {
+                                    git.staged_changes.push(c);
+                                }
+                            }
+                            for c in extra_git.working_tree_changes {
+                                if !git.working_tree_changes.iter().any(|x| x.path == c.path) {
+                                    git.working_tree_changes.push(c);
+                                }
+                            }
+                        }
+                    }
                     let heads: Vec<(PathBuf, Option<String>)> = open_paths
                         .into_iter()
                         .map(|p| {
-                            let h = git_show_head_file(&root, &p);
+                            let r = root_pairs
+                                .iter()
+                                .find(|(rp, _)| p.starts_with(rp))
+                                .map(|(rp, _)| rp.as_path())
+                                .unwrap_or(root.as_path());
+                            let h = git_show_head_file(r, &p);
                             (p, h)
                         })
                         .collect();
@@ -1373,7 +1493,7 @@ impl SabiWorkbench {
                     wb.apply_git_state(git);
                 }
                 for (path, head) in heads {
-                    for tab in wb.tabs.iter_mut().chain(wb.split_tabs.iter_mut()) {
+                    for tab in wb.tabs.iter_mut().chain(wb.split_tabs.iter_mut()).chain(wb.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
                         if tab.file_path.as_deref() == Some(path.as_path()) {
                             tab.git_head_text = head.clone();
                         }
@@ -1426,7 +1546,7 @@ impl SabiWorkbench {
     fn reload_clean_tabs(&mut self, paths: &[PathBuf]) -> Vec<String> {
         let mut skipped = Vec::new();
         let mut reloaded_paths: HashSet<PathBuf> = HashSet::new();
-        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
             if tab.diff.as_ref().is_some_and(|d| d.modified_readonly) || tab.is_non_text_special() {
                 continue;
             }
@@ -1459,7 +1579,7 @@ impl SabiWorkbench {
     fn dirty_open_paths(&self) -> Vec<PathBuf> {
         self.tabs
             .iter()
-            .chain(self.split_tabs.iter())
+            .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
             .filter(|t| t.is_dirty())
             .filter_map(|t| t.file_path.clone())
             .collect()
@@ -1484,7 +1604,7 @@ impl SabiWorkbench {
         if ok {
             self.status_message = format!("Discarded changes in '{rel}'");
             // Refresh open editors of this file so they don't show stale content.
-            for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+            for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
                 if tab.file_path.as_deref() == Some(full_path.as_path()) && !tab.is_dirty() {
                     tab.git_head_text = git_show_head_file(&self.workspace_root, &full_path);
                 }
@@ -1517,7 +1637,7 @@ impl SabiWorkbench {
             self.lsp.did_change_watched_files(&lsp_changes);
             let mut reloaded_clean: HashSet<PathBuf> = HashSet::new();
             let mut conflicts: Vec<(PathBuf, Option<sabicode_editor::DiskConflict>)> = Vec::new();
-            for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+            for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
                 if tab.diff.as_ref().is_some_and(|d| d.modified_readonly) || tab.is_non_text_special() {
                     continue;
                 }
@@ -1572,7 +1692,7 @@ impl SabiWorkbench {
     }
 
     pub fn refresh_tree(&mut self) {
-        self.tree_rows = build_visible_tree_rows(&self.workspace_root, &self.expanded_dirs);
+        self.rebuild_explorer_tree_rows();
         self.refresh_requested = true;
     }
 
@@ -1585,23 +1705,45 @@ impl SabiWorkbench {
         if !self.expanded_dirs.remove(dir_path) {
             self.expanded_dirs.insert(dir_path.to_path_buf());
         }
-        self.tree_rows = build_visible_tree_rows(&self.workspace_root, &self.expanded_dirs);
+        self.rebuild_explorer_tree_rows();
     }
 
     pub fn active_tab(&self) -> Option<&EditorTab> {
-        if self.focused_group == 1 && self.split_editor_active {
-            self.split_tabs.get(self.active_split_tab_idx)
-        } else {
-            self.tabs.get(self.active_tab_idx)
-        }
+        let g = self.focused_group;
+        let idx = self.group_active_idx(g);
+        self.group_tabs(g).get(idx).or_else(|| self.tabs.get(self.active_tab_idx))
     }
 
     pub fn active_tab_mut(&mut self) -> Option<&mut EditorTab> {
-        if self.focused_group == 1 && self.split_editor_active {
-            self.split_tabs.get_mut(self.active_split_tab_idx)
-        } else {
-            self.tabs.get_mut(self.active_tab_idx)
+        let g = self.focused_group;
+        let idx = self.group_active_idx(g);
+        match g {
+            0 => self.tabs.get_mut(idx),
+            1 if self.split_editor_active => self.split_tabs.get_mut(idx),
+            n if n >= 2 && n - 2 < self.extra_groups.len() => self.extra_groups[n - 2].tabs.get_mut(idx),
+            _ => self.tabs.get_mut(self.active_tab_idx),
         }
+    }
+
+    /// Returns the workspace folder root containing `path`, falling back to `self.workspace_root`.
+    pub(crate) fn repo_root_for_path(&self, path: &Path) -> PathBuf {
+        self.workspace_root_for_path(path)
+    }
+
+    /// Pushes `tab` into the currently focused editor group and makes it active.
+    pub(crate) fn push_editor_tab_in_focused_group(&mut self, tab: EditorTab) {
+        self.leave_custom_editors();
+        let g = if self.focused_group < self.group_count() {
+            self.focused_group
+        } else {
+            0
+        };
+        if let Some(tabs) = self.group_tabs_mut(g) {
+            tabs.push(tab);
+            let new_idx = tabs.len() - 1;
+            self.set_group_active_idx(g, new_idx);
+        }
+        self.input_focus = InputFocus::Editor;
     }
 
     pub fn open_or_focus_file(&mut self, path: &Path) {
@@ -1615,21 +1757,11 @@ impl SabiWorkbench {
         if self.custom_editor_open(path) {
             return;
         }
-        let share_live_buffer = |tabs: &[EditorTab], split_tabs: &[EditorTab]| -> Option<EditorTab> {
-            let found = tabs.iter().chain(split_tabs.iter()).find(|t| {
-                t.file_path.as_deref() == Some(path)
-                    && t.special.is_none()
-                    && !t.diff.as_ref().is_some_and(|d| d.modified_readonly)
-            })?;
-            let mut shared = found.share_view();
-            if found.diff.is_some()
-                && let Some(name) = path.file_name().and_then(|n| n.to_str())
-            {
-                shared.title = name.to_string();
-            }
-            Some(shared)
+        let target_group = if self.focused_group < self.group_count() {
+            self.focused_group
+        } else {
+            0
         };
-        let in_split = self.focused_group == 1 && self.split_editor_active;
         let is_primary_file_tab = |t: &EditorTab| {
             t.diff.is_none()
                 && !matches!(
@@ -1642,30 +1774,39 @@ impl SabiWorkbench {
                 )
                 && t.file_path.as_deref() == Some(path)
         };
-        let existing_idx = if in_split {
-            self.split_tabs.iter().position(is_primary_file_tab)
-        } else {
-            self.tabs.iter().position(is_primary_file_tab)
-        };
+        let existing_idx = self.group_tabs(target_group).iter().position(is_primary_file_tab);
         if let Some(idx) = existing_idx {
-            if in_split {
-                self.active_split_tab_idx = idx;
-                if !preview {
-                    self.split_tabs[idx].preview = false;
-                }
-            } else {
-                self.active_tab_idx = idx;
-                if !preview {
-                    self.tabs[idx].preview = false;
-                }
+            self.set_group_active_idx(target_group, idx);
+            if !preview
+                && let Some(tabs) = self.group_tabs_mut(target_group)
+                && let Some(t) = tabs.get_mut(idx)
+            {
+                t.preview = false;
             }
             self.maybe_auto_reveal_active_file(path);
             return;
         }
 
+        let shared_live = self
+            .all_tabs()
+            .find(|t| {
+                t.file_path.as_deref() == Some(path)
+                    && t.special.is_none()
+                    && !t.diff.as_ref().is_some_and(|d| d.modified_readonly)
+            })
+            .map(|found| {
+                let mut shared = found.share_view();
+                if found.diff.is_some()
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                {
+                    shared.title = name.to_string();
+                }
+                shared
+            });
+
         let auto_play = self.config.get_bool("mediaPreview.video.autoPlay").unwrap_or(false);
         let loop_video = self.config.get_bool("mediaPreview.video.loop").unwrap_or(false);
-        let new_tab = if let Some(shared) = share_live_buffer(&self.tabs, &self.split_tabs) {
+        let new_tab = if let Some(shared) = shared_live {
             Some(shared)
         } else if let Ok(mut tab) =
             EditorTab::open_file_smart(path, &self.syntax_registry, auto_play, loop_video)
@@ -1674,7 +1815,8 @@ impl SabiWorkbench {
                 if self.config.get_bool("editor.detectIndentation").unwrap_or(true) {
                     tab.apply_detected_indentation();
                 }
-                tab.git_head_text = git_show_head_file(&self.workspace_root, path);
+                let root = self.repo_root_for_path(path);
+                tab.git_head_text = git_show_head_file(&root, path);
             }
             Some(tab)
         } else {
@@ -1688,43 +1830,25 @@ impl SabiWorkbench {
 
         // If opening in preview mode, replace any existing unmodified unpinned preview tab in the target group.
         let mut replaced_path: Option<(PathBuf, String)> = None;
-        if in_split {
+        if let Some(tabs) = self.group_tabs_mut(target_group) {
             if preview
-                && let Some(pidx) = self
-                    .split_tabs
+                && let Some(pidx) = tabs
                     .iter()
                     .position(|t| t.preview && !t.pinned && !t.is_dirty() && t.webview.is_none())
             {
-                let old = std::mem::replace(&mut self.split_tabs[pidx], tab);
+                let old = std::mem::replace(&mut tabs[pidx], tab);
                 if let Some(p) = old.file_path {
                     replaced_path = Some((p, old.language.id));
                 }
-                self.active_split_tab_idx = pidx;
+                self.set_group_active_idx(target_group, pidx);
             } else {
-                self.split_tabs.push(tab);
-                self.active_split_tab_idx = self.split_tabs.len() - 1;
+                tabs.push(tab);
+                let new_idx = tabs.len() - 1;
+                self.set_group_active_idx(target_group, new_idx);
             }
-        } else if preview
-            && let Some(pidx) = self
-                .tabs
-                .iter()
-                .position(|t| t.preview && !t.pinned && !t.is_dirty() && t.webview.is_none())
-        {
-            let old = std::mem::replace(&mut self.tabs[pidx], tab);
-            if let Some(p) = old.file_path {
-                replaced_path = Some((p, old.language.id));
-            }
-            self.active_tab_idx = pidx;
-        } else {
-            self.tabs.push(tab);
-            self.active_tab_idx = self.tabs.len() - 1;
         }
         if let Some((old_p, old_lang)) = replaced_path
-            && !self
-                .tabs
-                .iter()
-                .chain(self.split_tabs.iter())
-                .any(|t| t.file_path.as_ref() == Some(&old_p))
+            && !self.all_tabs().any(|t| t.file_path.as_ref() == Some(&old_p))
         {
             self.lsp.did_close(&old_p, &old_lang);
             self.lsp_synced.remove(&old_p);
@@ -1761,99 +1885,82 @@ impl SabiWorkbench {
         }
     }
 
-    /// Pins or unpins the active tab, keeping pinned tabs grouped at the start of the tab strip.
+    /// Pins or unpins the tab in any group, keeping pinned tabs grouped at the start of the tab strip.
     pub(crate) fn set_tab_pinned(&mut self, group_idx: usize, tab_idx: usize, pinned: bool) {
-        let (list, active_idx) = if group_idx == 1 && self.split_editor_active {
-            (&mut self.split_tabs, &mut self.active_split_tab_idx)
-        } else {
-            (&mut self.tabs, &mut self.active_tab_idx)
+        let active_cur = self.group_active_idx(group_idx);
+        let Some(list) = self.group_tabs_mut(group_idx) else {
+            return;
         };
         if tab_idx >= list.len() || list[tab_idx].pinned == pinned {
             return;
         }
-        let active_id = list.get(*active_idx).map(|t| t.id);
+        let active_id = list.get(active_cur).map(|t| t.id);
         let mut tab = list.remove(tab_idx);
         tab.pinned = pinned;
         if pinned {
             tab.preview = false;
         }
-        let pinned_count = list.iter().filter(|t| t.pinned).count();
-        let insert_at = pinned_count;
+        let insert_at = list.iter().filter(|t| t.pinned).count();
         list.insert(insert_at, tab);
         if let Some(aid) = active_id
             && let Some(pos) = list.iter().position(|t| t.id == aid)
         {
-            *active_idx = pos;
+            self.set_group_active_idx(group_idx, pos);
         }
     }
 
+    /// `moveEditorToNextGroup` / `moveEditorToPreviousGroup` (`editorCommands.ts` `moveActiveEditor`): moves the
+    /// active editor to the next or previous group in grid order; with no next group, splits one off to the right.
     fn move_active_tab_between_groups(&mut self, to_right: bool) {
-        if to_right {
-            if self.focused_group == 0 && !self.tabs.is_empty() {
-                let idx = self.active_tab_idx.min(self.tabs.len() - 1);
-                let mut tab = self.tabs.remove(idx);
-                tab.preview = false;
-                if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
-                    self.active_tab_idx = self.tabs.len() - 1;
-                }
-                self.split_editor_active = true;
-                let insert_at = if tab.pinned {
-                    self.split_tabs.iter().filter(|t| t.pinned).count()
-                } else {
-                    self.split_tabs.len()
-                };
-                self.split_tabs.insert(insert_at, tab);
-                self.active_split_tab_idx = insert_at;
-                self.focused_group = 1;
-                if self.tabs.is_empty() {
-                    // Move back to primary group if primary became empty.
-                    std::mem::swap(&mut self.tabs, &mut self.split_tabs);
-                    self.active_tab_idx = self.active_split_tab_idx;
-                    self.active_split_tab_idx = 0;
-                    self.split_editor_active = false;
-                    self.focused_group = 0;
-                }
+        let src = self.focused_group;
+        let idx = self.group_active_idx(src);
+        if idx >= self.group_tabs(src).len() {
+            return;
+        }
+        let order = self.editor_grid.leaf_order();
+        let pos = order.iter().position(|&g| g == src).unwrap_or(0);
+        let target = if to_right {
+            order.get(pos + 1).copied()
+        } else {
+            pos.checked_sub(1).and_then(|p| order.get(p).copied())
+        };
+        match target {
+            Some(to) => {
+                let end = self.group_tabs(to).len();
+                self.move_tab_to_group(src, idx, to, end);
             }
-        } else if self.focused_group == 1 && self.split_editor_active && !self.split_tabs.is_empty() {
-            let idx = self.active_split_tab_idx.min(self.split_tabs.len() - 1);
-            let mut tab = self.split_tabs.remove(idx);
-            tab.preview = false;
-            let insert_at = if tab.pinned {
-                self.tabs.iter().filter(|t| t.pinned).count()
-            } else {
-                self.tabs.len()
-            };
-            self.tabs.insert(insert_at, tab);
-            self.active_tab_idx = insert_at;
-            self.focused_group = 0;
-            if self.split_tabs.is_empty() {
-                self.split_editor_active = false;
-                self.active_split_tab_idx = 0;
-            } else if self.active_split_tab_idx >= self.split_tabs.len() {
-                self.active_split_tab_idx = self.split_tabs.len() - 1;
-            }
+            None if to_right => self.drop_tab_to_split_edge(src, idx, src, editor_grid::GroupDirection::Right),
+            None => {}
         }
     }
 
-    /// Completes a drag-to-reorder or cross-group tab move.
+    /// Completes a drag-to-reorder, cross-group tab move, or editor edge-drop split (`editorDropTarget.ts`).
     pub(crate) fn finish_tab_drag(&mut self) {
         let Some(drag) = self.tab_drag.take() else { return };
         if !drag.moved {
             return;
         }
-        let (Some(to_group), Some(raw_to_idx)) = (drag.over_group, drag.over_idx) else {
+        // 1. Dropped onto an editor group's Left/Right/Top/Bottom edge -> create a new split group there!
+        if let Some((target_group, editor_grid::DropZone::Split(dir))) = drag.drop_zone {
+            self.drop_tab_to_split_edge(drag.from_group, drag.from_idx, target_group, dir);
+            return;
+        }
+        // 2. Dropped onto the center of another editor group -> move tab into that group.
+        let (to_group, raw_to_idx) = if let Some((target_group, editor_grid::DropZone::Center)) = drag.drop_zone {
+            (target_group, self.group_tabs(target_group).len())
+        } else if let (Some(g), Some(i)) = (drag.over_group, drag.over_idx) {
+            (g, i)
+        } else {
             return;
         };
+
         if drag.from_group == to_group {
-            let (list, active_idx) = if to_group == 1 {
-                (&mut self.split_tabs, &mut self.active_split_tab_idx)
-            } else {
-                (&mut self.tabs, &mut self.active_tab_idx)
-            };
+            let active_cur = self.group_active_idx(to_group);
+            let Some(list) = self.group_tabs_mut(to_group) else { return };
             if drag.from_idx >= list.len() {
                 return;
             }
-            let active_id = list.get(*active_idx).map(|t| t.id);
+            let active_id = list.get(active_cur).map(|t| t.id);
             let tab = list.remove(drag.from_idx);
             let pinned_count = list.iter().filter(|t| t.pinned).count();
             let mut target = if raw_to_idx > drag.from_idx {
@@ -1861,7 +1968,6 @@ impl SabiWorkbench {
             } else {
                 raw_to_idx
             };
-            // Keep pinned tabs inside the pinned prefix and unpinned tabs after it.
             target = if tab.pinned {
                 target.min(pinned_count)
             } else {
@@ -1871,62 +1977,50 @@ impl SabiWorkbench {
             if let Some(aid) = active_id
                 && let Some(pos) = list.iter().position(|t| t.id == aid)
             {
-                *active_idx = pos;
+                self.set_group_active_idx(to_group, pos);
             }
         } else {
-            // Cross-group drag!
-            let src_len = if drag.from_group == 1 { self.split_tabs.len() } else { self.tabs.len() };
-            if drag.from_idx >= src_len {
-                return;
-            }
-            let mut tab = if drag.from_group == 1 {
-                let t = self.split_tabs.remove(drag.from_idx);
-                if self.active_split_tab_idx >= self.split_tabs.len() && !self.split_tabs.is_empty() {
-                    self.active_split_tab_idx = self.split_tabs.len() - 1;
-                }
-                t
-            } else {
-                let t = self.tabs.remove(drag.from_idx);
-                if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
-                    self.active_tab_idx = self.tabs.len() - 1;
-                }
-                t
-            };
-            tab.preview = false;
-            if to_group == 1 {
-                self.split_editor_active = true;
-                let pinned_count = self.split_tabs.iter().filter(|t| t.pinned).count();
-                let target = if tab.pinned {
-                    raw_to_idx.min(pinned_count)
-                } else {
-                    raw_to_idx.clamp(pinned_count, self.split_tabs.len())
-                };
-                self.split_tabs.insert(target, tab);
-                self.active_split_tab_idx = target;
-                self.focused_group = 1;
-                if self.tabs.is_empty() {
-                    std::mem::swap(&mut self.tabs, &mut self.split_tabs);
-                    self.active_tab_idx = self.active_split_tab_idx;
-                    self.active_split_tab_idx = 0;
-                    self.split_editor_active = false;
-                    self.focused_group = 0;
-                }
-            } else {
-                let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
-                let target = if tab.pinned {
-                    raw_to_idx.min(pinned_count)
-                } else {
-                    raw_to_idx.clamp(pinned_count, self.tabs.len())
-                };
-                self.tabs.insert(target, tab);
-                self.active_tab_idx = target;
-                self.focused_group = 0;
-                if self.split_tabs.is_empty() {
-                    self.split_editor_active = false;
-                    self.active_split_tab_idx = 0;
-                }
+            self.move_tab_to_group(drag.from_group, drag.from_idx, to_group, raw_to_idx);
+        }
+    }
+
+    /// Moves tab `from_idx` of `from_group` to position `raw_to_idx` of another group (kept inside or after
+    /// its pinned prefix) and focuses it; a source group left empty is closed.
+    fn move_tab_to_group(&mut self, from_group: usize, from_idx: usize, to_group: usize, raw_to_idx: usize) {
+        if from_group == to_group || to_group >= self.group_count() {
+            return;
+        }
+        let Some(src) = self.group_tabs_mut(from_group) else { return };
+        if from_idx >= src.len() {
+            return;
+        }
+        let mut tab = src.remove(from_idx);
+        let src_empty = src.is_empty();
+        let src_len = src.len();
+        if !src_empty {
+            let cur = self.group_active_idx(from_group);
+            if cur >= src_len {
+                self.set_group_active_idx(from_group, src_len - 1);
             }
         }
+        tab.preview = false;
+        if let Some(dst) = self.group_tabs_mut(to_group) {
+            let pinned_count = dst.iter().filter(|t| t.pinned).count();
+            let target = if tab.pinned {
+                raw_to_idx.min(pinned_count)
+            } else {
+                raw_to_idx.clamp(pinned_count, dst.len())
+            };
+            dst.insert(target, tab);
+            self.set_group_active_idx(to_group, target);
+            self.focused_group = to_group;
+        }
+        if src_empty && self.editor_grid.leaf_count() > 1 {
+            let dest_after = if from_group < to_group { to_group - 1 } else { to_group };
+            self.remove_empty_group(from_group);
+            self.focused_group = dest_after;
+        }
+        self.input_focus = InputFocus::Editor;
     }
 
     pub fn open_file_at_location(&mut self, path: &Path, line_0based: usize, col_0based: usize) {
@@ -1938,63 +2032,15 @@ impl SabiWorkbench {
     }
 
     pub fn close_tab(&mut self, idx: usize) {
-        if idx < self.tabs.len() {
-            let closed = self.tabs.remove(idx);
-            self.files.note_closed(&closed);
-            if let Some(h) = closed.webview {
-                self.webview_closed(h);
-            }
-            if let Some(p) = &closed.file_path
-                && !self.split_tabs.iter().any(|t| t.file_path.as_ref() == Some(p))
-            {
-                self.lsp.did_close(p, &closed.language.id);
-                self.lsp_synced.remove(p);
-            }
-            if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
-                self.active_tab_idx = self.tabs.len() - 1;
-            } else if self.tabs.is_empty() {
-                self.active_tab_idx = 0;
-            }
-        }
+        self.close_tab_in_group(0, idx);
     }
 
     pub fn close_split_tab(&mut self, idx: usize) {
-        if idx < self.split_tabs.len() {
-            let closed = self.split_tabs.remove(idx);
-            self.files.note_closed(&closed);
-            if let Some(h) = closed.webview {
-                self.webview_closed(h);
-            }
-            if self.split_tabs.is_empty() {
-                self.split_editor_active = false;
-                self.focused_group = 0;
-                self.active_split_tab_idx = 0;
-            } else if self.active_split_tab_idx >= self.split_tabs.len() {
-                self.active_split_tab_idx = self.split_tabs.len() - 1;
-            }
-        }
+        self.close_tab_in_group(1, idx);
     }
 
     pub fn split_editor_right(&mut self) {
-        // A webview lives in one place: its tab is not duplicated.
-        // Plain editors AND 2-way Diff editors (both staged read-only diffs and live working-tree diffs)
-        // share their underlying TextBuffer with a fresh view id and independent scroll/cursor/diff state.
-        let source = self
-            .active_tab()
-            .filter(|t| t.webview.is_none() && !matches!(t.special, Some(SpecialTab::Media(_) | SpecialTab::MergeEditor(_))))
-            .map(EditorTab::share_split_view);
-        if let Some(tab) = source {
-            if !self.split_editor_active {
-                self.split_editor_active = true;
-                self.split_tabs = vec![tab];
-                self.active_split_tab_idx = 0;
-                self.focused_group = 1;
-            } else {
-                self.split_tabs.push(tab);
-                self.active_split_tab_idx = self.split_tabs.len() - 1;
-                self.focused_group = 1;
-            }
-        }
+        self.split_editor_in_direction(editor_grid::GroupDirection::Right);
     }
 
     /// Renders single-line input text with a live caret and selection highlight when focused.
@@ -2048,7 +2094,7 @@ impl SabiWorkbench {
         if !self.search_exclude.trim().is_empty() {
             query.exclude_pattern = Some(self.search_exclude.clone());
         }
-        let root = self.workspace_root.clone();
+        let root_pairs = self.workspace_root_pairs();
         let files = self.indexed_files.clone();
         let use_ignore = self.search_use_ignore;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2063,9 +2109,14 @@ impl SabiWorkbench {
                     let files_to_search = if use_ignore && !files.is_empty() {
                         files
                     } else {
-                        sabicode_search::index_workspace_files_with_options(&root, 20_000, use_ignore)
+                        sabicode_search::index_workspace_roots(&root_pairs, 20_000, use_ignore)
                     };
-                    sabicode_search::search_workspace_cancellable(&root, &files_to_search, &query, &cancel)
+                    sabicode_search::search_workspace_roots_cancellable(
+                        &root_pairs,
+                        &files_to_search,
+                        &query,
+                        &cancel,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |wb, cx| {
@@ -2234,7 +2285,7 @@ impl SabiWorkbench {
         let todo: Vec<(PathBuf, String, u64)> = self
             .tabs
             .iter()
-            .chain(self.split_tabs.iter())
+            .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
             .filter_map(|t| {
                 if !t.is_plain_text_editor() && t.diff.is_none() {
                     return None;
@@ -2255,7 +2306,7 @@ impl SabiWorkbench {
             let text = self
                 .tabs
                 .iter()
-                .chain(self.split_tabs.iter())
+                .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
                 .find(|t| !t.diff.as_ref().is_some_and(|d| d.modified_readonly) && t.file_path.as_deref() == Some(path.as_path()))
                 .map(|t| t.buffer.text());
             if let Some(text) = text {
@@ -2293,6 +2344,9 @@ impl SabiWorkbench {
         let (prefix, _) = tab.prefix_at_primary_cursor();
         let text = tab.buffer.text();
         self.completion_all = self.lsp_engine.compute_completions(&prefix, &text, 50);
+        if let Some(emmet_item) = self.emmet_completion_item() {
+            self.completion_all.insert(0, emmet_item);
+        }
         self.completion_all.extend(self.snippet_completion_items());
         self.completion_all.extend(self.xf.completion_items.clone());
         self.completion_incomplete = false;
@@ -2326,6 +2380,92 @@ impl SabiWorkbench {
         self.suggest_items = scored.into_iter().take(50).map(|(_, i)| i).collect();
         self.suggest_open = !self.suggest_items.is_empty();
         self.suggest_selected_idx = 0;
+    }
+
+    fn emmet_config(&self) -> (HashMap<String, String>, Vec<String>) {
+        let mut inc = HashMap::new();
+        if let Some(serde_json::Value::Object(map)) = self.config.get("emmet.includeLanguages") {
+            for (k, v) in map {
+                if let Some(s) = v.as_str() {
+                    inc.insert(k, s.to_string());
+                }
+            }
+        }
+        let exc = match self.config.get("emmet.excludeLanguages") {
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
+            _ => vec!["markdown".to_string()],
+        };
+        (inc, exc)
+    }
+
+    fn emmet_completion_item(&self) -> Option<CompletionItem> {
+        if self.config.get_str("emmet.showExpandedAbbreviation").as_deref() == Some("never") {
+            return None;
+        }
+        let tab = self.active_tab()?;
+        let (inc, exc) = self.emmet_config();
+        let (start_char, exp) = tab.emmet_expansion_at_cursor(&inc, &exc)?;
+        // `defaultCompletionProvider.ts`: nothing on a line that starts with `//`, and in JS/TS files `this.x`
+        // or brackets without `=` (`a[i]`) are code, not abbreviations.
+        let rope = tab.buffer.rope();
+        let line_start = rope.line_to_char(rope.char_to_line(start_char));
+        if rope.chars_at(line_start).take(start_char - line_start).skip_while(|c| c.is_whitespace()).take(2).eq("//".chars()) {
+            return None;
+        }
+        let abbr = exp.abbreviation.as_str();
+        let brackets_without_eq =
+            abbr.match_indices('[').any(|(i, _)| abbr[i + 1..].split_once(']').is_some_and(|(inner, _)| !inner.contains('=')));
+        if matches!(tab.language.id.as_str(), "javascript" | "javascriptreact" | "typescript" | "typescriptreact")
+            && (abbr.starts_with("this.") || brackets_without_eq)
+        {
+            return None;
+        }
+        let start_pos = tab.buffer.char_to_position(start_char);
+        let end_pos = tab.buffer.char_to_position(tab.primary_cursor().head.min(tab.buffer.len_chars()));
+        Some(CompletionItem {
+            label: exp.abbreviation.clone(),
+            insert_text: exp.preview.clone(),
+            kind: sabicode_lsp::SymbolKind::Snippet,
+            detail: "Emmet Abbreviation".into(),
+            documentation: exp.preview,
+            score: 10_000,
+            sort_text: Some(format!("0000_{}", exp.abbreviation)),
+            filter_text: Some(exp.abbreviation),
+            text_edit: Some(sabicode_lsp::client::LspTextEdit {
+                start: (start_pos.line, start_pos.character_utf16),
+                end: (end_pos.line, end_pos.character_utf16),
+                new_text: String::new(),
+            }),
+            additional_edits: Vec::new(),
+            caret_offset: None,
+            snippet_source: Some(exp.snippet),
+        })
+    }
+
+    pub(crate) fn emmet_expand_active(&mut self) -> bool {
+        let (inc, exc) = self.emmet_config();
+        let expanded = self
+            .active_tab_mut()
+            .is_some_and(|t| t.is_plain_text_editor() && t.try_expand_emmet(&inc, &exc));
+        if expanded {
+            self.suggest_open = false;
+            self.lsp_sync_all();
+        }
+        expanded
+    }
+
+    pub(crate) fn emmet_wrap_active(&mut self, abbr: &str) {
+        let (inc, exc) = self.emmet_config();
+        if let Some(tab) = self.active_tab_mut().filter(|t| t.is_plain_text_editor()) {
+            if tab.emmet_wrap_with_abbreviation(abbr, &inc, &exc) {
+                self.lsp_sync_all();
+            } else {
+                self.status_message = format!("Invalid Emmet abbreviation: '{abbr}'.");
+            }
+        }
     }
 
     pub fn accept_suggest_selection(&mut self) {
@@ -2556,7 +2696,7 @@ impl SabiWorkbench {
                     if let Some(tab) = self
                         .tabs
                         .iter_mut()
-                        .chain(self.split_tabs.iter_mut())
+                        .chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut()))
                         .find(|t| !t.diff.as_ref().is_some_and(|d| d.modified_readonly) && t.file_path.as_deref() == Some(path.as_path()))
                     {
                         tab.apply_position_edits(edits.into_iter().map(|e| (e.start, e.end, e.new_text)).collect());
@@ -2623,7 +2763,7 @@ impl SabiWorkbench {
             if let Some(tab) = self
                 .tabs
                 .iter_mut()
-                .chain(self.split_tabs.iter_mut())
+                .chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut()))
                 .find(|t| t.file_path.as_deref() == Some(path.as_path()))
             {
                 tab.apply_position_edits(converted);
@@ -2690,6 +2830,8 @@ impl SabiWorkbench {
                 let text = tab.buffer.text();
                 self.status_message = format!("Saved {title}");
                 if let Some(p) = path {
+                    self.record_local_history(&p, &text, "File Saved");
+                    self.sync_saved_file_to_remote(&p, &text);
                     self.invalidate_blame_for(&p);
                     self.sync_disk_stamp_for_path(&p);
                     self.lsp_sync_all();
@@ -3105,6 +3247,51 @@ impl SabiWorkbench {
                 }
             }
             "imagePreview.reopenAsPreview" => self.reopen_active_svg_as_image(),
+            "editor.emmet.action.expandAbbreviation" => {
+                if !self.emmet_expand_active() {
+                    self.status_message = "No Emmet abbreviation at cursor.".into();
+                }
+            }
+            "editor.emmet.action.wrapWithAbbreviation" => {
+                let examples = vec![
+                    status_pickers::PickerItem {
+                        id: "div".into(),
+                        label: "div".into(),
+                        description: "Wrap in <div>...</div>".into(),
+                        active: false,
+                    },
+                    status_pickers::PickerItem {
+                        id: "section.container".into(),
+                        label: "section.container".into(),
+                        description: "Wrap in <section class=\"container\">...".into(),
+                        active: false,
+                    },
+                    status_pickers::PickerItem {
+                        id: "a[href=\"#\"]".into(),
+                        label: "a[href=\"#\"]".into(),
+                        description: "Wrap in <a href=\"#\">...</a>".into(),
+                        active: false,
+                    },
+                ];
+                self.open_picker(
+                    status_pickers::PickerKind::EmmetWrap,
+                    "Enter Emmet abbreviation to wrap selection (e.g. div.card>p)",
+                    examples,
+                    Some("Wrap with".to_string()),
+                );
+            }
+            "editor.emmet.action.balanceOut" => {
+                if let Some(tab) = self.active_tab_mut().filter(|t| t.is_plain_text_editor()) {
+                    tab.emmet_balance_outward();
+                }
+            }
+            "editor.emmet.action.removeTag" => {
+                if let Some(tab) = self.active_tab_mut().filter(|t| t.is_plain_text_editor())
+                    && tab.emmet_remove_tag()
+                {
+                    self.lsp_sync_all();
+                }
+            }
             // Quick input
             "workbench.action.quickOpen" => self.open_quick_input(false),
             "workbench.action.showCommands" => self.open_quick_input(true),
@@ -3354,6 +3541,19 @@ impl SabiWorkbench {
                 self.input_focus = InputFocus::ExtensionsSearch;
             }
             "workbench.action.toggleSidebarVisibility" => self.sidebar_visible = !self.sidebar_visible,
+            "workbench.action.toggleAuxiliaryBar" => self.toggle_secondary_sidebar(),
+            "workbench.action.closeAuxiliaryBar" => self.secondary_sidebar_visible = false,
+            "workbench.action.toggleZenMode" => self.toggle_zen_mode(cx),
+            "workbench.action.toggleCenteredLayout" => self.centered_layout = !self.centered_layout,
+            "timeline.refresh" => self.refresh_timeline_for_active(cx),
+            "workbench.action.openWorkspace" => self.prompt_open_workspace_file(cx),
+            "workbench.action.addRootFolder" => self.prompt_add_folder_to_workspace(cx),
+            "workbench.action.removeRootFolder" => self.prompt_remove_folder_from_workspace(),
+            "workbench.action.saveWorkspaceAs" => self.prompt_save_workspace_as(cx),
+            "workbench.action.remote.showMenu" => self.open_remote_menu(),
+            "workbench.action.remote.close" => self.close_remote_connection(),
+            "remote.tunnel.forwardInline" => self.open_forward_port_input(),
+            "remote.tunnel.scan" => self.scan_listening_ports(cx),
             "workbench.action.togglePanel" => {
                 self.panel_visible = !self.panel_visible;
                 if self.panel_visible && self.active_panel_tab == PanelTab::Terminal {
@@ -3370,6 +3570,29 @@ impl SabiWorkbench {
             }
             "workbench.action.terminal.newWithProfile" => {
                 self.open_terminal_profile_picker();
+            }
+            "workbench.action.terminal.split" => {
+                self.panel_visible = true;
+                self.active_panel_tab = PanelTab::Terminal;
+                let cwd = self
+                    .terminal_service
+                    .active_session()
+                    .map(|s| s.cwd.clone())
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| self.workspace_root.clone());
+                self.terminal_service
+                    .split_active_terminal(ShellProfile::default_for_os(), cwd);
+                self.input_focus = InputFocus::Terminal;
+            }
+            "workbench.action.terminal.focusNextPane" => {
+                if self.terminal_service.focus_next_pane() {
+                    self.input_focus = InputFocus::Terminal;
+                }
+            }
+            "workbench.action.terminal.focusPreviousPane" => {
+                if self.terminal_service.focus_prev_pane() {
+                    self.input_focus = InputFocus::Terminal;
+                }
             }
             "workbench.action.terminal.focusFind" => {
                 self.show_terminal();
@@ -3421,19 +3644,13 @@ impl SabiWorkbench {
             // Editors & files
             "workbench.action.splitEditor" => self.split_editor_right(),
             "workbench.action.pinEditor" => {
-                let (g, i) = if self.focused_group == 1 && self.split_editor_active {
-                    (1, self.active_split_tab_idx)
-                } else {
-                    (0, self.active_tab_idx)
-                };
+                let g = self.focused_group_or_first();
+                let i = self.group_active_idx(g);
                 self.set_tab_pinned(g, i, true);
             }
             "workbench.action.unpinEditor" => {
-                let (g, i) = if self.focused_group == 1 && self.split_editor_active {
-                    (1, self.active_split_tab_idx)
-                } else {
-                    (0, self.active_tab_idx)
-                };
+                let g = self.focused_group_or_first();
+                let i = self.group_active_idx(g);
                 self.set_tab_pinned(g, i, false);
             }
             "workbench.action.keepEditor" => {
@@ -3449,13 +3666,11 @@ impl SabiWorkbench {
             }
             "workbench.action.nextEditor" | "workbench.action.previousEditor" => {
                 let forward = id == "workbench.action.nextEditor";
-                let (len, idx) = if self.focused_group == 1 && self.split_editor_active {
-                    (self.split_tabs.len(), &mut self.active_split_tab_idx)
-                } else {
-                    (self.tabs.len(), &mut self.active_tab_idx)
-                };
+                let g = self.focused_group;
+                let len = self.group_tabs(g).len();
                 if len > 0 {
-                    *idx = if forward { (*idx + 1) % len } else { (*idx + len - 1) % len };
+                    let cur = self.group_active_idx(g);
+                    self.set_group_active_idx(g, if forward { (cur + 1) % len } else { (cur + len - 1) % len });
                     if let Some(p) = self.active_tab().and_then(|t| t.file_path.clone()) {
                         self.maybe_auto_reveal_active_file(&p);
                     }
@@ -3620,6 +3835,9 @@ impl SabiWorkbench {
         ck.set_bool("explorerResourceIsRoot", self.explorer.context_resource.as_ref() == Some(&self.workspace_root));
         ck.set_bool("explorerClipboardAvailable", self.explorer.clipboard.is_some());
         ck.set_bool("sideBarVisible", self.sidebar_visible);
+        ck.set_bool("auxiliaryBarVisible", self.secondary_sidebar_visible);
+        ck.set_bool("inZenMode", self.is_zen_mode());
+        ck.set_bool("centeredLayout", self.is_centered_editor_layout());
         ck.set_bool("panelVisible", self.panel_visible);
         ck.set_bool("statusBarVisible", self.status_bar_visible());
         ck.set_bool("isFullscreen", self.menubar.fullscreen);
@@ -3645,7 +3863,7 @@ impl SabiWorkbench {
             "activeEditorCanRevert",
             self.active_tab().is_some_and(|t| t.file_path.is_some() && t.webview.is_none() && t.is_dirty()),
         );
-        ck.set_bool("dirtyWorkingCopies", self.tabs.iter().chain(&self.split_tabs).any(EditorTab::is_dirty));
+        ck.set_bool("dirtyWorkingCopies", self.all_tabs().any(EditorTab::is_dirty));
         ck.set_bool("multipleEditorGroups", self.split_editor_active);
         ck.set_bool("canReopenClosedEditor", self.files.has_closed());
         ck.set_bool("recentlyOpened", self.files.has_menu_recent());
@@ -3681,9 +3899,12 @@ impl SabiWorkbench {
     /// delivers the resolved text to `EntityInputHandler` (`ime.rs`).
     pub fn handle_keystroke(&mut self, ks: &GpuiKeystroke, cx: &mut Context<Self>) -> bool {
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
-        let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
-        let key = ks.key.to_ascii_lowercase();
+        let (key, shift) = if ctrl || alt {
+            physical_digit_key(ks.key.to_ascii_lowercase(), ks.modifiers.shift)
+        } else {
+            (ks.key.to_ascii_lowercase(), ks.modifiers.shift)
+        };
         if matches!(
             key.as_str(),
             "" | "shift" | "control" | "alt" | "platform" | "function" | "capslock"
@@ -4023,6 +4244,27 @@ impl SabiWorkbench {
                 }
                 _ => non_text_shortcut,
             },
+            InputFocus::PortForwardInput => match key {
+                "enter" => {
+                    self.clear_ime_mark();
+                    self.submit_forward_port_input();
+                    true
+                }
+                "escape" => {
+                    self.clear_ime_mark();
+                    self.remote.port_input.clear();
+                    self.remote.port_input_open = false;
+                    self.input_cursors.set_end(InputFocus::PortForwardInput, "");
+                    self.input_focus = InputFocus::Editor;
+                    true
+                }
+                _ if Self::is_text_nav_or_edit_key(key) => {
+                    let cur = self.input_cursors.get_mut(InputFocus::PortForwardInput, &self.remote.port_input);
+                    text_input::apply_key(&mut self.remote.port_input, cur, key, None, ctrl, shift, false);
+                    true
+                }
+                _ => non_text_shortcut,
+            },
             InputFocus::ExtensionsSearch => match key {
                 "enter" => {
                     self.ext.search_requested = true;
@@ -4155,7 +4397,10 @@ impl SabiWorkbench {
             }
             InputFocus::QuickInput | InputFocus::Explorer => true,
             InputFocus::Editor => {
-                if self.handle_editor_input(key, ctrl, shift) {
+                if key == "escape" && self.handle_zen_escape(cx) {
+                    return true;
+                }
+                if self.handle_editor_input(key, ctrl, alt, shift) {
                     true
                 } else {
                     non_text_shortcut
@@ -4164,7 +4409,7 @@ impl SabiWorkbench {
         }
     }
 
-    fn handle_editor_input(&mut self, key: &str, ctrl: bool, shift: bool) -> bool {
+    fn handle_editor_input(&mut self, key: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
         if self.active_tab().is_some_and(|t| t.webview.is_some() || t.special.is_some()) {
             return false;
         }
@@ -4262,7 +4507,24 @@ impl SabiWorkbench {
                 true
             }
             "tab" => {
-                tab.tab_indent();
+                let try_emmet = !shift
+                    && !ctrl
+                    && !alt
+                    && self.config.get_bool("emmet.triggerExpansionOnTab").unwrap_or(false);
+                if try_emmet {
+                    let (inc, exc) = self.emmet_config();
+                    if let Some(t) = self.active_tab_mut()
+                        && t.is_plain_text_editor()
+                        && t.try_expand_emmet(&inc, &exc)
+                    {
+                        self.suggest_open = false;
+                        self.lsp_sync_all();
+                        return true;
+                    }
+                }
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.tab_indent();
+                }
                 true
             }
             _ => false,
@@ -4899,7 +5161,7 @@ impl SabiWorkbench {
 
     /// Renders an Editor Group (`group_idx == 0` primary, `group_idx == 1` split right).
     /// When `tabs` in the group is empty, renders the Empty Editor Group Watermark: the SabiCode letterpress + `.watermark-entry` shortcuts (`editorgroupview.css`).
-    fn render_editor_group(&self, group_idx: usize, cx: &mut Context<Self>) -> gpui::Div {
+    pub(crate) fn render_editor_group(&self, group_idx: usize, cx: &mut Context<Self>) -> gpui::Div {
         let border_col = self.c("sideBar.border", 0x2B2B2B);
         let ed_bg = self.c("editor.background", 0x1F1F1F);
         let tab_active_bg = self.c("tab.activeBackground", 0x1F1F1F);
@@ -4908,11 +5170,8 @@ impl SabiWorkbench {
         let tab_inactive_bg = self.c("tab.inactiveBackground", 0x181818);
         let tab_inactive_fg = self.c("tab.inactiveForeground", 0x9D9D9D);
 
-        let (group_tabs, active_idx) = if group_idx == 0 {
-            (&self.tabs, self.active_tab_idx)
-        } else {
-            (&self.split_tabs, self.active_split_tab_idx)
-        };
+        let group_tabs = self.group_tabs(group_idx);
+        let active_idx = self.group_active_idx(group_idx);
         let is_group_focused = self.focused_group == group_idx;
 
         if group_tabs.is_empty() {
@@ -5111,6 +5370,7 @@ impl SabiWorkbench {
                                             from_idx: idx,
                                             over_group: Some(group_idx),
                                             over_idx: Some(idx),
+                                            drop_zone: None,
                                             moved: false,
                                         });
                                     }),
@@ -5131,11 +5391,7 @@ impl SabiWorkbench {
                                     MouseButton::Right,
                                     cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                         this.focused_group = group_idx;
-                                        if group_idx == 0 {
-                                            this.active_tab_idx = idx;
-                                        } else {
-                                            this.active_split_tab_idx = idx;
-                                        }
+                                        this.set_group_active_idx(group_idx, idx);
                                         this.explorer.context_resource = None;
                                         this.open_context_menu(menubar::ContextMenuKind::Tab, ev.position);
                                         cx.notify();
@@ -5145,8 +5401,7 @@ impl SabiWorkbench {
                                     MouseButton::Middle,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        let group = if group_idx == 0 { &this.tabs } else { &this.split_tabs };
-                                        if let Some(id) = group.get(idx).map(|t| t.id) {
+                                        if let Some(id) = this.group_tabs(group_idx).get(idx).map(|t| t.id) {
                                             this.files_request_close_tab(id, cx);
                                         }
                                         cx.notify();
@@ -5189,11 +5444,8 @@ impl SabiWorkbench {
                                                 this.tab_drag = None;
                                                 if is_pinned {
                                                     this.set_tab_pinned(group_idx, idx, false);
-                                                } else {
-                                                    let group = if group_idx == 0 { &this.tabs } else { &this.split_tabs };
-                                                    if let Some(id) = group.get(idx).map(|t| t.id) {
-                                                        this.files_request_close_tab(id, cx);
-                                                    }
+                                                } else if let Some(id) = this.group_tabs(group_idx).get(idx).map(|t| t.id) {
+                                                    this.files_request_close_tab(id, cx);
                                                 }
                                                 cx.notify();
                                             }),
@@ -5211,20 +5463,12 @@ impl SabiWorkbench {
                                         this.tab_drag = None;
                                         this.focused_group = group_idx;
                                         this.input_focus = InputFocus::Editor;
-                                        if group_idx == 0 {
-                                            this.active_tab_idx = idx;
-                                            if ev.click_count >= 2
-                                                && let Some(t) = this.tabs.get_mut(idx)
-                                            {
-                                                t.preview = false;
-                                            }
-                                        } else {
-                                            this.active_split_tab_idx = idx;
-                                            if ev.click_count >= 2
-                                                && let Some(t) = this.split_tabs.get_mut(idx)
-                                            {
-                                                t.preview = false;
-                                            }
+                                        this.set_group_active_idx(group_idx, idx);
+                                        if ev.click_count >= 2
+                                            && let Some(tabs) = this.group_tabs_mut(group_idx)
+                                            && let Some(t) = tabs.get_mut(idx)
+                                        {
+                                            t.preview = false;
                                         }
                                         if let Some(p) = this.active_tab().and_then(|t| t.file_path.clone()) {
                                             this.maybe_auto_reveal_active_file(&p);
@@ -5653,8 +5897,8 @@ impl SabiWorkbench {
                     cx.notify();
                 }),
             )
-            // 35px Editor Tab Bar (multieditortabscontrol.css)
-            .child(tab_bar)
+            // 35px Editor Tab Bar (multieditortabscontrol.css — hidden in Zen Mode when `zenMode.showTabs == "none"`).
+            .children((!self.zen_hides_tabs()).then_some(tab_bar))
             // 22px Breadcrumbs Bar (breadcrumbscontrol.css) + In-Editor Find Widget (`findWidget.css`)
             .child(
                 div()
@@ -5882,9 +6126,9 @@ impl SabiWorkbench {
                         MouseButton::Left,
                         cx.listener(|this, _, _, _| this.hscroll_drag = None),
                     )
-                    // Zero-cost bounds probe so mouse hit-testing, word wrap, and minimap height match real GPUI layout.
+                    // Zero-cost bounds probe so mouse hit-testing, word wrap, edge-drop split, and minimap height match real GPUI layout.
                     .child({
-                        let slot = std::rc::Rc::clone(&self.editor_bounds[group_idx.min(1)]);
+                        let slot = self.group_bounds_slot(group_idx);
                         canvas(
                             move |bounds: Bounds<gpui::Pixels>, _, _| slot.set(bounds),
                             |_, _, _, _| {},
@@ -6102,7 +6346,11 @@ impl SabiWorkbench {
                                             .gap(px(4.0))
                                             .text_size(px(m.font_size - 1.0))
                                             .text_color(num_fg)
-                                            .child(if first_row { format!("{:>3}", vline.line_number) } else { String::new() })
+                                            .child(if first_row && !self.zen_hides_line_numbers() {
+                                                format!("{:>3}", vline.line_number)
+                                            } else {
+                                                String::new()
+                                            })
                                             .child(if vline.is_fold_start && first_row {
                                                 codicon(
                                                     if vline.is_folded {
@@ -7587,61 +7835,253 @@ impl SabiWorkbench {
         }
     }
 
-    /// Renders the Interactive Integrated Terminal Panel (`reference/vscode/src/vs/workbench/contrib/terminal/browser/media/terminal.css`).
+    /// Renders the Interactive Integrated Terminal Panel (`reference/vscode/src/vs/workbench/contrib/terminal/browser/media/terminal.css`),
+    /// supporting side-by-side split terminal panes within a terminal group (`terminalGroup.ts`).
     fn render_terminal_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
         let border_col = self.c("sideBar.border", 0x2B2B2B);
         let act_border = self.c("activityBar.activeBorder", 0x0078D4);
         let term_focused = self.input_focus == InputFocus::Terminal;
         let find_focused = self.input_focus == InputFocus::TerminalFind;
         let active_session_idx = self.terminal_service.active_idx;
-        let session_tabs: Vec<(usize, String, bool)> = self
-            .terminal_service
-            .sessions
-            .iter()
-            .map(|s| (s.id, s.title.clone(), s.is_running()))
-            .collect();
-        let rows = self
-            .terminal_service
-            .active_session()
-            .map(|s| s.render_lines())
-            .unwrap_or_default();
-        let (row_h, cell_w, term_font) = (self.metrics.terminal_row_height, self.metrics.terminal_cell_width, self.metrics.terminal_font_size);
-        // The selection, as rectangles over the rows (`terminal.selectionBackground`).
-        let (rows_count, cols_count) = self.terminal_service.active_session().map_or((1, 1), |s| s.size());
-        let screen_origin = std::rc::Rc::new(std::cell::Cell::new((0.0f32, 0.0f32)));
-        let mut selection_rects: Vec<(f32, f32, f32)> = Vec::new();
-        if let Some(((r0, c0), (r1, c1))) = self.terminal_service.active_session().and_then(|s| s.selection_range()) {
-            for row in r0..=r1 {
-                let from = if row == r0 { c0 } else { 0 };
-                let to = if row == r1 { c1 } else { cols_count };
-                if to > from {
-                    let x = TERMINAL_PADDING_LEFT_PX + f32::from(from) * cell_w;
-                    let y = 4.0 + f32::from(row) * row_h;
-                    selection_rects.push((x, y, f32::from(to - from) * cell_w));
-                }
-            }
-        }
-        // Visible Terminal Find match rectangles (`terminal.findMatchHighlightBackground` / `terminal.findMatchBackground`).
-        let mut find_rects: Vec<(f32, f32, f32, bool)> = Vec::new();
-        if self.terminal_find_open
-            && let Some(session) = self.terminal_service.active_session()
-        {
-            for (idx, m) in self.terminal_find_matches.iter().enumerate() {
-                if let Some(vis_row) = session.visible_row_for_match(m) {
-                    let x = TERMINAL_PADDING_LEFT_PX + m.col_start as f32 * cell_w;
-                    let y = 4.0 + vis_row as f32 * row_h;
-                    let w = (m.col_end.saturating_sub(m.col_start)).max(1) as f32 * cell_w;
-                    find_rects.push((x, y, w, idx == self.terminal_find_idx));
-                }
-            }
-        }
+        let group_panes = self.terminal_service.active_group_indices();
+        let multi_pane = group_panes.len() > 1;
+        let session_tree = self.terminal_service.session_group_tree();
+        let (row_h, cell_w, term_font) = (
+            self.metrics.terminal_row_height,
+            self.metrics.terminal_cell_width,
+            self.metrics.terminal_font_size,
+        );
         let find_match_bg = rgba(0xEA5C0066);
         let find_active_bg = rgba(0x515C6ACC);
         let selection_bg = {
-            let c = self.theme.colors.get("terminal.selectionBackground").or_else(|| self.theme.colors.get("editor.selectionBackground"));
+            let c = self
+                .theme
+                .colors
+                .get("terminal.selectionBackground")
+                .or_else(|| self.theme.colors.get("editor.selectionBackground"));
             // Drawn over the text: always see-through.
             c.map_or(rgba(0x264F7899), |c| rgba((c.to_u32() & 0xFFFF_FF00) | u32::from(c.a.min(0x99))))
         };
+
+        let pane_elements: Vec<gpui::Div> = group_panes
+            .iter()
+            .enumerate()
+            .filter_map(|(pane_pos, &pane_idx)| {
+                let session = self.terminal_service.sessions.get(pane_idx)?;
+                let is_active_pane = pane_idx == active_session_idx;
+                let rows = session.render_lines();
+                let (rows_count, cols_count) = session.size();
+                let screen_origin = std::rc::Rc::new(std::cell::Cell::new((0.0f32, 0.0f32)));
+
+                let mut selection_rects: Vec<(f32, f32, f32)> = Vec::new();
+                if let Some(((r0, c0), (r1, c1))) = session.selection_range() {
+                    for row in r0..=r1 {
+                        let from = if row == r0 { c0 } else { 0 };
+                        let to = if row == r1 { c1 } else { cols_count };
+                        if to > from {
+                            let x = TERMINAL_PADDING_LEFT_PX + f32::from(from) * cell_w;
+                            let y = 4.0 + f32::from(row) * row_h;
+                            selection_rects.push((x, y, f32::from(to - from) * cell_w));
+                        }
+                    }
+                }
+
+                let mut find_rects: Vec<(f32, f32, f32, bool)> = Vec::new();
+                if is_active_pane && self.terminal_find_open {
+                    for (idx, m) in self.terminal_find_matches.iter().enumerate() {
+                        if let Some(vis_row) = session.visible_row_for_match(m) {
+                            let x = TERMINAL_PADDING_LEFT_PX + m.col_start as f32 * cell_w;
+                            let y = 4.0 + vis_row as f32 * row_h;
+                            let w = (m.col_end.saturating_sub(m.col_start)).max(1) as f32 * cell_w;
+                            find_rects.push((x, y, w, idx == self.terminal_find_idx));
+                        }
+                    }
+                }
+
+                Some(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h_full()
+                        .relative()
+                        .when(pane_pos > 0, |d| d.border_l_1().border_color(border_col))
+                        .when(multi_pane, |d| {
+                            d.border_t_2().border_color(if is_active_pane && term_focused {
+                                act_border
+                            } else {
+                                rgba(0x00000000)
+                            })
+                        })
+                        .pl(px(TERMINAL_PADDING_LEFT_PX))
+                        .pr(px(12.0))
+                        .py(px(4.0))
+                        .font_family(MONO_FONT)
+                        .text_size(px(term_font))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .cursor_text()
+                        .child({
+                            let origin = std::rc::Rc::clone(&screen_origin);
+                            gpui::canvas(
+                                move |bounds: gpui::Bounds<gpui::Pixels>, _, _| {
+                                    origin.set((f32::from(bounds.origin.x), f32::from(bounds.origin.y)))
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full()
+                        })
+                        .children(find_rects.into_iter().map(|(x, y, w, is_active)| {
+                            div()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(w))
+                                .h(px(row_h))
+                                .bg(if is_active { find_active_bg } else { find_match_bg })
+                        }))
+                        .children(selection_rects.into_iter().map(|(x, y, w)| {
+                            div()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(w))
+                                .h(px(row_h))
+                                .bg(selection_bg)
+                        }))
+                        .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                            cx.stop_propagation();
+                            let dy = ev.delta.pixel_delta(px(row_h)).y;
+                            let lines = if dy > px(0.0) { 3 } else { -3 };
+                            if let Some(s) = this.terminal_service.sessions.get_mut(pane_idx) {
+                                s.scroll(lines);
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, {
+                            let origin = std::rc::Rc::clone(&screen_origin);
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.terminal_service.active_idx = pane_idx;
+                                let (row, col, cell) = terminal_cell_at(
+                                    origin.get(),
+                                    ev.position,
+                                    rows_count,
+                                    cols_count,
+                                    (cell_w, row_h),
+                                );
+                                if (ev.modifiers.control || ev.modifiers.platform)
+                                    && let Some(link) = this
+                                        .terminal_service
+                                        .sessions
+                                        .get(pane_idx)
+                                        .and_then(|s| s.link_at(row, cell))
+                                {
+                                    cx.stop_propagation();
+                                    this.terminal_selecting = false;
+                                    this.open_terminal_link(link);
+                                    cx.notify();
+                                    return;
+                                }
+                                this.input_focus = InputFocus::Terminal;
+                                let Some(s) = this.terminal_service.sessions.get_mut(pane_idx) else {
+                                    return;
+                                };
+                                match ev.click_count {
+                                    1 if ev.modifiers.shift && s.selection_anchor().is_some() => {
+                                        let anchor = s.selection_anchor().unwrap_or((row, col));
+                                        s.set_selection(anchor, (row, col));
+                                    }
+                                    1 => s.set_selection((row, col), (row, col)),
+                                    2 => s.select_word(row, cell),
+                                    _ => s.select_line(row),
+                                }
+                                this.terminal_selecting = ev.click_count == 1;
+                                cx.notify();
+                            })
+                        })
+                        .on_mouse_move({
+                            let origin = std::rc::Rc::clone(&screen_origin);
+                            cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                                if !this.terminal_selecting
+                                    || ev.pressed_button != Some(MouseButton::Left)
+                                    || this.terminal_service.active_idx != pane_idx
+                                {
+                                    if ev.pressed_button != Some(MouseButton::Left) {
+                                        this.terminal_selecting = false;
+                                    }
+                                    return;
+                                }
+                                let (row, col, _) = terminal_cell_at(
+                                    origin.get(),
+                                    ev.position,
+                                    rows_count,
+                                    cols_count,
+                                    (cell_w, row_h),
+                                );
+                                if let Some(s) = this.terminal_service.sessions.get_mut(pane_idx)
+                                    && let Some(anchor) = s.selection_anchor()
+                                {
+                                    s.set_selection(anchor, (row, col));
+                                    cx.notify();
+                                }
+                            })
+                        })
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| this.terminal_selecting = false),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, _, cx| {
+                                if !cfg!(windows) {
+                                    return;
+                                }
+                                this.terminal_service.active_idx = pane_idx;
+                                this.show_terminal();
+                                let Some(s) = this.terminal_service.sessions.get_mut(pane_idx) else {
+                                    return;
+                                };
+                                match s.selection_text() {
+                                    Some(text) => {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                        s.clear_selection();
+                                    }
+                                    None => {
+                                        if let Some(text) =
+                                            cx.read_from_clipboard().and_then(|c| c.text())
+                                        {
+                                            s.paste(&text);
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .children(rows.into_iter().map(move |tline| {
+                            let segments = terminal_row_segments(&tline, term_focused && is_active_pane);
+                            div()
+                                .h(px(row_h))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .children(segments.into_iter().map(|seg| {
+                                    div()
+                                        .text_color(rgba(seg.fg.to_u32()))
+                                        .when_some(seg.bg, |d, bg| d.bg(rgba(bg.to_u32())))
+                                        .when(seg.bold, |d| d.font_weight(gpui::FontWeight::BOLD))
+                                        .when(seg.italic, |d| d.italic())
+                                        .when(seg.underline, |d| d.underline())
+                                        .when(seg.cursor_outline, |d| {
+                                            d.border_1().border_color(tc(0xAEAFAD))
+                                        })
+                                        .child(SharedString::from(seg.text))
+                                }))
+                        })),
+                )
+            })
+            .collect();
 
         div()
             .flex_1()
@@ -7658,138 +8098,17 @@ impl SabiWorkbench {
                     }
                 }),
             )
-            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
-                let dy = ev.delta.pixel_delta(px(row_h)).y;
-                let lines = if dy > px(0.0) { 3 } else { -3 };
-                if let Some(s) = this.terminal_service.active_session_mut() {
-                    s.scroll(lines);
-                    cx.notify();
-                }
-            }))
-            // xterm.js-style screen: one row per terminal line, styled cells (13px at zoom level 0). The mouse
-            // selects (double click: a word, triple click: a line); Ctrl+Click opens URLs and `file:line[:col]` links;
-            // on Windows a right click copies the selection or pastes (`terminal.integrated.rightClickBehavior: copyPaste`).
+            // Side-by-side terminal pane container + floating Terminal Find overlay.
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
                     .h_full()
                     .relative()
-                    .pl(px(TERMINAL_PADDING_LEFT_PX))
-                    .pr(px(12.0))
-                    .py(px(4.0))
-                    .font_family(MONO_FONT)
-                    .text_size(px(term_font))
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .overflow_hidden()
-                    .cursor_text()
-                    .child({
-                        let origin = std::rc::Rc::clone(&screen_origin);
-                        gpui::canvas(
-                            move |bounds: gpui::Bounds<gpui::Pixels>, _, _| origin.set((f32::from(bounds.origin.x), f32::from(bounds.origin.y))),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full()
-                    })
-                    .children(find_rects.into_iter().map(|(x, y, w, is_active)| {
-                        div()
-                            .absolute()
-                            .left(px(x))
-                            .top(px(y))
-                            .w(px(w))
-                            .h(px(row_h))
-                            .bg(if is_active { find_active_bg } else { find_match_bg })
-                    }))
-                    .children(selection_rects.into_iter().map(|(x, y, w)| {
-                        div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(row_h)).bg(selection_bg)
-                    }))
-                    .on_mouse_down(MouseButton::Left, {
-                        let origin = std::rc::Rc::clone(&screen_origin);
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            let (row, col, cell) = terminal_cell_at(origin.get(), ev.position, rows_count, cols_count, (cell_w, row_h));
-                            if (ev.modifiers.control || ev.modifiers.platform)
-                                && let Some(link) = this.terminal_service.active_session().and_then(|s| s.link_at(row, cell))
-                            {
-                                cx.stop_propagation();
-                                this.terminal_selecting = false;
-                                this.open_terminal_link(link);
-                                cx.notify();
-                                return;
-                            }
-                            this.input_focus = InputFocus::Terminal;
-                            let Some(s) = this.terminal_service.active_session_mut() else { return };
-                            match ev.click_count {
-                                1 if ev.modifiers.shift && s.selection_anchor().is_some() => {
-                                    let anchor = s.selection_anchor().unwrap_or((row, col));
-                                    s.set_selection(anchor, (row, col));
-                                }
-                                1 => s.set_selection((row, col), (row, col)),
-                                2 => s.select_word(row, cell),
-                                _ => s.select_line(row),
-                            }
-                            this.terminal_selecting = ev.click_count == 1;
-                            cx.notify();
-                        })
-                    })
-                    .on_mouse_move({
-                        let origin = std::rc::Rc::clone(&screen_origin);
-                        cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
-                            if !this.terminal_selecting || ev.pressed_button != Some(MouseButton::Left) {
-                                this.terminal_selecting = false;
-                                return;
-                            }
-                            let (row, col, _) = terminal_cell_at(origin.get(), ev.position, rows_count, cols_count, (cell_w, row_h));
-                            if let Some(s) = this.terminal_service.active_session_mut()
-                                && let Some(anchor) = s.selection_anchor()
-                            {
-                                s.set_selection(anchor, (row, col));
-                                cx.notify();
-                            }
-                        })
-                    })
-                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.terminal_selecting = false))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, _, _, cx| {
-                            if !cfg!(windows) {
-                                return;
-                            }
-                            this.show_terminal();
-                            let Some(s) = this.terminal_service.active_session_mut() else { return };
-                            match s.selection_text() {
-                                Some(text) => {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                                    s.clear_selection();
-                                }
-                                None => {
-                                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                                        s.paste(&text);
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .children(rows.into_iter().map(move |tline| {
-                        let segments = terminal_row_segments(&tline, term_focused);
-                        div()
-                            .h(px(row_h))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .whitespace_nowrap()
-                            .children(segments.into_iter().map(|seg| {
-                                div()
-                                    .text_color(rgba(seg.fg.to_u32()))
-                                    .when_some(seg.bg, |d, bg| d.bg(rgba(bg.to_u32())))
-                                    .when(seg.bold, |d| d.font_weight(gpui::FontWeight::BOLD))
-                                    .when(seg.italic, |d| d.italic())
-                                    .when(seg.underline, |d| d.underline())
-                                    .when(seg.cursor_outline, |d| d.border_1().border_color(tc(0xAEAFAD)))
-                                    .child(SharedString::from(seg.text))
-                            }))
-                    }))
+                    .children(pane_elements)
                     // Floating top-right Terminal Find widget (`Ctrl+F` in terminal)
                     .children(self.terminal_find_open.then(|| {
                         let widget_bg = self.c("editorWidget.background", 0x202020);
@@ -7959,9 +8278,16 @@ impl SabiWorkbench {
                             )
                     })),
             )
-            // Right-hand terminal tabs list (`terminalTabsList.ts`, shown with more than one terminal): the
-            // process name, and the kill action on the selected or hovered row.
-            .children((session_tabs.len() > 1).then(|| {
+            // Right-hand terminal tabs list (`terminalTabsList.ts`, shown with more than one terminal): groups
+            // split panes with tree connectors (`┌`/`├`/`└`), shows process name and kill action.
+            .children((session_tree.len() > 1).then(|| {
+                let rows_data: Vec<(usize, usize, usize, String, bool)> = session_tree
+                    .into_iter()
+                    .filter_map(|(s_idx, pos, glen)| {
+                        let s = self.terminal_service.sessions.get(s_idx)?;
+                        Some((s_idx, pos, glen, s.title.clone(), s.is_running()))
+                    })
+                    .collect();
                 div()
                     .w(px(TERMINAL_TABS_WIDTH_PX))
                     .h_full()
@@ -7970,16 +8296,27 @@ impl SabiWorkbench {
                     .flex()
                     .flex_col()
                     .py(px(2.0))
-                    .children(session_tabs.into_iter().enumerate().map(|(s_idx, (_, title, running))| {
+                    .children(rows_data.into_iter().map(|(s_idx, pos, glen, title, running)| {
                         let is_sel = s_idx == active_session_idx;
                         let row_group = SharedString::from(format!("terminal-tab-{s_idx}"));
                         let fg = if is_sel { tc(0xFFFFFF) } else { tc(0xCCCCCC) };
+                        let connector = if glen > 1 {
+                            if pos == 0 {
+                                Some("┌")
+                            } else if pos + 1 == glen {
+                                Some("└")
+                            } else {
+                                Some("├")
+                            }
+                        } else {
+                            None
+                        };
                         div()
                             .id(("terminal-tab", s_idx))
                             .group(row_group.clone())
                             .h(px(22.0))
                             .w_full()
-                            .pl(px(8.0))
+                            .pl(px(if glen > 1 { 6.0 } else { 8.0 }))
                             .pr(px(4.0))
                             .border_l_2()
                             .border_color(if is_sel { act_border } else { rgba(0x00000000) })
@@ -7989,7 +8326,7 @@ impl SabiWorkbench {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .text_size(px(12.0))
                             .text_color(fg)
                             .on_mouse_up(
@@ -8000,6 +8337,13 @@ impl SabiWorkbench {
                                     cx.notify();
                                 }),
                             )
+                            .children(connector.map(|c| {
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .text_color(tc(0x868686))
+                                    .child(c)
+                            }))
                             .child(codicon(codicons::TERMINAL, 14.0))
                             .child(
                                 div()
@@ -8156,6 +8500,7 @@ impl Render for SabiWorkbench {
             }
         }
         self.sync_markdown_previews_from_active();
+        self.sync_timeline_if_visible(cx);
         self.menubar.fullscreen = window.is_fullscreen();
         self.scale_factor = window.scale_factor();
         self.viewport_width = f32::from(window.viewport_size().width);
@@ -8203,7 +8548,7 @@ impl Render for SabiWorkbench {
             + status_h
             + effective_panel_h;
         let rows = ((self.viewport_height - chrome) / self.metrics.line_height).floor().max(1.0) as usize;
-        for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for t in self.all_tabs_mut() {
             t.tab_size = t.tab_size_override.unwrap_or(tab_size);
             t.insert_spaces = t.insert_spaces_override.unwrap_or(insert_spaces);
             t.render_whitespace = render_ws;
@@ -8214,9 +8559,12 @@ impl Render for SabiWorkbench {
         self.update_word_wrap();
         if self.panel_visible && self.active_panel_tab == PanelTab::Terminal {
             self.terminal_service.ensure_terminal(&self.workspace_root);
-            let mut width = self.viewport_width - act_w - TERMINAL_PADDING_LEFT_PX - 12.0;
+            let mut width = self.viewport_width - (if self.zen_hides_activity_bar() { 0.0 } else { act_w }) - TERMINAL_PADDING_LEFT_PX - 12.0;
             if self.sidebar_visible {
                 width -= self.sidebar_width + 4.0;
+            }
+            if self.secondary_sidebar_visible {
+                width -= self.secondary_sidebar_width + 4.0;
             }
             if self.terminal_service.sessions.len() > 1 {
                 width -= TERMINAL_TABS_WIDTH_PX;
@@ -8250,12 +8598,7 @@ impl Render for SabiWorkbench {
         let remote_bg = self.c("statusBarItem.remoteBackground", 0x0078D4);
         let remote_fg = self.c("statusBarItem.remoteForeground", 0xFFFFFF);
 
-        let ws_name = self
-            .workspace_root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("SabiCode")
-            .to_owned();
+        let ws_name = self.workspace_display_name();
 
         let active_special_status = self.active_tab().and_then(|tab| match &tab.special {
             Some(SpecialTab::Image(st)) => {
@@ -8355,18 +8698,7 @@ impl Render for SabiWorkbench {
             codicons::LAYOUT_PANEL_OFF
         };
 
-        let primary_group = if self.settings_ui.active {
-            div().flex_1().min_w(px(0.0)).h_full().flex().overflow_hidden().child(self.render_settings_editor(cx))
-        } else if self.keybindings_ui.active {
-            div().flex_1().min_w(px(0.0)).h_full().flex().overflow_hidden().child(self.render_keybindings_editor(cx))
-        } else if self.ext.details_active && self.ext.details.is_some() {
-            div().flex_1().h_full().flex().child(self.render_extension_details(cx))
-        } else {
-            self.render_editor_group(0, cx)
-        };
-        let split_group = self
-            .split_editor_active
-            .then(|| self.render_editor_group(1, cx));
+        let editor_grid_el = self.render_editor_grid(cx);
         let quick_input_modal = self
             .quick_input_open
             .then(|| self.render_quick_input_modal(cx));
@@ -8385,6 +8717,7 @@ impl Render for SabiWorkbench {
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if ev.pressed_button != Some(MouseButton::Left) {
                     let cleared = this.sash_drag.take().is_some()
+                        | this.grid_sash_drag.take().is_some()
                         | this.minimap_drag.take().is_some()
                         | this.vscroll_drag.take().is_some()
                         | this.hscroll_drag.take().is_some()
@@ -8399,11 +8732,34 @@ impl Render for SabiWorkbench {
                     }
                     return;
                 }
+                if let Some(gdrag) = this.grid_sash_drag.clone() {
+                    let cur = match gdrag.orientation {
+                        editor_grid::SplitOrientation::Horizontal => f32::from(ev.position.x),
+                        editor_grid::SplitOrientation::Vertical => f32::from(ev.position.y),
+                    };
+                    let delta_frac = (cur - gdrag.start_pos) / gdrag.branch_extent.max(200.0);
+                    this.editor_grid.resize_branch_pair(
+                        &gdrag.path,
+                        gdrag.split_after,
+                        gdrag.start_a,
+                        gdrag.start_b,
+                        delta_frac,
+                    );
+                    if let Some((_, wa, _)) = this.editor_grid.branch_pair_weights(&[], 0) {
+                        this.split_ratio = wa;
+                    }
+                    cx.notify();
+                    return;
+                }
                 if let Some(drag) = this.sash_drag {
                     match drag.kind {
                         SashKind::Sidebar => {
                             let max_w = (this.viewport_width - 260.0).max(200.0);
                             this.sidebar_width = (drag.start_val + (f32::from(ev.position.x) - drag.start_pos)).clamp(170.0, max_w);
+                        }
+                        SashKind::SecondarySidebar => {
+                            let max_w = (this.viewport_width - 260.0).max(200.0);
+                            this.secondary_sidebar_width = (drag.start_val - (f32::from(ev.position.x) - drag.start_pos)).clamp(170.0, max_w);
                         }
                         SashKind::Panel => {
                             let max_h = (this.viewport_height - 140.0).max(160.0);
@@ -8450,6 +8806,7 @@ impl Render for SabiWorkbench {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let cleared = this.sash_drag.take().is_some()
+                        | this.grid_sash_drag.take().is_some()
                         | this.minimap_drag.take().is_some()
                         | this.vscroll_drag.take().is_some()
                         | this.hscroll_drag.take().is_some()
@@ -8680,7 +9037,21 @@ impl Render for SabiWorkbench {
                                             .items_center()
                                             .justify_center()
                                             .hover(|s| s.bg(tca(0xFFFFFF14)).cursor_pointer())
-                                            .child(codicon(codicons::LAYOUT_SIDEBAR_RIGHT_OFF, 16.0)),
+                                            .child(codicon(
+                                                if self.secondary_sidebar_visible {
+                                                    codicons::LAYOUT_SIDEBAR_RIGHT
+                                                } else {
+                                                    codicons::LAYOUT_SIDEBAR_RIGHT_OFF
+                                                },
+                                                16.0,
+                                            ))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_secondary_sidebar();
+                                                    cx.notify();
+                                                }),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -8767,9 +9138,9 @@ impl Render for SabiWorkbench {
                     .flex_row()
                     .overflow_hidden()
                     // ------------------------------------------------------------
-                    // 2a. 48px Activity Bar (activitybarpart.css + activityaction.css)
+                    // 2a. 48px Activity Bar (activitybarpart.css + activityaction.css; hidden in Zen Mode)
                     // ------------------------------------------------------------
-                    .child(
+                    .children((!self.zen_hides_activity_bar()).then(|| {
                         div()
                             .w(px(act_w))
                             .h_full()
@@ -8893,8 +9264,8 @@ impl Render for SabiWorkbench {
                                                 }),
                                             ),
                                     ),
-                            ),
-                    )
+                            )
+                    }))
                     // ------------------------------------------------------------
                     // 2b. 260px Primary Sidebar (Explorer / Search / Source Control / Extensions)
                     // ------------------------------------------------------------
@@ -9145,21 +9516,55 @@ impl Render for SabiWorkbench {
                                                     ))
                                             }))
                                     })
-                                    .child(
+                                    .child({
+                                        let timeline_exp = self.timeline.expanded;
                                         div()
-                                            .h(px(22.0))
-                                            .px(px(4.0))
-                                            .border_t_1()
-                                            .border_color(border_col)
+                                            .flex_shrink_0()
                                             .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .text_size(px(11.0))
-                                            .text_color(tc(0xCCCCCC))
-                                            .child(codicon(codicons::CHEVRON_RIGHT, 16.0))
-                                            .child("TIMELINE"),
-                                    )
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .h(px(22.0))
+                                                    .px(px(4.0))
+                                                    .border_t_1()
+                                                    .border_color(border_col)
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .text_size(px(11.0))
+                                                    .text_color(tc(0xCCCCCC))
+                                                    .hover(|s| s.bg(tc(0x2A2D2E)).cursor_pointer())
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.timeline.expanded = !this.timeline.expanded;
+                                                            if this.timeline.expanded {
+                                                                this.refresh_timeline_for_active(cx);
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(codicon(
+                                                        if timeline_exp {
+                                                            codicons::CHEVRON_DOWN
+                                                        } else {
+                                                            codicons::CHEVRON_RIGHT
+                                                        },
+                                                        16.0,
+                                                    ))
+                                                    .child("TIMELINE"),
+                                            )
+                                            .children(timeline_exp.then(|| {
+                                                div()
+                                                    .h(px(180.0))
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .overflow_hidden()
+                                                    .child(self.render_timeline_body(cx))
+                                            }))
+                                    })
                             })
                     }))
                     // Vertical resize sash between Sidebar and Editor area
@@ -9199,16 +9604,15 @@ impl Render for SabiWorkbench {
                             .flex_col()
                             .bg(ed_bg)
                             .overflow_hidden()
-                            // Side-by-Side Editor Groups Row (hidden while bottom panel is maximized)
+                            // Recursive Flexible Editor Grid (hidden while bottom panel is maximized)
                             .children((!(self.panel_visible && self.panel_maximized)).then(|| {
                                 let row_w_slot = std::rc::Rc::clone(&self.editor_row_width);
-                                let split_active = split_group.is_some();
-                                let split_ratio = self.split_ratio;
-                                let split_dragging = self.sash_drag.is_some_and(|d| d.kind == SashKind::Split);
+                                let centered = self.is_centered_editor_layout();
                                 div()
                                     .flex_1()
                                     .min_h(px(0.0))
                                     .w_full()
+                                    .when(centered, |d| d.px(px(((self.viewport_width - 960.0) / 2.0).max(0.0))))
                                     .relative()
                                     .flex()
                                     .flex_row()
@@ -9228,58 +9632,7 @@ impl Render for SabiWorkbench {
                                         .absolute()
                                         .size_full(),
                                     )
-                                    .child(if split_active {
-                                        div()
-                                            .w(relative(split_ratio))
-                                            .min_w(px(120.0))
-                                            .h_full()
-                                            .flex()
-                                            .flex_col()
-                                            .overflow_hidden()
-                                            .child(primary_group)
-                                    } else {
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .h_full()
-                                            .flex()
-                                            .flex_col()
-                                            .overflow_hidden()
-                                            .child(primary_group)
-                                    })
-                                    .children(split_active.then(|| {
-                                        div()
-                                            .w(px(4.0))
-                                            .h_full()
-                                            .flex_shrink_0()
-                                            .border_l_1()
-                                            .border_color(border_col)
-                                            .cursor_col_resize()
-                                            .bg(if split_dragging { sash_hover } else { tca(0x00000000) })
-                                            .hover(move |s| s.bg(sash_hover))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.sash_drag = Some(SashDrag {
-                                                        kind: SashKind::Split,
-                                                        start_pos: f32::from(ev.position.x),
-                                                        start_val: this.split_ratio,
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            )
-                                    }))
-                                    .children(split_group.map(|sg| {
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(120.0))
-                                            .h_full()
-                                            .flex()
-                                            .flex_col()
-                                            .overflow_hidden()
-                                            .child(sg)
-                                    }))
+                                    .child(editor_grid_el)
                             }))
                             // Horizontal resize sash above Bottom Panel
                             .children((self.panel_visible && !self.panel_maximized).then(|| {
@@ -9315,13 +9668,7 @@ impl Render for SabiWorkbench {
                                     PanelTab::Terminal => self.render_terminal_panel(cx),
                                     PanelTab::Output => self.render_output_panel(cx),
                                     PanelTab::DebugConsole => self.render_debug_console(cx),
-                                    PanelTab::Ports => div()
-                                        .flex_1()
-                                        .px(px(20.0))
-                                        .py(px(8.0))
-                                        .text_size(px(12.0))
-                                        .text_color(tc(0x9D9D9D))
-                                        .child("No forwarded ports."),
+                                    PanelTab::Ports => self.render_ports_panel(cx),
                                 };
                                 let active_shell_title = self
                                     .terminal_service
@@ -9360,7 +9707,12 @@ impl Render for SabiWorkbench {
                                                     .text_size(px(11.0))
                                                     .children(panel_tabs.into_iter().map(|pt| {
                                                         let active = pt == cur_panel;
-                                                        let show_prob_badge = pt == PanelTab::Problems && problems_count > 0;
+                                                        let ports_count = self.remote.tunnels.ports.len();
+                                                        let badge_num = match pt {
+                                                            PanelTab::Problems if problems_count > 0 => Some(problems_count),
+                                                            PanelTab::Ports if ports_count > 0 => Some(ports_count),
+                                                            _ => None,
+                                                        };
                                                         div()
                                                             .h_full()
                                                             .flex()
@@ -9383,7 +9735,7 @@ impl Render for SabiWorkbench {
                                                                     .cursor_pointer()
                                                             })
                                                             .child(pt.label())
-                                                            .children(show_prob_badge.then(|| {
+                                                            .children(badge_num.map(|n| {
                                                                 div()
                                                                     .px(px(5.0))
                                                                     .h(px(15.0))
@@ -9394,7 +9746,7 @@ impl Render for SabiWorkbench {
                                                                     .flex()
                                                                     .items_center()
                                                                     .justify_center()
-                                                                    .child(format!("{problems_count}"))
+                                                                    .child(format!("{n}"))
                                                             }))
                                                             .on_mouse_up(
                                                                 MouseButton::Left,
@@ -9490,10 +9842,28 @@ impl Render for SabiWorkbench {
                                                                     ),
                                                             ),
                                                     )
-                                                    .child(codicon(
-                                                        codicons::SPLIT_HORIZONTAL,
-                                                        16.0,
-                                                    ))
+                                                    // Split Terminal button (`workbench.action.terminal.split`)
+                                                    .child(
+                                                        div()
+                                                            .w(px(20.0))
+                                                            .h(px(20.0))
+                                                            .rounded(px(2.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| {
+                                                                s.bg(tca(0xFFFFFF18))
+                                                                    .cursor_pointer()
+                                                            })
+                                                            .child(codicon(codicons::SPLIT_HORIZONTAL, 16.0))
+                                                            .on_mouse_up(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.execute_command("workbench.action.terminal.split", None, cx);
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    )
                                                     // Trash Kill Active Terminal button
                                                     .child(
                                                         div()
@@ -9562,7 +9932,11 @@ impl Render for SabiWorkbench {
                                     // Interactive Terminal / Problems / Output Panel Body
                                     .child(panel_body)
                             })),
-                    ),
+                    )
+                    // ------------------------------------------------------------
+                    // 2d. Right-hand Secondary Side Bar (`auxiliaryBarPart.ts`)
+                    // ------------------------------------------------------------
+                    .children(self.render_secondary_sidebar(cx)),
             )
             // ====================================================================
             // 3. VS CODE 22px STATUS BAR (statusbarpart.css)
@@ -9587,17 +9961,36 @@ impl Render for SabiWorkbench {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .child(
-                                div()
-                                    .w(px(34.0))
+                            .child({
+                                let remote_lbl = self.remote.authority.status_bar_label();
+                                let remote_btn = if let Some(lbl) = remote_lbl {
+                                    div()
+                                        .px(px(10.0))
+                                        .gap(px(5.0))
+                                        .child(codicon(codicons::REMOTE, 14.0))
+                                        .child(SharedString::from(lbl))
+                                } else {
+                                    div()
+                                        .w(px(34.0))
+                                        .justify_center()
+                                        .child(codicon(codicons::REMOTE, 14.0))
+                                };
+                                remote_btn
                                     .h_full()
                                     .bg(remote_bg)
                                     .text_color(remote_fg)
                                     .flex()
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .child(codicon(codicons::REMOTE, 14.0)),
-                            )
+                                    .hover(|s| s.opacity(0.9).cursor_pointer())
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_remote_menu();
+                                            cx.notify();
+                                        }),
+                                    )
+                            })
                             .child(
                                 div()
                                     .h_full()
@@ -9894,6 +10287,31 @@ fn initial_bounds(cx: &App) -> Bounds<gpui::Pixels> {
         window.height = window.height.min(room.height - px(2.0 * MARGIN)).max(px(480.0));
     }
     Bounds::centered(None, window, cx)
+}
+
+/// GPUI on Windows reports Shift+digit as the shifted character without Shift (`Ctrl+Shift+5` arrives as
+/// `ctrl+%` on US and Spanish layouts). VS Code binds the physical key (`ctrl+shift+5`, `ctrl+shift+1`), so a
+/// character typed as Shift plus a digit key on the current layout is mapped back to that digit with Shift.
+#[cfg(windows)]
+fn physical_digit_key(key: String, shift: bool) -> (String, bool) {
+    let mut chars = key.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next())
+        && !ch.is_ascii_alphanumeric()
+        && let Ok(unit) = u16::try_from(u32::from(ch))
+    {
+        // Low byte: virtual key; high byte: 1 = Shift, 2 = Ctrl, 4 = Alt (-1 when the layout has no such key).
+        let scan = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW(unit) } as u16;
+        let (vk, mods) = ((scan & 0xFF) as u8, scan >> 8);
+        if scan != u16::MAX && mods == 1 && vk.is_ascii_digit() {
+            return ((vk as char).to_string(), true);
+        }
+    }
+    (key, shift)
+}
+
+#[cfg(not(windows))]
+fn physical_digit_key(key: String, shift: bool) -> (String, bool) {
+    (key, shift)
 }
 
 /// The terminal cell under `position`: `(row, column boundary, column)`. The boundary is the nearest gap

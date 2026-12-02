@@ -113,17 +113,15 @@ impl SabiWorkbench {
 
     /// Window-x where the code text of editor group `group_idx` starts (uses measured GPUI bounds when painted).
     fn editor_code_left(&self, group_idx: usize, window: &Window) -> f32 {
-        if let Some(cell) = self.editor_bounds.get(group_idx) {
-            let b = cell.get();
-            if f32::from(b.size.width) > 0.0 {
-                return f32::from(b.origin.x) + self.metrics.gutter_width;
-            }
+        let b = self.group_bounds_slot(group_idx).get();
+        if f32::from(b.size.width) > 0.0 {
+            return f32::from(b.origin.x) + self.metrics.gutter_width;
         }
         let mut left = 1.0 + self.metrics.ui(vscode_layout::ACTIVITY_BAR_WIDTH_PX);
         if self.sidebar_visible {
             left += self.sidebar_width + 1.0;
         }
-        if group_idx == 1 {
+        if group_idx >= 1 {
             let editor_w = f32::from(window.viewport_size().width) - left;
             left += editor_w * self.split_ratio + 1.0;
         }
@@ -133,12 +131,10 @@ impl SabiWorkbench {
     /// Width of the code text area of `group_idx` (between the gutter and the minimap + vertical scrollbar).
     pub(crate) fn editor_text_width_for(&self, group_idx: usize) -> f32 {
         let right_chrome = self.minimap_width() + VSCROLLBAR_WIDTH_PX;
-        if let Some(cell) = self.editor_bounds.get(group_idx) {
-            let b = cell.get();
-            let w = f32::from(b.size.width);
-            if w > 0.0 {
-                return (w - self.metrics.gutter_width - right_chrome).max(self.metrics.char_width * 10.0);
-            }
+        let b = self.group_bounds_slot(group_idx).get();
+        let w = f32::from(b.size.width);
+        if w > 0.0 {
+            return (w - self.metrics.gutter_width - right_chrome).max(self.metrics.char_width * 10.0);
         }
         let mut area = self.viewport_width - 2.0 - self.metrics.ui(vscode_layout::ACTIVITY_BAR_WIDTH_PX);
         if self.sidebar_visible {
@@ -153,15 +149,12 @@ impl SabiWorkbench {
 
     /// Width of the focused group's text area (for word wrap).
     pub(crate) fn editor_text_width(&self) -> f32 {
-        self.editor_text_width_for(self.focused_group.min(1))
+        self.editor_text_width_for(self.focused_group)
     }
 
     fn tab_for_group(&self, group_idx: usize) -> Option<&EditorTab> {
-        if group_idx == 1 && self.split_editor_active {
-            self.split_tabs.get(self.active_split_tab_idx)
-        } else {
-            self.tabs.get(self.active_tab_idx)
-        }
+        let idx = self.group_active_idx(group_idx);
+        self.group_tabs(group_idx).get(idx)
     }
 
     /// Char index under the mouse on row `row` of line `line_idx` of `group_idx`'s active editor.

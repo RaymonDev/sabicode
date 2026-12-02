@@ -172,6 +172,7 @@ pub struct GitCommitLog {
     pub short_sha: String,
     pub author: String,
     pub relative_date: String,
+    pub timestamp_ms: u64,
     pub summary: String,
 }
 
@@ -724,18 +725,19 @@ pub fn git_file_history(workspace_root: &Path, file_path: &Path, limit: usize) -
     let limit_arg = format!("-n{}", limit.max(1));
     let Some(raw) = git_output(
         &top,
-        &["log", &limit_arg, "--format=%H\t%h\t%an\t%ar\t%s", "--", &rel_str],
+        &["log", &limit_arg, "--format=%H\t%h\t%an\t%ar\t%at\t%s", "--", &rel_str],
     ) else {
         return Vec::new();
     };
     raw.lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(5, '\t');
+            let mut parts = line.splitn(6, '\t');
             Some(GitCommitLog {
                 sha: parts.next()?.to_string(),
                 short_sha: parts.next()?.to_string(),
                 author: parts.next()?.to_string(),
                 relative_date: parts.next()?.to_string(),
+                timestamp_ms: parts.next()?.parse::<u64>().unwrap_or(0).saturating_mul(1000),
                 summary: parts.next()?.to_string(),
             })
         })

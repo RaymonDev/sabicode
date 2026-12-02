@@ -44,7 +44,7 @@ impl SabiWorkbench {
     pub(crate) fn clear_ime_mark(&mut self) {
         self.ime.marked_chars = None;
         self.ime.focus = None;
-        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
             tab.ime_marked_range = None;
         }
     }
@@ -194,6 +194,7 @@ impl SabiWorkbench {
             InputFocus::TerminalFind => Some(self.terminal_find_query.as_str()),
             InputFocus::KeybindingsSearch => Some(self.keybindings_ui.query.as_str()),
             InputFocus::KeybindingsWhen => self.keybindings_ui.editing_when.as_ref().map(|e| e.text.as_str()),
+            InputFocus::PortForwardInput => Some(self.remote.port_input.as_str()),
             InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
         }
     }
@@ -217,6 +218,7 @@ impl SabiWorkbench {
             InputFocus::TerminalFind => Some(&mut self.terminal_find_query),
             InputFocus::KeybindingsSearch => Some(&mut self.keybindings_ui.query),
             InputFocus::KeybindingsWhen => self.keybindings_ui.editing_when.as_mut().map(|e| &mut e.text),
+            InputFocus::PortForwardInput => Some(&mut self.remote.port_input),
             InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
         }
     }
@@ -497,7 +499,7 @@ impl EntityInputHandler for SabiWorkbench {
             && let Some(tab) = self.active_tab()
             && tab.webview.is_none()
         {
-            let eb = self.editor_bounds[self.focused_group.min(1)].get();
+            let eb = self.group_bounds_slot(self.focused_group).get();
             if f32::from(eb.size.width) > 0.0 {
                 let (line, _row, vcol) = tab.row_of_char(tab.primary_cursor().head);
                 if let Some(diff) = tab.diff.as_ref() {

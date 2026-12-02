@@ -70,7 +70,11 @@ const FILE: &[Spec] = &[
     SEP,
     cmd("&&Open File...", "workbench.action.files.openFile"),
     cmd("Open &&Folder...", "workbench.action.files.openFolder"),
+    cmd("Open &&Workspace from File...", "workbench.action.openWorkspace"),
     Spec::Recent("Open &&Recent"),
+    SEP,
+    cmd("Add Folder to Wo&&rkspace...", "workbench.action.addRootFolder"),
+    cmd("Save Workspace As...", "workbench.action.saveWorkspaceAs"),
     SEP,
     when("&&Save", "workbench.action.files.save", "editorIsOpen"),
     when("Save &&As...", "workbench.action.files.saveAs", "editorIsOpen"),
@@ -155,8 +159,11 @@ const VIEW: &[Spec] = &[
 
 const APPEARANCE: &[Spec] = &[
     toggle("&&Full Screen", "workbench.action.toggleFullScreen", "isFullscreen"),
+    toggle("&&Zen Mode", "workbench.action.toggleZenMode", "inZenMode"),
+    toggle("&&Centered Layout", "workbench.action.toggleCenteredLayout", "centeredLayout"),
     SEP,
     toggle("&&Primary Side Bar", "workbench.action.toggleSidebarVisibility", "sideBarVisible"),
+    toggle("S&&econdary Side Bar", "workbench.action.toggleAuxiliaryBar", "auxiliaryBarVisible"),
     toggle("S&&tatus Bar", "workbench.action.toggleStatusbarVisibility", "statusBarVisible"),
     toggle("&&Panel", "workbench.action.togglePanel", "panelVisible"),
     SEP,
@@ -167,9 +174,17 @@ const APPEARANCE: &[Spec] = &[
 
 const EDITOR_LAYOUT: &[Spec] = &[
     when("Split &&Right", "workbench.action.splitEditor", "editorIsOpen"),
+    when("Split &&Down", "workbench.action.splitEditorDown", "editorIsOpen"),
+    when("Split &&Left", "workbench.action.splitEditorLeft", "editorIsOpen"),
+    when("Split &&Up", "workbench.action.splitEditorUp", "editorIsOpen"),
     SEP,
     when("&&Single", "workbench.action.editorLayoutSingle", "multipleEditorGroups"),
-    when("&&Two Columns", "workbench.action.editorLayoutTwoColumns", "editorIsOpen && !multipleEditorGroups"),
+    when("&&Two Columns", "workbench.action.editorLayoutTwoColumns", "editorIsOpen"),
+    when("Two &&Rows", "workbench.action.editorLayoutTwoRows", "editorIsOpen"),
+    when("Th&&ree Columns", "workbench.action.editorLayoutThreeColumns", "editorIsOpen"),
+    when("&&Grid (2x2)", "workbench.action.editorLayoutTwoByTwoGrid", "editorIsOpen"),
+    SEP,
+    when("&&Join All Groups", "workbench.action.joinAllGroups", "multipleEditorGroups"),
 ];
 
 const GO: &[Spec] = &[

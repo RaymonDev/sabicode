@@ -133,7 +133,7 @@ impl SabiWorkbench {
                         let open_paths: Vec<PathBuf> = wb
                             .tabs
                             .iter()
-                            .chain(wb.split_tabs.iter())
+                            .chain(wb.split_tabs.iter()).chain(wb.extra_groups.iter().flat_map(|g| g.tabs.iter()))
                             .filter_map(|t| t.file_path.clone())
                             .collect();
                         wb.reload_clean_tabs(&open_paths);
@@ -175,7 +175,7 @@ impl SabiWorkbench {
                         let open_paths: Vec<PathBuf> = wb
                             .tabs
                             .iter()
-                            .chain(wb.split_tabs.iter())
+                            .chain(wb.split_tabs.iter()).chain(wb.extra_groups.iter().flat_map(|g| g.tabs.iter()))
                             .filter_map(|t| t.file_path.clone())
                             .collect();
                         wb.reload_clean_tabs(&open_paths);
@@ -226,7 +226,7 @@ impl SabiWorkbench {
                         let open_paths: Vec<PathBuf> = wb
                             .tabs
                             .iter()
-                            .chain(wb.split_tabs.iter())
+                            .chain(wb.split_tabs.iter()).chain(wb.extra_groups.iter().flat_map(|g| g.tabs.iter()))
                             .filter_map(|t| t.file_path.clone())
                             .collect();
                         wb.reload_clean_tabs(&open_paths);
@@ -278,7 +278,7 @@ impl SabiWorkbench {
                         let open_paths: Vec<PathBuf> = wb
                             .tabs
                             .iter()
-                            .chain(wb.split_tabs.iter())
+                            .chain(wb.split_tabs.iter()).chain(wb.extra_groups.iter().flat_map(|g| g.tabs.iter()))
                             .filter_map(|t| t.file_path.clone())
                             .collect();
                         wb.reload_clean_tabs(&open_paths);
@@ -363,7 +363,7 @@ impl SabiWorkbench {
         let mut tab = if let Some(existing) = self
             .tabs
             .iter()
-            .chain(self.split_tabs.iter())
+            .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
             .find(|t| t.diff.is_none() && t.file_path.as_deref() == Some(full_path.as_path()))
         {
             existing.share_view()
@@ -382,13 +382,7 @@ impl SabiWorkbench {
             diff_state.scroll_row = h.first_row.saturating_sub(3);
         }
         tab.diff = Some(diff_state);
-        if self.focused_group == 1 && self.split_editor_active {
-            self.split_tabs.push(tab);
-            self.active_split_tab_idx = self.split_tabs.len() - 1;
-        } else {
-            self.tabs.push(tab);
-            self.active_tab_idx = self.tabs.len() - 1;
-        }
+        self.push_tab_in_focused_group(tab);
         self.input_focus = InputFocus::Editor;
     }
 

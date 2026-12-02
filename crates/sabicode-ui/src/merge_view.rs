@@ -125,13 +125,7 @@ impl SabiWorkbench {
             None,
             true,
         ));
-        if self.focused_group == 1 && self.split_editor_active {
-            self.split_tabs.push(diff_tab);
-            self.active_split_tab_idx = self.split_tabs.len() - 1;
-        } else {
-            self.tabs.push(diff_tab);
-            self.active_tab_idx = self.tabs.len() - 1;
-        }
+        self.push_tab_in_focused_group(diff_tab);
     }
 
     /// Opens the 3-Way Merge Editor (`Incoming | Current` top split + live `Result` bottom pane)
@@ -147,13 +141,7 @@ impl SabiWorkbench {
             return;
         };
         let merge_tab = EditorTab::new_merge_editor(&source);
-        if self.focused_group == 1 && self.split_editor_active {
-            self.split_tabs.push(merge_tab);
-            self.active_split_tab_idx = self.split_tabs.len() - 1;
-        } else {
-            self.tabs.push(merge_tab);
-            self.active_tab_idx = self.tabs.len() - 1;
-        }
+        self.push_tab_in_focused_group(merge_tab);
         self.input_focus = InputFocus::Editor;
     }
 
@@ -195,7 +183,7 @@ impl SabiWorkbench {
         if let Some(id) = path.as_deref().and_then(|p| {
             self.tabs
                 .iter()
-                .chain(self.split_tabs.iter())
+                .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
                 .find(|t| t.special.is_none() && t.diff.is_none() && t.file_path.as_deref() == Some(p))
                 .map(|t| t.id)
         }) {

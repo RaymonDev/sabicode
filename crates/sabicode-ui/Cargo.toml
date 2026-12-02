@@ -25,9 +25,10 @@ url.workspace = true
 sabicode-dap.workspace = true
 sabicode-tasks.workspace = true
 sabicode-webview.workspace = true
+sabicode-remote.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # GPUI's default features are off workspace-wide (Windows needs none of them). Linux needs a windowing
 # backend (X11 and Wayland) and macOS the Core Text system behind `font-kit`; without them there is no

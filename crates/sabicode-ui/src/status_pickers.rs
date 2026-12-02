@@ -29,6 +29,12 @@ pub(crate) enum PickerKind {
     TerminalProfile,
     ImageZoom { tab_id: u64 },
     IconTheme,
+    EmmetWrap,
+    RemoveWorkspaceFolder,
+    RemoteMenu,
+    RemoteSshHost,
+    RemoteWslDistro,
+    RemoteContainer,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +286,27 @@ impl SabiWorkbench {
             PickerKind::IconTheme => {
                 self.set_file_icon_theme(&chosen.id);
             }
+            PickerKind::EmmetWrap => {
+                let abbr = chosen.id.strip_prefix("__create__:").unwrap_or(&chosen.id).trim().to_string();
+                if !abbr.is_empty() {
+                    self.emmet_wrap_active(&abbr);
+                }
+            }
+            PickerKind::RemoveWorkspaceFolder => {
+                self.remove_folder_from_workspace(std::path::Path::new(&chosen.id));
+            }
+            PickerKind::RemoteMenu => {
+                self.accept_remote_menu_pick(&chosen.id, cx);
+            }
+            PickerKind::RemoteSshHost => {
+                self.connect_remote_ssh(&chosen.id, cx);
+            }
+            PickerKind::RemoteWslDistro => {
+                self.connect_remote_wsl(&chosen.id, cx);
+            }
+            PickerKind::RemoteContainer => {
+                self.connect_remote_container(&chosen.id, cx);
+            }
         }
     }
 
@@ -445,7 +472,7 @@ impl SabiWorkbench {
                     tab.encoding = decoded.encoding;
                     tab.clamp_cursors();
                 }
-                for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+                for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
                     if t.file_path.as_deref() == Some(path.as_path()) && !t.diff.as_ref().is_some_and(|d| d.modified_readonly) {
                         t.encoding = decoded.encoding;
                     }
@@ -465,7 +492,7 @@ impl SabiWorkbench {
             let path = tab.file_path.clone();
             tab.encoding = encoding;
             if let Some(p) = path {
-                for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+                for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
                     if t.file_path.as_deref() == Some(p.as_path()) {
                         t.encoding = encoding;
                     }

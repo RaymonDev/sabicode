@@ -235,6 +235,33 @@ pub fn build_visible_tree_rows(
     out
 }
 
+/// Multi-root Explorer tree builder (`explorerViewer.ts`).
+/// When `roots.len() <= 1`, delegates to [`build_visible_tree_rows`] (no redundant root row);
+/// when `roots.len() > 1`, renders each workspace root folder as a collapsible depth-0 header row.
+pub fn build_multi_root_tree_rows(
+    roots: &[(PathBuf, String)],
+    expanded_dirs: &HashSet<PathBuf>,
+) -> Vec<TreeRow> {
+    if roots.len() == 1 {
+        return build_visible_tree_rows(&roots[0].0, expanded_dirs);
+    }
+    let mut out = Vec::new();
+    for (root_path, root_name) in roots {
+        let is_expanded = expanded_dirs.contains(root_path);
+        out.push(TreeRow {
+            name: root_name.clone(),
+            path: root_path.clone(),
+            is_dir: true,
+            is_expanded,
+            depth: 0,
+        });
+        if is_expanded {
+            collect_tree_rows(root_path, expanded_dirs, 1, &mut out);
+        }
+    }
+    out
+}
+
 fn collect_tree_rows(
     dir: &Path,
     expanded_dirs: &HashSet<PathBuf>,

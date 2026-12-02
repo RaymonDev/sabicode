@@ -16,6 +16,7 @@ members = [
     "crates/sabicode-dap",
     "crates/sabicode-tasks",
     "crates/sabicode-webview",
+    "crates/sabicode-remote",
     "crates/sabicode-ui",
     "crates/sabicode",
     "xtask",
@@ -58,6 +59,7 @@ sabicode-editor = { path = "crates/sabicode-editor" }
 sabicode-search = { path = "crates/sabicode-search" }
 sabicode-terminal = { path = "crates/sabicode-terminal" }
 sabicode-git = { path = "crates/sabicode-git" }
+sabicode-remote = { path = "crates/sabicode-remote" }
 sabicode-lsp = { path = "crates/sabicode-lsp" }
 sabicode-marketplace = { path = "crates/sabicode-marketplace" }
 sabicode-exthost = { path = "crates/sabicode-exthost" }

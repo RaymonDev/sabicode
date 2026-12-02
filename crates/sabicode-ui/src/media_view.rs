@@ -374,7 +374,7 @@ impl SabiWorkbench {
         let Some((tab_id, path, _is_video, already_transcoded)) = self
             .tabs
             .iter()
-            .chain(self.split_tabs.iter())
+            .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
             .find(|t| t.webview == Some(handle) && matches!(t.special, Some(SpecialTab::Media(_))))
             .and_then(|t| {
                 let SpecialTab::Media(m) = t.special.as_ref()? else { return None };
@@ -487,13 +487,7 @@ impl SabiWorkbench {
         };
         let lang = self.syntax_registry.detect_language(path);
         let tab = EditorTab::new_image_diff(title, Some(path.to_path_buf()), state, lang);
-        if self.focused_group == 1 && self.split_editor_active {
-            self.split_tabs.push(tab);
-            self.active_split_tab_idx = self.split_tabs.len() - 1;
-        } else {
-            self.tabs.push(tab);
-            self.active_tab_idx = self.tabs.len() - 1;
-        }
+        self.push_tab_in_focused_group(tab);
         self.input_focus = InputFocus::Editor;
         true
     }
@@ -509,7 +503,7 @@ impl SabiWorkbench {
                     text_tab.apply_detected_indentation();
                 }
                 text_tab.git_head_text = sabicode_git::git_show_head_file(&self.workspace_root, &path);
-                for list in [&mut self.tabs, &mut self.split_tabs] {
+                for list in [&mut self.tabs, &mut self.split_tabs].into_iter().chain(self.extra_groups.iter_mut().map(|g| &mut g.tabs)) {
                     if let Some(slot) = list.iter_mut().find(|t| t.id == tab_id) {
                         if let Some(h) = slot.webview.take() {
                             self.wv.host.borrow_mut().dispose(h);
@@ -538,7 +532,7 @@ impl SabiWorkbench {
         let auto_play = self.config.get_bool("mediaPreview.video.autoPlay").unwrap_or(false);
         let loop_v = self.config.get_bool("mediaPreview.video.loop").unwrap_or(false);
         if let Ok(img_tab) = EditorTab::open_file_smart(&path, &self.syntax_registry, auto_play, loop_v) {
-            for list in [&mut self.tabs, &mut self.split_tabs] {
+            for list in [&mut self.tabs, &mut self.split_tabs].into_iter().chain(self.extra_groups.iter_mut().map(|g| &mut g.tabs)) {
                 if let Some(slot) = list.iter_mut().find(|t| t.id == tab_id) {
                     *slot = img_tab;
                     return;

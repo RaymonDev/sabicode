@@ -293,7 +293,7 @@ impl SabiWorkbench {
     fn exthost_sync_documents_inner(&mut self, opened_languages: &mut Vec<String>) {
         let Some(h) = &self.xh.host else { return };
         let mut open: HashSet<PathBuf> = HashSet::new();
-        for t in self.tabs.iter().chain(self.split_tabs.iter()) {
+        for t in self.tabs.iter().chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter())) {
             let Some(p) = t.file_path.clone() else { continue };
             open.insert(p.clone());
             let state = (t.buffer.version(), t.buffer.is_dirty());
@@ -353,7 +353,7 @@ impl SabiWorkbench {
     fn tab_for_path_mut(&mut self, path: &Path) -> Option<&mut EditorTab> {
         self.tabs
             .iter_mut()
-            .chain(self.split_tabs.iter_mut())
+            .chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut()))
             .find(|t| t.file_path.as_deref() == Some(path))
     }
 

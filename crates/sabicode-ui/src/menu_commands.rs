@@ -205,24 +205,39 @@ impl SabiWorkbench {
                 let visible = self.status_bar_visible();
                 self.write_user_setting("workbench.statusBar.visible", serde_json::json!(!visible));
             }
-            // Editor groups
-            "workbench.action.editorLayoutSingle" => self.join_editor_groups(),
-            "workbench.action.editorLayoutTwoColumns" => {
-                if !self.split_editor_active {
-                    self.split_editor_right();
-                }
+            // Editor groups (Flexible N-Group Grid: `editor_grid.rs`)
+            "workbench.action.editorLayoutSingle" | "workbench.action.joinAllGroups" => {
+                self.join_all_editor_groups();
             }
-            "workbench.action.focusFirstEditorGroup" => self.focus_group(0),
+            "workbench.action.editorLayoutTwoColumns" => self.apply_editor_layout_preset("twoColumns"),
+            "workbench.action.editorLayoutTwoRows" => self.apply_editor_layout_preset("twoRows"),
+            "workbench.action.editorLayoutThreeColumns" => self.apply_editor_layout_preset("threeColumns"),
+            "workbench.action.editorLayoutTwoByTwoGrid" => self.apply_editor_layout_preset("twoByTwo"),
+            "workbench.action.splitEditorDown" => {
+                self.split_editor_in_direction(crate::editor_grid::GroupDirection::Down);
+            }
+            "workbench.action.splitEditorUp" => {
+                self.split_editor_in_direction(crate::editor_grid::GroupDirection::Up);
+            }
+            "workbench.action.splitEditorLeft" => {
+                self.split_editor_in_direction(crate::editor_grid::GroupDirection::Left);
+            }
+            "workbench.action.focusFirstEditorGroup" => self.focus_editor_group_by_index(0),
             "workbench.action.focusSecondEditorGroup" => {
-                if self.split_editor_active {
-                    self.focus_group(1);
+                if self.group_count() >= 2 {
+                    self.focus_editor_group_by_index(1);
                 } else {
                     self.split_editor_right();
                 }
             }
-            "workbench.action.focusNextGroup" | "workbench.action.focusPreviousGroup" => {
-                self.focus_group(1 - self.focused_group.min(1));
-            }
+            "workbench.action.focusThirdEditorGroup" => self.focus_editor_group_by_index(2),
+            "workbench.action.focusFourthEditorGroup" => self.focus_editor_group_by_index(3),
+            "workbench.action.focusFifthEditorGroup" => self.focus_editor_group_by_index(4),
+            "workbench.action.focusSixthEditorGroup" => self.focus_editor_group_by_index(5),
+            "workbench.action.focusSeventhEditorGroup" => self.focus_editor_group_by_index(6),
+            "workbench.action.focusEighthEditorGroup" => self.focus_editor_group_by_index(7),
+            "workbench.action.focusNextGroup" => self.focus_adjacent_editor_group(1),
+            "workbench.action.focusPreviousGroup" => self.focus_adjacent_editor_group(-1),
             // Run
             "workbench.action.debug.configure" => self.open_launch_json(),
             "workbench.action.debug.continue" => {
@@ -299,7 +314,8 @@ impl SabiWorkbench {
     }
 
     pub(crate) fn status_bar_visible(&self) -> bool {
-        self.config.get_bool("workbench.statusBar.visible").unwrap_or(true)
+        !self.zen_hides_status_bar()
+            && self.config.get_bool("workbench.statusBar.visible").unwrap_or(true)
     }
 
     /// Writes a user setting to `settings.json`, keeping its comments, and applies it.
@@ -315,7 +331,7 @@ impl SabiWorkbench {
             return false;
         }
         // Keep an open settings.json editor in sync.
-        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
             if tab.file_path.as_deref() == Some(path.as_path()) && !tab.buffer.is_dirty() {
                 tab.buffer.replace_all_text(&updated);
                 tab.disk_stamp = sabicode_editor::read_disk_stamp(&path);
@@ -324,55 +340,6 @@ impl SabiWorkbench {
         }
         let _ = self.config.load_jsonc(ConfigTarget::User, &updated);
         true
-    }
-
-    // ----------------------------------------------------------------------------------------------
-    // Editor groups
-    // ----------------------------------------------------------------------------------------------
-
-    fn focus_group(&mut self, group: usize) {
-        if group == 0 || self.split_editor_active {
-            self.focused_group = group;
-            self.input_focus = InputFocus::Editor;
-        }
-    }
-
-    /// Moves the second group's editors into the first. A file open in both keeps one editor: the first
-    /// group's when both views share a buffer or the moved one has no unsaved changes, else the one with
-    /// unsaved changes (both, if both have them). A diff and a plain editor of the same file are different
-    /// editors.
-    fn join_editor_groups(&mut self) {
-        if !self.split_editor_active {
-            return;
-        }
-        let active = self.active_tab().map(|t| t.id);
-        let mut active_path = None;
-        for tab in std::mem::take(&mut self.split_tabs) {
-            if Some(tab.id) == active {
-                active_path = Some((tab.id, tab.file_path.clone()));
-            }
-            let same = self.tabs.iter_mut().find(|t| {
-                let same_source = t.buffer.ptr_eq(&tab.buffer)
-                    || (tab.file_path.is_some() && t.file_path == tab.file_path);
-                same_source && t.diff.is_some() == tab.diff.is_some() && t.title == tab.title
-            });
-            match same {
-                Some(t) if t.buffer.ptr_eq(&tab.buffer) || !tab.is_dirty() => t.cursors = tab.cursors,
-                Some(t) if !t.is_dirty() => *t = tab,
-                _ => self.tabs.push(tab),
-            }
-        }
-        self.split_editor_active = false;
-        self.active_split_tab_idx = 0;
-        self.focused_group = 0;
-        if let Some((id, path)) = active_path {
-            let by_id = self.tabs.iter().position(|t| t.id == id);
-            let by_path = || self.tabs.iter().position(|t| path.is_some() && t.file_path == path);
-            if let Some(i) = by_id.or_else(by_path) {
-                self.active_tab_idx = i;
-            }
-        }
-        self.input_focus = InputFocus::Editor;
     }
 
     // ----------------------------------------------------------------------------------------------
@@ -589,6 +556,7 @@ impl SabiWorkbench {
             InputFocus::TerminalFind => Some(self.terminal_find_query.as_str()),
             InputFocus::KeybindingsSearch => Some(self.keybindings_ui.query.as_str()),
             InputFocus::KeybindingsWhen => self.keybindings_ui.editing_when.as_ref().map(|e| e.text.as_str()),
+            InputFocus::PortForwardInput => Some(self.remote.port_input.as_str()),
             InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
         }
     }
@@ -612,6 +580,7 @@ impl SabiWorkbench {
             InputFocus::TerminalFind => Some(&mut self.terminal_find_query),
             InputFocus::KeybindingsSearch => Some(&mut self.keybindings_ui.query),
             InputFocus::KeybindingsWhen => self.keybindings_ui.editing_when.as_mut().map(|e| &mut e.text),
+            InputFocus::PortForwardInput => Some(&mut self.remote.port_input),
             InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
         }
     }

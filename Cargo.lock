@@ -5773,6 +5773,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sabicode-remote"
+version = "0.1.0"
+dependencies = [
+ "sabicode-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sabicode-search"
 version = "0.1.0"
 dependencies = [
@@ -5840,6 +5849,7 @@ dependencies = [
  "sabicode-git",
  "sabicode-lsp",
  "sabicode-marketplace",
+ "sabicode-remote",
  "sabicode-search",
  "sabicode-syntax",
  "sabicode-tasks",

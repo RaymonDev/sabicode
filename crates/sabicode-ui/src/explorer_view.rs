@@ -665,7 +665,7 @@ impl SabiWorkbench {
         let moved = |p: &Path| p.strip_prefix(from).ok().map(|rest| if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) });
         let registry = std::sync::Arc::clone(&self.syntax_registry);
         let mut closed: Vec<(PathBuf, String)> = Vec::new();
-        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
             let Some(new_path) = tab.file_path.as_deref().and_then(moved) else { continue };
             if let Some(old) = tab.file_path.replace(new_path.clone()) {
                 closed.push((old, tab.language.id.clone()));
@@ -738,7 +738,7 @@ impl SabiWorkbench {
         let gone: Vec<u64> = self
             .tabs
             .iter()
-            .chain(self.split_tabs.iter())
+            .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
             .filter(|t| t.file_path.as_deref().is_some_and(|p| p.starts_with(path)) && !t.is_dirty())
             .map(|t| t.id)
             .collect();

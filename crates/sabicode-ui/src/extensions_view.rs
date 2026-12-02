@@ -138,7 +138,7 @@ impl SabiWorkbench {
         let mut reg = SyntaxRegistry::clone(&self.builtin_syntax);
         reg.scan_extensions(user_roots.clone(), true);
         let reg = Arc::new(reg);
-        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
             if let Some(p) = tab.file_path.clone() {
                 tab.language = reg.detect_language(&p);
             }

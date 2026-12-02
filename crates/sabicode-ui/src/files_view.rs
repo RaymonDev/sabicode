@@ -156,11 +156,7 @@ impl SabiWorkbench {
             | "workbench.action.closeEditorsToTheRight"
             | "workbench.action.closeUnmodifiedEditors"
             | "workbench.action.closeAllEditors" => {
-                let (group, active) = if self.focused_group == 1 && self.split_editor_active {
-                    (&self.split_tabs, self.active_split_tab_idx)
-                } else {
-                    (&self.tabs, self.active_tab_idx)
-                };
+                let (group, active) = (self.group_tabs(self.focused_group), self.group_active_idx(self.focused_group));
                 let ids: Vec<u64> = group
                     .iter()
                     .enumerate()
@@ -275,7 +271,7 @@ impl SabiWorkbench {
     }
 
     pub(crate) fn set_disk_conflict_for_path(&mut self, path: &Path, conflict: Option<DiskConflict>) {
-        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
             if tab.file_path.as_deref() == Some(path) {
                 tab.disk_conflict = conflict;
             }
@@ -284,7 +280,7 @@ impl SabiWorkbench {
 
     pub(crate) fn sync_disk_stamp_for_path(&mut self, path: &Path) {
         let stamp = read_disk_stamp(path);
-        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+        for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
             if tab.file_path.as_deref() == Some(path) {
                 tab.disk_stamp = stamp;
                 tab.disk_conflict = None;
@@ -316,7 +312,7 @@ impl SabiWorkbench {
                     tab.attach_syntax(&registry);
                     tab.reveal_line_column(position.line, position.character_utf16);
                 }
-                for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+                for t in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).chain(self.extra_groups.iter_mut().flat_map(|g| g.tabs.iter_mut())) {
                     if t.file_path.as_deref() == Some(path.as_path()) {
                         t.encoding = decoded.encoding;
                         t.disk_stamp = stamp;
@@ -336,14 +332,7 @@ impl SabiWorkbench {
         self.files.untitled += 1;
         let language = self.syntax_registry.detect_language("untitled.txt");
         let tab = EditorTab::new_untitled(format!("Untitled-{}", self.files.untitled), "", language);
-        if self.focused_group == 1 && self.split_editor_active {
-            self.split_tabs.push(tab);
-            self.active_split_tab_idx = self.split_tabs.len() - 1;
-        } else {
-            self.tabs.push(tab);
-            self.active_tab_idx = self.tabs.len() - 1;
-            self.focused_group = 0;
-        }
+        self.push_tab_in_focused_group(tab);
         self.leave_custom_editors();
         self.input_focus = InputFocus::Editor;
     }
@@ -636,7 +625,7 @@ impl SabiWorkbench {
     fn buffer_open_elsewhere(&self, tab: &EditorTab, closing: &[u64]) -> bool {
         self.tabs
             .iter()
-            .chain(self.split_tabs.iter())
+            .chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter()))
             .any(|other| !closing.contains(&other.id) && other.id != tab.id && other.buffer.ptr_eq(&tab.buffer))
     }
 
@@ -687,7 +676,8 @@ impl SabiWorkbench {
         let mut out: Vec<(HotExitEntry, String)> = Vec::new();
         let mut seen_buffers: Vec<sabicode_buffer::TextBuffer> = Vec::new();
         let mut idx = 0usize;
-        for (group, list) in [(0usize, &self.tabs), (1usize, &self.split_tabs)] {
+        for group in 0..self.group_count().max(2) {
+            let list = self.group_tabs(group);
             for tab in list {
                 if tab.webview.is_some()
                     || tab.diff.as_ref().is_some_and(|d| d.modified_readonly)
@@ -730,7 +720,8 @@ impl SabiWorkbench {
     fn hot_exit_signature(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for (group, list) in [(0usize, &self.tabs), (1usize, &self.split_tabs)] {
+        for group in 0..self.group_count().max(2) {
+            let list = self.group_tabs(group);
             for tab in list {
                 if tab.webview.is_some()
                     || tab.diff.as_ref().is_some_and(|d| d.modified_readonly)
@@ -901,11 +892,19 @@ impl SabiWorkbench {
             (out, active)
         };
         let (tabs, active) = collect_group(&self.tabs, self.active_tab_idx);
-        let (split_tabs, active_split) = if self.split_editor_active {
+        let (mut split_tabs, active_split) = if self.split_editor_active {
             collect_group(&self.split_tabs, self.active_split_tab_idx)
         } else {
             (Vec::new(), 0)
         };
+        // The session stores two groups: editors of the third and later groups reopen in the second one.
+        for g in &self.extra_groups {
+            for t in collect_group(&g.tabs, usize::MAX).0 {
+                if !split_tabs.iter().any(|s| s.path == t.path) {
+                    split_tabs.push(t);
+                }
+            }
+        }
         Session {
             tabs,
             active,
@@ -966,7 +965,7 @@ impl SabiWorkbench {
         let now = Instant::now();
         let mut due = Vec::new();
         let mut dirty = Vec::new();
-        for tab in self.tabs.iter().chain(self.split_tabs.iter()) {
+        for tab in self.tabs.iter().chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter())) {
             if !tab.buffer.is_dirty()
                 || tab.file_path.is_none()
                 || tab.webview.is_some()
@@ -1077,7 +1076,7 @@ impl SabiWorkbench {
         // Deduplicate by shared TextBuffer so split panes of one dirty file only appear once.
         let mut out = Vec::new();
         let mut seen: Vec<sabicode_buffer::TextBuffer> = Vec::new();
-        for t in self.tabs.iter().chain(self.split_tabs.iter()) {
+        for t in self.tabs.iter().chain(self.split_tabs.iter()).chain(self.extra_groups.iter().flat_map(|g| g.tabs.iter())) {
             if t.is_dirty()
                 && !t.diff.as_ref().is_some_and(|d| d.modified_readonly)
                 && !seen.iter().any(|b| b.ptr_eq(&t.buffer))
@@ -1090,32 +1089,30 @@ impl SabiWorkbench {
     }
 
     pub(crate) fn tab_by_id(&self, id: u64) -> Option<&EditorTab> {
-        self.tabs.iter().chain(self.split_tabs.iter()).find(|t| t.id == id)
+        self.all_tabs().find(|t| t.id == id)
     }
 
     pub(crate) fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut EditorTab> {
-        self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).find(|t| t.id == id)
+        self.all_tabs_mut().find(|t| t.id == id)
     }
 
     pub(crate) fn activate_tab_by_id(&mut self, id: u64) -> bool {
-        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
-            self.focused_group = 0;
-            self.active_tab_idx = i;
-            return true;
-        }
-        if let Some(i) = self.split_tabs.iter().position(|t| t.id == id) {
-            self.focused_group = 1;
-            self.active_split_tab_idx = i;
-            return true;
+        for g in 0..self.group_count() {
+            if let Some(i) = self.group_tabs(g).iter().position(|t| t.id == id) {
+                self.focused_group = g;
+                self.set_group_active_idx(g, i);
+                return true;
+            }
         }
         false
     }
 
     pub(crate) fn close_tab_by_id(&mut self, id: u64) {
-        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
-            self.close_tab(i);
-        } else if let Some(i) = self.split_tabs.iter().position(|t| t.id == id) {
-            self.close_split_tab(i);
+        for g in 0..self.group_count() {
+            if let Some(i) = self.group_tabs(g).iter().position(|t| t.id == id) {
+                self.close_tab_in_group(g, i);
+                return;
+            }
         }
     }
 

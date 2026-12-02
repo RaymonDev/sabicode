@@ -98,6 +98,13 @@ pub mod codicons {
     pub const FOLDER_OPENED: &str = "\u{eaf7}";
     pub const GIT_COMMIT: &str = "\u{eafc}";
     pub const GIT_MERGE: &str = "\u{eafe}";
+    pub const HISTORY: &str = "\u{ea82}";
+    pub const GLOBE: &str = "\u{eb01}";
+    pub const COPY: &str = "\u{ebcc}";
+    pub const PLUG: &str = "\u{eb2d}";
+    pub const RADIO_TOWER: &str = "\u{eb34}";
+    pub const VM: &str = "\u{ea7a}";
+    pub const DEBUG_RESTART: &str = "\u{ead2}";
     pub const OPEN_PREVIEW: &str = "\u{eb28}";
     pub const PREVIEW: &str = "\u{eb2f}";
     pub const KEYBOARD: &str = "\u{ea65}";

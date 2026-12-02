@@ -418,8 +418,16 @@ impl EditorTab {
     /// to the next bracket.
     pub fn jump_to_bracket(&mut self) {
         let pos = self.primary_cursor().selection_range().start;
-        if let Some(target) = self.bracket_target(pos) {
+        let saved = self.cursors.clone();
+        self.cursors = vec![Cursor::new(pos)];
+        let target = self
+            .matching_brackets()
+            .map(|(a, b)| if a == pos || a + 1 == pos { b } else { a })
+            .or_else(|| self.bracket_target(pos));
+        self.cursors = saved;
+        if let Some(target) = target {
             self.break_undo_group();
+            self.clear_desired_columns();
             self.cursors = vec![Cursor::new(target)];
             self.ensure_primary_cursor_visible();
         }

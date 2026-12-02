@@ -66,6 +66,9 @@ impl SabiWorkbench {
         if text.chars().all(|c| c.is_control()) {
             return;
         }
+        if self.keybindings_ui.active && self.keybindings_ui.recording.is_some() {
+            return;
+        }
         let target = self.ime_target_focus();
 
         if target == InputFocus::Terminal {
@@ -82,10 +85,15 @@ impl SabiWorkbench {
         }
 
         if target == InputFocus::Editor {
-            // If Settings editor covers Group 0, route typing into SettingsSearch.
+            // If Settings or Keyboard Shortcuts covers Group 0, route typing into its search box.
             if self.settings_ui.active && self.focused_group == 0 && !self.quick_input_open {
                 self.input_focus = InputFocus::SettingsSearch;
                 self.ime_commit_into_text_input(InputFocus::SettingsSearch, text, cx);
+                return;
+            }
+            if self.keybindings_ui.active && self.focused_group == 0 && !self.quick_input_open {
+                self.input_focus = InputFocus::KeybindingsSearch;
+                self.ime_commit_into_text_input(InputFocus::KeybindingsSearch, text, cx);
                 return;
             }
             if self.active_tab().is_some_and(|t| t.webview.is_some() || t.diff.as_ref().is_some_and(|d| d.modified_readonly)) {
@@ -183,6 +191,9 @@ impl SabiWorkbench {
             InputFocus::ExplorerInput => self.explorer.edit.as_ref().map(|e| e.text.as_str()),
             InputFocus::SettingsSearch => Some(self.settings_ui.query.as_str()),
             InputFocus::SettingsValue => self.settings_ui.editing.as_ref().map(|(_, t)| t.as_str()),
+            InputFocus::TerminalFind => Some(self.terminal_find_query.as_str()),
+            InputFocus::KeybindingsSearch => Some(self.keybindings_ui.query.as_str()),
+            InputFocus::KeybindingsWhen => self.keybindings_ui.editing_when.as_ref().map(|e| e.text.as_str()),
             InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
         }
     }
@@ -203,6 +214,9 @@ impl SabiWorkbench {
             InputFocus::ExplorerInput => self.explorer.edit.as_mut().map(|e| &mut e.text),
             InputFocus::SettingsSearch => Some(&mut self.settings_ui.query),
             InputFocus::SettingsValue => self.settings_ui.editing.as_mut().map(|(_, t)| t),
+            InputFocus::TerminalFind => Some(&mut self.terminal_find_query),
+            InputFocus::KeybindingsSearch => Some(&mut self.keybindings_ui.query),
+            InputFocus::KeybindingsWhen => self.keybindings_ui.editing_when.as_mut().map(|e| &mut e.text),
             InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
         }
     }
@@ -225,6 +239,10 @@ impl SabiWorkbench {
                 }
             }
             InputFocus::SettingsSearch => self.settings_ui.scroll.scroll_to_item(0),
+            InputFocus::TerminalFind => self.refresh_terminal_find(true),
+            InputFocus::KeybindingsSearch => {
+                self.keybindings_ui.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            }
             _ => {}
         }
     }
@@ -372,7 +390,7 @@ impl EntityInputHandler for SabiWorkbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.menubar.is_open() {
+        if self.menubar.is_open() || (self.keybindings_ui.active && self.keybindings_ui.recording.is_some()) {
             return;
         }
         let target = self.ime_target_focus();
@@ -499,9 +517,11 @@ impl EntityInputHandler for SabiWorkbench {
                     let y = f32::from(eb.origin.y) + rel_row * self.metrics.line_height;
                     return Some(Bounds::new(point(px(x.max(0.0)), px(y.max(0.0))), size(px(2.0), px(self.metrics.line_height))));
                 }
-                let rel_line = line.saturating_sub(tab.scroll_top_line) as f32;
-                let x = f32::from(eb.origin.x) + self.metrics.gutter_width + vcol as f32 * self.metrics.char_width - tab.scroll_left.get();
-                let y = f32::from(eb.origin.y) + rel_line * self.metrics.line_height;
+                let (rel_row, caret_vcol) = tab
+                    .visible_row_offset_of(tab.primary_cursor().head)
+                    .unwrap_or_else(|| (line.saturating_sub(tab.scroll_top_line), vcol));
+                let x = f32::from(eb.origin.x) + self.metrics.gutter_width + caret_vcol as f32 * self.metrics.char_width - tab.scroll_left.get();
+                let y = f32::from(eb.origin.y) + rel_row as f32 * self.metrics.line_height;
                 return Some(Bounds::new(point(px(x.max(0.0)), px(y.max(0.0))), size(px(2.0), px(self.metrics.line_height))));
             }
         }

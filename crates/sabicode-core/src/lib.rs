@@ -21,4 +21,4 @@ pub use fuzzy::{
     score_item_fuzzy,
 };
 pub use jsonc::{parse_jsonc, remove_jsonc_property, set_jsonc_property, strip_jsonc};
-pub use keybinding::{KeyChord, KeybindingRule, KeybindingService, KeymatchResult, Keystroke};
+pub use keybinding::{EffectiveKeybinding, KeyChord, KeybindingRule, KeybindingService, KeymatchResult, Keystroke};

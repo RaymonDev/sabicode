@@ -86,6 +86,25 @@ impl Keystroke {
         parts.push(key);
         parts.join("+")
     }
+
+    /// Canonical lowercase specification suitable for `keybindings.json` (e.g. `"ctrl+shift+p"`).
+    pub fn spec(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.ctrl {
+            parts.push("ctrl");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.meta {
+            parts.push("meta");
+        }
+        parts.push(self.key.as_str());
+        parts.join("+")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +113,10 @@ pub struct KeyChord(pub Vec<Keystroke>);
 impl KeyChord {
     pub fn label(&self) -> String {
         self.0.iter().map(Keystroke::label).collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn spec(&self) -> String {
+        self.0.iter().map(Keystroke::spec).collect::<Vec<_>>().join(" ")
     }
 
     pub fn parse(spec: &str) -> Option<Self> {
@@ -114,9 +137,9 @@ impl KeyChord {
 pub struct KeybindingRule {
     pub key: String,
     pub command: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Value>,
 }
 
@@ -125,6 +148,15 @@ pub enum KeymatchResult {
     Matched { command: String, args: Option<Value> },
     PendingChord,
     NoMatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveKeybinding {
+    pub key: String,
+    pub key_spec: String,
+    pub command: String,
+    pub when: Option<String>,
+    pub is_user: bool,
 }
 
 struct CompiledRule {
@@ -261,7 +293,14 @@ impl KeybindingService {
         ("ctrl+delete", "deleteWordRight", Some("editorTextFocus")),
         ("ctrl+]", "editor.action.indentLines", Some("editorTextFocus")),
         ("ctrl+[", "editor.action.outdentLines", Some("editorTextFocus")),
-        ("shift+tab", "outdent", Some("editorTextFocus")),
+        ("ctrl+shift+[", "editor.fold", Some("editorTextFocus")),
+        ("ctrl+shift+]", "editor.unfold", Some("editorTextFocus")),
+        ("ctrl+k ctrl+0", "editor.foldAll", Some("editorTextFocus")),
+        ("ctrl+k ctrl+j", "editor.unfoldAll", Some("editorTextFocus")),
+        ("tab", "jumpToNextSnippetPlaceholder", Some("editorTextFocus && inSnippetMode && !suggestWidgetVisible")),
+        ("shift+tab", "jumpToPrevSnippetPlaceholder", Some("editorTextFocus && inSnippetMode && !suggestWidgetVisible")),
+        ("escape", "leaveSnippet", Some("editorTextFocus && inSnippetMode && !suggestWidgetVisible")),
+        ("shift+tab", "outdent", Some("editorTextFocus && !inSnippetMode")),
         ("ctrl+shift+k", "editor.action.deleteLines", Some("editorTextFocus")),
         ("ctrl+enter", "editor.action.insertLineAfter", Some("editorTextFocus")),
         ("ctrl+shift+enter", "editor.action.insertLineBefore", Some("editorTextFocus")),
@@ -306,6 +345,11 @@ impl KeybindingService {
         ("f2", "renameFile", Some("filesExplorerFocus && !inputFocus")),
         ("delete", "moveFileToTrash", Some("filesExplorerFocus && !inputFocus")),
         ("shift+delete", "deleteFile", Some("filesExplorerFocus && !inputFocus")),
+        ("ctrl+c", "filesExplorer.copy", Some("filesExplorerFocus && !inputFocus")),
+        ("ctrl+x", "filesExplorer.cut", Some("filesExplorerFocus && !inputFocus")),
+        ("ctrl+v", "filesExplorer.paste", Some("filesExplorerFocus && !inputFocus")),
+        ("ctrl+k shift+enter", "workbench.action.pinEditor", None),
+        ("ctrl+k enter", "workbench.action.keepEditor", None),
         ("shift+alt+r", "revealFileInOS", Some("!editorFocus")),
         ("shift+alt+c", "copyFilePath", Some("!editorFocus")),
         ("ctrl+shift+alt+c", "copyRelativeFilePath", Some("!editorFocus")),
@@ -364,6 +408,10 @@ impl KeybindingService {
         ("ctrl+c", "workbench.action.terminal.copyAndClearSelection", Some("terminalFocus && terminalTextSelected")),
         ("ctrl+shift+v", "workbench.action.terminal.paste", Some("terminalFocus")),
         ("ctrl+v", "workbench.action.terminal.paste", Some("terminalFocus")),
+        ("ctrl+f", "workbench.action.terminal.focusFind", Some("terminalFocus || terminalFindFocused")),
+        ("escape", "workbench.action.terminal.hideFind", Some("terminalFindVisible && (terminalFocus || terminalFindFocused)")),
+        ("f3", "workbench.action.terminal.findNext", Some("terminalFindVisible && (terminalFocus || terminalFindFocused)")),
+        ("shift+f3", "workbench.action.terminal.findPrevious", Some("terminalFindVisible && (terminalFocus || terminalFindFocused)")),
     ];
 
     fn register_defaults(&self) {
@@ -389,6 +437,21 @@ impl KeybindingService {
             .find(|r| r.user && r.command == command)
             .or_else(|| rules.iter().find(|r| !r.user && r.command == command))
             .map(|r| r.chord.label())
+    }
+
+    /// Snapshot of all effective keybindings (defaults + extensions + user overrides, after `-cmd` removals).
+    pub fn effective_rules(&self) -> Vec<EffectiveKeybinding> {
+        self.rules
+            .read()
+            .iter()
+            .map(|r| EffectiveKeybinding {
+                key: r.chord.label(),
+                key_spec: r.chord.spec(),
+                command: r.command.clone(),
+                when: r.when.clone(),
+                is_user: r.user,
+            })
+            .collect()
     }
 
     /// Whether pressing `stroke` now would run a command or start a chord.
@@ -593,5 +656,10 @@ mod tests {
             kb.dispatch(Keystroke::parse("ctrl+alt+s").unwrap(), &ctx),
             KeymatchResult::Matched { command: "workbench.action.files.save".into(), args: None }
         );
+        let eff = kb.effective_rules();
+        assert!(eff.iter().any(|r| r.command == "workbench.action.files.save" && r.is_user && r.key_spec == "ctrl+alt+s"));
+        assert!(!eff.iter().any(|r| r.command == "workbench.action.files.save" && r.key_spec == "ctrl+s"));
+        let chord = KeyChord::parse("ctrl+k ctrl+s").unwrap();
+        assert_eq!(KeyChord::parse(&chord.spec()), Some(chord));
     }
 }

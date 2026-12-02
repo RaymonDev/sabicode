@@ -27,6 +27,13 @@ use crate::{InputFocus, PanelTab, SabiWorkbench, codicon, codicons, seti_glyph};
 /// Row height of the tree (`ExplorerDelegate.ITEM_HEIGHT`).
 const ROW_PX: f32 = 22.0;
 
+/// Explorer internal clipboard entry (`Ctrl+C` / `Ctrl+X` -> `Ctrl+V` in Explorer).
+#[derive(Clone, Debug)]
+pub struct ExplorerClipboard {
+    pub path: PathBuf,
+    pub cut: bool,
+}
+
 #[derive(Default)]
 pub struct ExplorerState {
     /// The selected (and, with the focus in the tree, focused) file or folder.
@@ -37,6 +44,14 @@ pub struct ExplorerState {
     pub context_resource: Option<PathBuf>,
     /// A mouse button went down while the input was open, and not on the input (yet).
     pub blur_pending: bool,
+    /// Pending Copy / Cut file or folder in the Explorer.
+    pub clipboard: Option<ExplorerClipboard>,
+    /// Drag-and-drop source path when dragging an Explorer row onto another folder.
+    pub drag_source: Option<PathBuf>,
+    /// Folder currently hovered as a valid drop target during an Explorer drag.
+    pub drag_over: Option<PathBuf>,
+    /// True once the pointer moved after mouse-down, distinguishing drag from click.
+    pub drag_moved: bool,
     pub scroll: UniformListScrollHandle,
 }
 
@@ -90,6 +105,58 @@ fn validate_name(parent: &Path, name: &str, replacing: Option<&Path>) -> Option<
     None
 }
 
+/// Picks a non-colliding copy target path in `dest_dir` (`foo.rs` -> `foo copy.rs` -> `foo copy 2.rs`).
+pub(crate) fn unique_copy_path(dest_dir: &Path, name: &str) -> PathBuf {
+    let first = dest_dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let candidate = dest_dir.join(format!("{stem} copy{ext}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 2..10_000 {
+        let candidate = dest_dir.join(format!("{stem} copy {n}{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dest_dir.join(format!("{stem} copy{ext}"))
+}
+
+/// Validates moving `src` into `dest_dir`: disallows moving into itself, its current parent, or a descendant.
+pub(crate) fn is_valid_move_target(src: &Path, dest_dir: &Path) -> bool {
+    if src == dest_dir || dest_dir.starts_with(src) {
+        return false;
+    }
+    if src.parent() == Some(dest_dir) {
+        return false;
+    }
+    true
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_recursive(&child_src, &child_dst)?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst).map(|_| ())
+    }
+}
+
 impl SabiWorkbench {
     // ----------------------------------------------------------------------------------------------
     // Commands
@@ -99,6 +166,9 @@ impl SabiWorkbench {
         match id {
             "explorer.newFile" => self.explorer_start_new(false),
             "explorer.newFolder" => self.explorer_start_new(true),
+            "filesExplorer.copy" => self.explorer_copy_or_cut(false),
+            "filesExplorer.cut" => self.explorer_copy_or_cut(true),
+            "filesExplorer.paste" => self.explorer_paste(),
             "renameFile" => {
                 if let Some(path) = self.explorer_target().filter(|p| *p != self.workspace_root) {
                     self.explorer_start_rename(path);
@@ -166,6 +236,148 @@ impl SabiWorkbench {
             .take()
             .or_else(|| self.explorer.selected.clone().filter(|_| self.input_focus == InputFocus::Explorer))
             .or_else(|| self.active_tab().and_then(|t| t.file_path.clone()))
+    }
+
+    /// Auto-reveals `path` in the Explorer when `explorer.autoReveal` is enabled and the Explorer is visible,
+    /// without stealing keyboard focus from the editor.
+    pub(crate) fn maybe_auto_reveal_active_file(&mut self, path: &Path) {
+        if !self.config.get_bool("explorer.autoReveal").unwrap_or(true) {
+            return;
+        }
+        if !self.sidebar_visible || self.active_activity != crate::ActivityView::Explorer {
+            return;
+        }
+        if !path.starts_with(&self.workspace_root) {
+            return;
+        }
+        let mut dir = path.parent();
+        let mut expanded_any = false;
+        while let Some(d) = dir.filter(|d| d.starts_with(&self.workspace_root) && *d != self.workspace_root) {
+            expanded_any |= self.expanded_dirs.insert(d.to_path_buf());
+            dir = d.parent();
+        }
+        if expanded_any {
+            self.refresh_tree();
+        }
+        self.explorer.selected = Some(path.to_path_buf());
+        if let Some(i) = self.tree_rows.iter().position(|r| r.path == path) {
+            self.explorer.scroll.scroll_to_item(i, ScrollStrategy::Center);
+        }
+    }
+
+    fn explorer_copy_or_cut(&mut self, cut: bool) {
+        let Some(path) = self.explorer_target().filter(|p| *p != self.workspace_root) else {
+            return;
+        };
+        self.explorer.context_resource = None;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.explorer.clipboard = Some(ExplorerClipboard { path, cut });
+        self.status_message = if cut {
+            format!("Cut '{name}'.")
+        } else {
+            format!("Copied '{name}'.")
+        };
+    }
+
+    fn explorer_paste(&mut self) {
+        let Some(clip) = self.explorer.clipboard.clone() else {
+            return;
+        };
+        if !clip.path.exists() {
+            self.explorer.clipboard = None;
+            self.status_message = "Source file or folder no longer exists.".into();
+            return;
+        }
+        let dest_dir = match self.explorer_target() {
+            Some(p) if p.is_dir() => p,
+            Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_else(|| self.workspace_root.clone()),
+            None => self.workspace_root.clone(),
+        };
+        self.explorer.context_resource = None;
+        if clip.cut {
+            if self.explorer_move_path(&clip.path, &dest_dir) {
+                self.explorer.clipboard = None;
+            }
+            return;
+        }
+        let Some(name) = clip.path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        if clip.path.is_dir() && dest_dir.starts_with(&clip.path) {
+            self.status_message = "Cannot copy a folder into itself.".into();
+            return;
+        }
+        let target = unique_copy_path(&dest_dir, &name);
+        match copy_recursive(&clip.path, &target) {
+            Ok(()) => {
+                self.lsp.did_change_watched_files(&[(target.clone(), 1)]);
+                self.explorer_reveal(&target);
+                self.refresh_git_state();
+                self.status_message = format!(
+                    "Copied to '{}'.",
+                    target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name)
+                );
+            }
+            Err(e) => {
+                self.status_message = format!("Could not paste '{name}': {e}");
+            }
+        }
+    }
+
+    /// Drag-and-drop move, confirmed first unless `explorer.confirmDragAndDrop` is off
+    /// (`FileDragAndDrop` in `explorerViewer.ts`).
+    fn explorer_drop_move(&mut self, src: PathBuf, dest_dir: PathBuf, cx: &mut Context<Self>) {
+        if !is_valid_move_target(&src, &dest_dir) {
+            return;
+        }
+        let window = self.files.window;
+        if !self.config.get_bool("explorer.confirmDragAndDrop").unwrap_or(true) || window.is_none() {
+            self.explorer_move_path(&src, &dest_dir);
+            return;
+        }
+        let Some(window) = window else { return };
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let message = format!("Are you sure you want to move '{}' into '{}'?", name(&src), name(&dest_dir));
+        let buttons = [PromptButton::ok("Move"), PromptButton::cancel("Cancel")];
+        cx.spawn(async move |this, cx| {
+            let Ok(answer) = cx.update_window(window, |_, window, cx| window.prompt(PromptLevel::Info, &message, None, &buttons, cx))
+            else {
+                return;
+            };
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |wb, cx| {
+                wb.explorer_move_path(&src, &dest_dir);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Moves `src` into `dest_dir` (used by Explorer Cut+Paste and Drag-and-Drop).
+    pub(crate) fn explorer_move_path(&mut self, src: &Path, dest_dir: &Path) -> bool {
+        if !is_valid_move_target(src, dest_dir) {
+            return false;
+        }
+        let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return false;
+        };
+        let target = dest_dir.join(&name);
+        if target.exists() {
+            self.status_message = format!("A file or folder '{name}' already exists in the destination.");
+            return false;
+        }
+        if let Err(e) = std::fs::rename(src, &target) {
+            self.status_message = format!("Could not move '{name}': {e}");
+            return false;
+        }
+        self.explorer_renamed(src, &target);
+        self.lsp.did_change_watched_files(&[(src.to_path_buf(), 3), (target.clone(), 1)]);
+        self.explorer_reveal(&target);
+        self.refresh_git_state();
+        self.status_message = format!("Moved '{name}'.");
+        true
     }
 
     /// Selects `path`, expanding the folders above it and scrolling it into view.
@@ -491,7 +703,52 @@ impl SabiWorkbench {
         let side_bg = self.c("sideBar.background", 0x181818);
         let side_fg = self.c("sideBar.foreground", 0xCCCCCC);
         let focus_border = self.c("focusBorder", 0x0078D4);
+        let err_fg = self.c("list.errorForeground", 0xF14C4C);
+        let warn_fg = self.c("list.warningForeground", 0xCCA700);
         let selection_bg = if focused { tc(0x04395E) } else { tc(0x37373D) };
+
+        // Precompute per-path Git status & LSP diagnostics (with ancestor folder propagation).
+        let mut git_file_status: std::collections::HashMap<PathBuf, sabicode_git::GitFileStatus> =
+            std::collections::HashMap::new();
+        let mut git_dir_status: std::collections::HashMap<PathBuf, sabicode_git::GitFileStatus> =
+            std::collections::HashMap::new();
+        for item in self
+            .git_state
+            .staged_changes
+            .iter()
+            .chain(self.git_state.working_tree_changes.iter())
+        {
+            git_file_status.insert(item.path.clone(), item.status);
+            let mut cur = item.path.parent();
+            while let Some(dir) = cur {
+                git_dir_status.entry(dir.to_path_buf()).or_insert(item.status);
+                if dir == self.workspace_root {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+        let mut diag_counts: std::collections::HashMap<PathBuf, (usize, usize)> = std::collections::HashMap::new();
+        let mut diag_dirs: std::collections::HashMap<PathBuf, (usize, usize)> = std::collections::HashMap::new();
+        for d in &self.lsp_engine.diagnostics {
+            let is_err = d.severity == sabicode_lsp::DiagnosticSeverity::Error;
+            let is_warn = d.severity == sabicode_lsp::DiagnosticSeverity::Warning;
+            if !is_err && !is_warn {
+                continue;
+            }
+            let e = diag_counts.entry(d.file_path.clone()).or_insert((0, 0));
+            if is_err { e.0 += 1; } else { e.1 += 1; }
+            let mut cur = d.file_path.parent();
+            while let Some(dir) = cur {
+                let de = diag_dirs.entry(dir.to_path_buf()).or_insert((0, 0));
+                if is_err { de.0 += 1; } else { de.1 += 1; }
+                if dir == self.workspace_root {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+
         rows[range.start.min(rows.len())..range.end.min(rows.len())]
             .iter()
             .map(|row| match *row {
@@ -504,7 +761,16 @@ impl SabiWorkbench {
                         return self.render_explorer_input(tree_row.depth, tree_row.is_dir, icon, cx);
                     }
                     let is_selected = highlighted.as_ref() == Some(&tree_row.path);
+                    let is_cut = self
+                        .explorer
+                        .clipboard
+                        .as_ref()
+                        .is_some_and(|c| c.cut && c.path == tree_row.path);
+                    let is_drop_target = self.explorer.drag_moved
+                        && self.explorer.drag_over.as_ref() == Some(&tree_row.path);
                     let path = tree_row.path.clone();
+                    let path_for_down = path.clone();
+                    let path_for_move = path.clone();
                     let path_for_menu = path.clone();
                     let is_dir = tree_row.is_dir;
                     let indent = 10.0 + tree_row.depth as f32 * 12.0;
@@ -514,37 +780,159 @@ impl SabiWorkbench {
                         let seti = self.seti_icons.icon_for_file(&tree_row.name, None);
                         seti_glyph(seti.glyph, seti.color, 18.0)
                     };
+                    let file_git = if is_dir { None } else { git_file_status.get(&path).copied() };
+                    let dir_git = if is_dir { git_dir_status.get(&path).copied() } else { None };
+                    let (errs, warns) = if is_dir {
+                        diag_dirs.get(&path).copied().unwrap_or((0, 0))
+                    } else {
+                        diag_counts.get(&path).copied().unwrap_or((0, 0))
+                    };
+                    let label_color = if is_cut {
+                        tc(0x6E6E6E)
+                    } else if is_selected && focused {
+                        tc(0xFFFFFF)
+                    } else if errs > 0 {
+                        err_fg
+                    } else if warns > 0 {
+                        warn_fg
+                    } else if let Some(st) = file_git.or(dir_git) {
+                        gpui::rgba(st.color().to_u32())
+                    } else {
+                        side_fg
+                    };
+                    let row_h = self.metrics.ui(ROW_PX);
+                    let row_font = self.metrics.ui(13.0);
                     div()
                         .id(("explorer-row", i))
-                        .h(px(ROW_PX))
+                        .h(px(row_h))
                         .w_full()
                         .pl(px(indent))
                         .pr(px(8.0))
-                        .bg(if is_selected { selection_bg } else { side_bg })
+                        .bg(if is_drop_target {
+                            tca(0x0078D433)
+                        } else if is_selected {
+                            selection_bg
+                        } else {
+                            side_bg
+                        })
                         .border_1()
-                        .border_color(if is_selected && focused { focus_border } else { gpui::rgba(0x00000000) })
-                        .text_color(if is_selected && focused { tc(0xFFFFFF) } else { side_fg })
-                        .when(!is_selected, |d| d.hover(|s| s.bg(tc(0x2A2D2E))))
+                        .border_color(if is_drop_target || (is_selected && focused) {
+                            focus_border
+                        } else {
+                            gpui::rgba(0x00000000)
+                        })
+                        .text_color(label_color)
+                        .when(!is_selected && !is_drop_target, |d| d.hover(|s| s.bg(tc(0x2A2D2E))))
                         .cursor_pointer()
                         .flex()
                         .flex_row()
                         .items_center()
+                        .justify_between()
                         .gap(px(6.0))
-                        .text_size(px(13.0))
+                        .text_size(px(row_font))
                         .whitespace_nowrap()
                         .overflow_hidden()
-                        .child(icon)
-                        .child(SharedString::from(tree_row.name.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .overflow_hidden()
+                                .child(icon)
+                                .child(SharedString::from(tree_row.name.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .flex_shrink_0()
+                                .children((errs > 0 || warns > 0).then(|| {
+                                    let col = if errs > 0 { err_fg } else { warn_fg };
+                                    let badge = if is_dir {
+                                        "●".to_string()
+                                    } else {
+                                        format!("{}", if errs > 0 { errs } else { warns })
+                                    };
+                                    div().text_size(px(10.0)).text_color(col).child(SharedString::from(badge))
+                                }))
+                                .children(file_git.map(|st| {
+                                    div()
+                                        .w(px(12.0))
+                                        .flex()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .text_color(gpui::rgba(st.color().to_u32()))
+                                        .child(st.status_letter())
+                                }))
+                                .children((is_dir && dir_git.is_some() && errs == 0 && warns == 0).then(|| {
+                                    let st = dir_git.unwrap();
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded(px(3.0))
+                                        .bg(gpui::rgba(st.color().to_u32()))
+                                })),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, _| {
+                                this.explorer.drag_source = Some(path_for_down.clone());
+                                this.explorer.drag_over = None;
+                                this.explorer.drag_moved = false;
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                return;
+                            }
+                            let Some(src) = this.explorer.drag_source.clone() else {
+                                return;
+                            };
+                            if src == path_for_move {
+                                return;
+                            }
+                            this.explorer.drag_moved = true;
+                            let dest_dir = if is_dir {
+                                path_for_move.clone()
+                            } else {
+                                path_for_move
+                                    .parent()
+                                    .map(Path::to_path_buf)
+                                    .unwrap_or_else(|| this.workspace_root.clone())
+                            };
+                            let next = is_valid_move_target(&src, &dest_dir).then_some(dest_dir);
+                            if this.explorer.drag_over != next {
+                                this.explorer.drag_over = next;
+                                cx.notify();
+                            }
+                        }))
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                                let was_drag = std::mem::take(&mut this.explorer.drag_moved);
+                                let drag_src = this.explorer.drag_source.take();
+                                let drag_dest = this.explorer.drag_over.take();
+                                if was_drag
+                                    && let (Some(src), Some(dest_dir)) = (drag_src, drag_dest)
+                                {
+                                    this.explorer_drop_move(src, dest_dir, cx);
+                                    cx.notify();
+                                    return;
+                                }
                                 this.explorer.selected = Some(path.clone());
                                 this.input_focus = InputFocus::Explorer;
                                 if is_dir {
                                     this.toggle_dir(&path);
                                 } else {
-                                    this.open_or_focus_file(&path);
-                                    // A double click (or a second click) moves the focus to the editor.
+                                    let preview = ev.click_count < 2
+                                        && this.config.get_bool("workbench.editor.enablePreview").unwrap_or(true);
+                                    this.open_or_focus_file_with_preview(&path, preview);
+                                    // A double click promotes the preview tab and moves focus to the editor.
                                     if ev.click_count >= 2 {
                                         this.input_focus = InputFocus::Editor;
                                     }
@@ -702,6 +1090,27 @@ mod tests {
             assert!(validate_name(&dir, "a?.txt", None).unwrap().contains("not valid"));
             assert!(validate_name(&dir, "TAKEN.txt", Some(&dir.join("taken.txt"))).is_none());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_copy_path_and_move_target_guards() {
+        let dir = std::env::temp_dir().join(format!("sabicode_explorer_copy_{}", std::process::id()));
+        let sub = dir.join("sub");
+        let nested = sub.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.join("main.rs"), "").unwrap();
+        let c1 = unique_copy_path(&dir, "main.rs");
+        assert_eq!(c1.file_name().unwrap().to_str().unwrap(), "main copy.rs");
+        std::fs::write(&c1, "").unwrap();
+        let c2 = unique_copy_path(&dir, "main.rs");
+        assert_eq!(c2.file_name().unwrap().to_str().unwrap(), "main copy 2.rs");
+
+        // Move validation: cannot move into self, descendant, or existing parent.
+        assert!(!is_valid_move_target(&sub, &sub));
+        assert!(!is_valid_move_target(&sub, &nested));
+        assert!(!is_valid_move_target(&sub, &dir));
+        assert!(is_valid_move_target(&dir.join("main.rs"), &sub));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

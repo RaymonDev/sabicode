@@ -66,11 +66,11 @@ impl SabiWorkbench {
         for c in tab.cursors.iter().filter(|c| !c.is_empty()) {
             let r = c.selection_range();
             let (start, end) = (rope.char_to_line(r.start), rope.char_to_line(r.end.min(rope.len_chars())));
-            let from = start.max(lines.first_line);
-            let to = end.min(lines.first_line + lines.lines.len().saturating_sub(1));
-            if from <= to {
-                let y = (from - lines.first_line) as f32 * row_px;
-                quads.push((gutter, y, width - gutter, (to - from + 1) as f32 * row_px, selection));
+            for (row_idx, ml) in lines.lines.iter().enumerate() {
+                if ml.doc_line >= start && ml.doc_line <= end {
+                    let y = row_idx as f32 * row_px;
+                    quads.push((gutter, y, width - gutter, row_px, selection));
+                }
             }
         }
         let added = self.theme_rgba(&["minimapGutter.addedBackground", "editorGutter.addedBackground"], 0x2EA043FF);
@@ -107,6 +107,7 @@ impl SabiWorkbench {
         let slider_height = (layout.slider_rows * row_px).max(row_px);
         let first_line = layout.first_line;
         let visible = tab.visible_line_count;
+        let row_doc_lines: Vec<usize> = lines.lines.iter().map(|l| l.doc_line).collect();
         div()
             .id(("minimap", group_idx))
             .group(group.clone())
@@ -145,9 +146,13 @@ impl SabiWorkbench {
                     let y = f32::from(ev.position.y) - oy;
                     this.focused_group = group_idx;
                     let Some(tab) = this.active_tab_mut() else { return };
-                    // Outside the slider: the clicked line comes to the middle of the editor first.
+                    // Outside the slider: the clicked row's logical line comes to the middle of the editor first.
                     if y < slider_top || y > slider_top + slider_height {
-                        let line = first_line + (y / row_px).max(0.0) as usize;
+                        let clicked_row = (y / row_px).max(0.0) as usize;
+                        let line = row_doc_lines
+                            .get(clicked_row)
+                            .copied()
+                            .unwrap_or(first_line + clicked_row);
                         tab.scroll_to_line(line.saturating_sub(visible / 2));
                     }
                     let rows_per_line = tab.minimap_layout(rows).ratio;

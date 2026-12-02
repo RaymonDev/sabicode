@@ -69,18 +69,24 @@ fresh, empty profiles for both.
 
 **Editor.** Rope-based buffer with multi-cursor editing (`Ctrl+D`, cursors above and below, `Alt+Click`,
 all occurrences), find and replace with regular expressions, case preservation and find in selection
-(`Ctrl+F`, `Ctrl+H`), auto-closing and surrounding brackets and quotes, bracket matching, indent guides,
-word moves, line operations, line and block comments, auto-indent, folding, Go to Line, Bracket and Change,
+(`Ctrl+F`, `Ctrl+H`), auto-closing and surrounding brackets and quotes, bracket matching and bracket pair
+colors, indent guides, Sticky Scroll, snippets with tab stops, column selection (`Shift+Alt+Drag`), word
+moves, line operations (sort, join, change case, trim), line and block comments, auto-indent, folding,
+Go to Line, Bracket and Change,
 Go Back and Go Forward, word wrap (`Alt+Z`), horizontal scrolling, the font size and zoom (`Ctrl+=`,
 `Ctrl+-`), split editor groups that share the file, breadcrumbs, quick diff in the gutter, a minimap colored
 like the code, and dead keys, AltGr and input methods. A diff editor, side by side or inline, compares with
 Git or with the file on disk and reverts or stages single changes. TextMate highlighting for every language
-VS Code ships a grammar for, plus semantic highlighting from language servers.
+VS Code ships a grammar for, plus semantic highlighting from language servers. The status bar changes the
+indentation, end of line, encoding and language of a file, and saving can format the file, trim trailing
+whitespace and add a final newline.
 
 **Files and windows.** New, open and save files and folders through the system dialogs, Open Recent
 (`Ctrl+R`), Auto Save, several windows, and unsaved editors kept when the window closes (Hot Exit). A file
 changed on disk under unsaved edits shows a notice with Overwrite, Compare and Revert.
-The Explorer creates, renames and deletes files and folders (to the system trash). Each folder reopens
+The Explorer creates, renames, deletes (to the system trash), copies, cuts, pastes and drags files and
+folders, and shows Git changes and problems on each row. Preview and pinned tabs, and tabs you can drag
+between groups. Each folder reopens
 with the editors it had, SabiCode starts in the folder you used last, and files opened from the file
 manager go to the window that is already open.
 
@@ -89,8 +95,8 @@ in the editor, the Explorer and the tabs, Explorer with Seti file icons, Quick O
 Palette (`Ctrl+Shift+P`), Go to Symbol in the editor and the workspace, workspace search and replace with
 include and exclude patterns, a resizable sidebar, panel and editor groups, the Problems and Output
 panels, the Outline, color theme picker, the Settings editor (`Ctrl+,`) with the settings of your
-extensions, VS Code's keybindings, `settings.json` and `keybindings.json`, and a notice when a newer build
-is out.
+extensions, the Keyboard Shortcuts editor (`Ctrl+K Ctrl+S`), VS Code's keybindings, `settings.json` and
+`keybindings.json`, notifications, and a notice when a newer build is out.
 
 **Language intelligence.** A native LSP client: completion, hover, signature help, go to definition,
 type definition, implementation and declaration, references, rename, code actions with the lightbulb,
@@ -104,9 +110,11 @@ Marketplace). Color themes, grammars, snippets, keybindings and setting defaults
 Extensions with code run in a Node.js extension host: commands, language features, tree views, status bar
 items, terminals, source control providers, webview panels and views, and custom editors.
 
-**Source control and terminal.** Git staging, commits and branch status from the Source Control view,
-with diff markers in the editor. An integrated terminal on real pseudo-terminals (ConPTY on Windows),
-with full VT100/xterm emulation, 256 and true colors, multiple sessions, and mouse selection and copy.
+**Source control and terminal.** Git staging, commits, amend, branches, stashes, pull, push, fetch and
+sync, blame and file history, with diff markers in the editor. An integrated terminal on real
+pseudo-terminals (ConPTY on Windows), with full VT100/xterm emulation, 256 and true colors, multiple
+sessions and shell profiles, mouse selection and copy, find in the scrollback, and links to URLs and to
+`file:line` locations (`Ctrl+Click`).
 
 **Debugging and tasks.** A Debug Adapter Protocol client driven by `launch.json`: breakpoints, variables,
 watch expressions, call stack, the debug toolbar and the Debug Console. Tasks from `tasks.json` and

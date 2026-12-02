@@ -1,7 +1,7 @@
 //! Native Filesystem Service (`src/vs/platform/files` & `src/vs/workbench/services/textfile`)
 //! with BOM/encoding detection (`encoding_rs`), atomic file save, and workspace tree scanning.
 
-use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -28,6 +28,7 @@ pub enum TextEncoding {
     Utf8Bom,
     Utf16Le,
     Utf16Be,
+    Windows1252,
 }
 
 impl TextEncoding {
@@ -37,7 +38,12 @@ impl TextEncoding {
             Self::Utf8Bom => "UTF-8 with BOM",
             Self::Utf16Le => "UTF-16 LE",
             Self::Utf16Be => "UTF-16 BE",
+            Self::Windows1252 => "Windows 1252",
         }
+    }
+
+    pub const fn all() -> &'static [Self] {
+        &[Self::Utf8, Self::Utf8Bom, Self::Utf16Le, Self::Utf16Be, Self::Windows1252]
     }
 }
 
@@ -78,6 +84,34 @@ pub fn read_text_file(path: impl AsRef<Path>) -> Result<DecodedTextFile, FsError
     })
 }
 
+/// Reads and decodes a text file using an explicitly chosen [`TextEncoding`] (`Reopen with Encoding`).
+pub fn read_text_file_with_encoding(
+    path: impl AsRef<Path>,
+    encoding: TextEncoding,
+) -> Result<DecodedTextFile, FsError> {
+    let path = path.as_ref();
+    let bytes = fs::read(path).map_err(|source| FsError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let text = match encoding {
+        TextEncoding::Utf8 | TextEncoding::Utf8Bom => {
+            let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            UTF_8.decode_without_bom_handling(payload).0.into_owned()
+        }
+        TextEncoding::Utf16Le => {
+            let payload = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(&bytes);
+            UTF_16LE.decode_without_bom_handling(payload).0.into_owned()
+        }
+        TextEncoding::Utf16Be => {
+            let payload = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(&bytes);
+            UTF_16BE.decode_without_bom_handling(payload).0.into_owned()
+        }
+        TextEncoding::Windows1252 => WINDOWS_1252.decode_without_bom_handling(&bytes).0.into_owned(),
+    };
+    Ok(DecodedTextFile { text, encoding })
+}
+
 /// Atomically writes text to disk via a sibling temporary file + rename so crashes never corrupt user files.
 pub fn write_text_file_atomic(
     path: impl AsRef<Path>,
@@ -110,6 +144,10 @@ pub fn write_text_file_atomic(
             for cu in text.encode_utf16() {
                 out_bytes.extend_from_slice(&cu.to_be_bytes());
             }
+        }
+        TextEncoding::Windows1252 => {
+            let (encoded, _, _) = WINDOWS_1252.encode(text);
+            out_bytes.extend_from_slice(&encoded);
         }
     }
 

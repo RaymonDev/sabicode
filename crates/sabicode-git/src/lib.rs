@@ -131,10 +131,48 @@ pub struct GitRepositoryState {
     pub is_git_repo: bool,
     pub branch_name: String,
     pub head_short_sha: String,
+    pub ahead: usize,
+    pub behind: usize,
+    pub has_upstream: bool,
     pub staged_changes: Vec<GitResourceItem>,
     pub working_tree_changes: Vec<GitResourceItem>,
     pub staged_expanded: bool,
     pub changes_expanded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitBranch {
+    pub name: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+    pub upstream: String,
+    pub commit_short: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitStashEntry {
+    pub reference: String,
+    pub message: String,
+}
+
+/// Blame annotation for one 0-based line of a file (`git blame --line-porcelain`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitBlameLine {
+    pub sha: String,
+    pub short_sha: String,
+    pub author: String,
+    pub timestamp: i64,
+    pub summary: String,
+}
+
+/// One commit in a file's history (`git log`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitLog {
+    pub sha: String,
+    pub short_sha: String,
+    pub author: String,
+    pub relative_date: String,
+    pub summary: String,
 }
 
 impl GitRepositoryState {
@@ -322,10 +360,22 @@ pub fn query_repository_state(workspace_root: &Path) -> GitRepositoryState {
         }
     }
 
+    let (behind, ahead, has_upstream) = git_output(workspace_root, &["rev-list", "--left-right", "--count", "@{u}...HEAD"])
+        .and_then(|raw| {
+            let mut parts = raw.split_whitespace();
+            let b = parts.next()?.parse::<usize>().ok()?;
+            let a = parts.next()?.parse::<usize>().ok()?;
+            Some((b, a, true))
+        })
+        .unwrap_or((0, 0, false));
+
     GitRepositoryState {
         is_git_repo: true,
         branch_name,
         head_short_sha: sha_short,
+        ahead,
+        behind,
+        has_upstream,
         staged_changes,
         working_tree_changes,
         staged_expanded: true,
@@ -395,6 +445,291 @@ pub fn git_show_head_file(workspace_root: &Path, file_path: &Path) -> Option<Str
 /// Retrieves the staged/index version of `file_path` (`git show :./<rel>`), used by the Diff Editor.
 pub fn git_show_index_file(workspace_root: &Path, file_path: &Path) -> Option<String> {
     git_show_ref_file(workspace_root, file_path, "")
+}
+
+/// Retrieves a file's contents at an arbitrary commit SHA or ref (`git show <git_ref>:<repo_rel>`).
+pub fn git_show_commit_file(workspace_root: &Path, repo_relative_path: &str, git_ref: &str) -> Option<String> {
+    let top = repo_toplevel(workspace_root).unwrap_or_else(|| workspace_root.to_path_buf());
+    let spec = format!("{git_ref}:{repo_relative_path}");
+    git_output(&top, &["show", &spec])
+}
+
+/// Lists all local and remote-tracking branches (`git branch -a`).
+pub fn git_list_branches(workspace_root: &Path) -> Vec<GitBranch> {
+    let Some(raw) = git_output(
+        workspace_root,
+        &[
+            "branch",
+            "-a",
+            "--format=%(HEAD)\t%(refname)\t%(refname:short)\t%(upstream:short)\t%(objectname:short)",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.split('\t');
+        let head = parts.next().unwrap_or("");
+        let full_ref = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("").trim();
+        let upstream = parts.next().unwrap_or("").trim().to_string();
+        let commit_short = parts.next().unwrap_or("").trim().to_string();
+        if name.is_empty() || name.ends_with("/HEAD") || full_ref.ends_with("/HEAD") {
+            continue;
+        }
+        out.push(GitBranch {
+            name: name.to_string(),
+            is_current: head.trim() == "*",
+            is_remote: full_ref.starts_with("refs/remotes/"),
+            upstream,
+            commit_short,
+        });
+    }
+    out.sort_by(|a, b| b.is_current.cmp(&a.is_current).then_with(|| a.is_remote.cmp(&b.is_remote)).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Switches to `branch` (tracking a remote branch when `is_remote` is true).
+pub fn git_checkout_branch(workspace_root: &Path, branch: &str, is_remote: bool) -> Result<String, String> {
+    let args: Vec<&str> = if is_remote {
+        vec!["checkout", "--track", branch]
+    } else {
+        vec!["checkout", branch]
+    };
+    run_git(workspace_root, &args)?;
+    Ok(format!("Switched to branch '{branch}'"))
+}
+
+/// Creates and switches to a new branch (`git checkout -b <branch>`).
+pub fn git_create_branch(workspace_root: &Path, branch: &str) -> Result<String, String> {
+    let name = branch.trim();
+    if name.is_empty() {
+        return Err("Branch name cannot be empty".into());
+    }
+    run_git(workspace_root, &["checkout", "-b", name])?;
+    Ok(format!("Created and switched to branch '{name}'"))
+}
+
+pub fn git_fetch(workspace_root: &Path) -> Result<String, String> {
+    run_git(workspace_root, &["fetch", "--prune"])?;
+    Ok("Fetched from remote".into())
+}
+
+pub fn git_pull(workspace_root: &Path) -> Result<String, String> {
+    let out = git_command()
+        .args(["pull"])
+        .current_dir(workspace_root)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        let summary = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("Pulled changes").trim().to_string();
+        Ok(if summary.is_empty() { "Pulled changes".into() } else { summary })
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn git_push(workspace_root: &Path) -> Result<String, String> {
+    let out = git_command()
+        .args(["push"])
+        .current_dir(workspace_root)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok("Pushed commits to remote".into())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn git_sync(workspace_root: &Path) -> Result<String, String> {
+    git_pull(workspace_root)?;
+    git_push(workspace_root)?;
+    Ok("Synchronized with remote".into())
+}
+
+/// Amends the previous commit (reusing its message when `message` is empty or `None`).
+pub fn git_commit_amend(workspace_root: &Path, message: Option<&str>) -> Result<String, String> {
+    let msg = message.map(str::trim).filter(|m| !m.is_empty());
+    let mut cmd = git_command();
+    cmd.current_dir(workspace_root).args(["commit", "--amend"]);
+    if let Some(m) = msg {
+        cmd.args(["-m", m]);
+    } else {
+        cmd.arg("--no-edit");
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("Amended commit")
+            .to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn git_stash_list(workspace_root: &Path) -> Vec<GitStashEntry> {
+    let Some(raw) = git_output(workspace_root, &["stash", "list", "--format=%gd\t%s"]) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| {
+            let (reference, message) = line.split_once('\t')?;
+            Some(GitStashEntry {
+                reference: reference.trim().to_string(),
+                message: message.trim().to_string(),
+            })
+        })
+        .collect()
+}
+
+pub fn git_stash_push(workspace_root: &Path, message: Option<&str>) -> Result<String, String> {
+    let mut args = vec!["stash", "push", "-u"];
+    if let Some(m) = message.map(str::trim).filter(|m| !m.is_empty()) {
+        args.push("-m");
+        args.push(m);
+    }
+    let out = git_command()
+        .args(&args)
+        .current_dir(workspace_root)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("Stashed changes").trim().to_string();
+        Ok(if s.is_empty() { "Stashed changes".into() } else { s })
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn git_stash_pop(workspace_root: &Path, stash_ref: Option<&str>) -> Result<String, String> {
+    let mut args = vec!["stash", "pop"];
+    if let Some(r) = stash_ref.filter(|r| !r.is_empty()) {
+        args.push(r);
+    }
+    run_git(workspace_root, &args)?;
+    Ok(match stash_ref {
+        Some(r) => format!("Applied and dropped {r}"),
+        None => "Popped latest stash".into(),
+    })
+}
+
+/// Runs `git blame --line-porcelain` on `file_path` and returns a `Vec<GitBlameLine>` indexed by 0-based line.
+pub fn git_blame_file(workspace_root: &Path, file_path: &Path) -> Vec<GitBlameLine> {
+    let Some(top) = repo_toplevel(workspace_root) else {
+        return Vec::new();
+    };
+    let Ok(rel) = file_path.strip_prefix(&top) else {
+        return Vec::new();
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let Some(raw) = git_output(&top, &["blame", "--line-porcelain", "--", &rel_str]) else {
+        return Vec::new();
+    };
+    parse_blame_porcelain(&raw)
+}
+
+/// Parses `git blame --line-porcelain` output into one [`GitBlameLine`] per line.
+pub fn parse_blame_porcelain(raw: &str) -> Vec<GitBlameLine> {
+    let mut out = Vec::new();
+    let mut sha = String::new();
+    let mut author = String::new();
+    let mut timestamp = 0i64;
+    let mut summary = String::new();
+    for line in raw.lines() {
+        if line.starts_with('\t') {
+            if !sha.is_empty() {
+                let short_sha = sha.chars().take(7).collect();
+                out.push(GitBlameLine {
+                    sha: std::mem::take(&mut sha),
+                    short_sha,
+                    author: std::mem::take(&mut author),
+                    timestamp,
+                    summary: std::mem::take(&mut summary),
+                });
+                timestamp = 0;
+            }
+            continue;
+        }
+        if sha.is_empty() {
+            if let Some(hash) = line.split_whitespace().next()
+                && hash.len() >= 40
+                && hash.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                sha = hash.to_string();
+            }
+        } else if let Some(rest) = line.strip_prefix("author ") {
+            author = rest.to_string();
+        } else if let Some(rest) = line.strip_prefix("author-time ") {
+            timestamp = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("summary ") {
+            summary = rest.to_string();
+        }
+    }
+    out
+}
+
+/// Formats a Unix epoch timestamp into a concise human-readable relative time (e.g. `"3 days ago"`).
+pub fn format_relative_time(unix_secs: i64) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    if unix_secs <= 0 {
+        return "Uncommitted".into();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(unix_secs);
+    let diff = (now - unix_secs).max(0);
+    if diff < 60 {
+        "just now".into()
+    } else if diff < 3_600 {
+        let m = diff / 60;
+        if m == 1 { "1 minute ago".into() } else { format!("{m} minutes ago") }
+    } else if diff < 86_400 {
+        let h = diff / 3_600;
+        if h == 1 { "1 hour ago".into() } else { format!("{h} hours ago") }
+    } else if diff < 30 * 86_400 {
+        let d = diff / 86_400;
+        if d == 1 { "yesterday".into() } else { format!("{d} days ago") }
+    } else if diff < 365 * 86_400 {
+        let mo = diff / (30 * 86_400);
+        if mo == 1 { "1 month ago".into() } else { format!("{mo} months ago") }
+    } else {
+        let y = diff / (365 * 86_400);
+        if y == 1 { "1 year ago".into() } else { format!("{y} years ago") }
+    }
+}
+
+/// Lists recent commits touching `file_path` (`git log -n <limit> --follow`).
+pub fn git_file_history(workspace_root: &Path, file_path: &Path, limit: usize) -> Vec<GitCommitLog> {
+    let Some(top) = repo_toplevel(workspace_root) else {
+        return Vec::new();
+    };
+    let Ok(rel) = file_path.strip_prefix(&top) else {
+        return Vec::new();
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let limit_arg = format!("-n{}", limit.max(1));
+    let Some(raw) = git_output(
+        &top,
+        &["log", &limit_arg, "--format=%H\t%h\t%an\t%ar\t%s", "--", &rel_str],
+    ) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(5, '\t');
+            Some(GitCommitLog {
+                sha: parts.next()?.to_string(),
+                short_sha: parts.next()?.to_string(),
+                author: parts.next()?.to_string(),
+                relative_date: parts.next()?.to_string(),
+                summary: parts.next()?.to_string(),
+            })
+        })
+        .collect()
 }
 
 fn git_show_ref_file(workspace_root: &Path, file_path: &Path, git_ref: &str) -> Option<String> {
@@ -594,5 +929,47 @@ mod tests {
         assert!(is_merge_conflict('A', 'A'));
         assert!(!is_merge_conflict('M', 'M'));
         assert_eq!(top_pathspec("a b/[x].rs"), ":(top,literal)a b/[x].rs");
+    }
+
+    #[test]
+    fn test_branches_stash_amend_blame_and_history() {
+        let repo = std::env::temp_dir().join(format!("sabicode_git_workflow_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo);
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| run_git(&repo, args).unwrap();
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "user.name", "SabiDev"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        fs::write(repo.join("a.rs"), "fn main() {}\n").unwrap();
+        git_stage_all(&repo).unwrap();
+        git_commit(&repo, "initial").unwrap();
+
+        // Amend commit message
+        git_commit_amend(&repo, Some("initial amended")).unwrap();
+        let hist = git_file_history(&repo, &repo.join("a.rs"), 10);
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].summary, "initial amended");
+
+        // Blame line 0
+        let blame = git_blame_file(&repo, &repo.join("a.rs"));
+        assert_eq!(blame.len(), 1);
+        assert_eq!(blame[0].author, "SabiDev");
+        assert_eq!(blame[0].summary, "initial amended");
+
+        // Create and switch branch
+        git_create_branch(&repo, "feature/test").unwrap();
+        let branches = git_list_branches(&repo);
+        assert!(branches.iter().any(|b| b.name == "feature/test" && b.is_current));
+
+        // Stash push & pop
+        fs::write(repo.join("a.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        git_stash_push(&repo, Some("wip")).unwrap();
+        assert_eq!(git_stash_list(&repo).len(), 1);
+        assert_eq!(fs::read_to_string(repo.join("a.rs")).unwrap().trim(), "fn main() {}");
+        git_stash_pop(&repo, Some("stash@{0}")).unwrap();
+        assert!(fs::read_to_string(repo.join("a.rs")).unwrap().contains("println!"));
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }

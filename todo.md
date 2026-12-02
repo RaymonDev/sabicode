@@ -19,9 +19,12 @@ What SabiCode still needs before it can replace VS Code for everyday work. Check
 
 ## Later
 
-- [ ] **Whole-window zoom**: Zoom In / Zoom Out scale the editor and the terminal. GPUI draws a window at its display's scale, so the rest of the workbench keeps its size.
-- [ ] **Word wrap**: Home / End move to the start / end of the line, not of the row; the minimap shows lines, not rows.
-- [ ] **Bracket matching** counts brackets inside strings and comments.
-- [ ] **Closing brackets**: after moving the caret with Left / Right inside an auto-closed pair, typing the closing character inserts another one (VS Code overtypes it while the caret stays inside the pair).
+- [x] **Whole-window zoom**: Zoom In / Zoom Out scale the editor, terminal, and primary workbench UI chrome (`TextMetrics::ui`).
+- [x] **Word wrap**: Home / End stop at the start / end of the current visual wrapped row before jumping to the logical line; the minimap renders wrapped rows.
+- [x] **Bracket matching** ignores brackets inside strings, comments, and regex scopes (via TextMate scopes).
+- [x] **Closing brackets**: moving the caret with Left / Right inside an auto-closed pair preserves closing-bracket overtype while the caret stays inside the pair.
 - [ ] **Diff editor**: a staged (read-only) diff cannot be split; splitting a working-tree diff opens the file in a plain editor.
-- [ ] **Input methods**: the candidate window ignores wrapped rows and folded lines when placing itself at the caret.
+- [ ] **Bracket pair colors**: port VS Code's bracket pair AST (`bracketPairsTextModelPart`), so colors follow the TextMate tokens instead of a small lexer.
+- [ ] **Keyboard Shortcuts editor**: keep the comments of `keybindings.json` when it writes to it (VS Code edits the JSON text in place).
+- [ ] **Explorer**: cache the Git and problem decorations instead of rebuilding them every frame (matters with thousands of changes or diagnostics).
+- [x] **Input methods**: the candidate window accounts for wrapped rows and folded lines when placing itself at the caret (`EditorTab::visible_row_offset_of`).

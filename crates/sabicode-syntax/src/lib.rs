@@ -54,6 +54,13 @@ pub struct LanguageInfo {
     /// Characters after the caret that allow auto-closing (`autoCloseBefore`).
     #[serde(default)]
     pub auto_close_before: Option<String>,
+    /// `folding.offSide` from `language-configuration.json`: blank lines at the end of a block belong to
+    /// the next block (Python, YAML).
+    #[serde(default)]
+    pub folding_off_side: bool,
+    /// `folding.markers` `(start, end)` regexes from `language-configuration.json` (`#region` markers).
+    #[serde(default)]
+    pub folding_markers: Option<(String, String)>,
 }
 
 impl LanguageInfo {
@@ -181,6 +188,21 @@ struct LanguageConfiguration {
     surrounding_pairs: Option<Vec<serde_json::Value>>,
     #[serde(rename = "autoCloseBefore", default)]
     auto_close_before: Option<String>,
+    #[serde(default)]
+    folding: Option<FoldingConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FoldingConfig {
+    #[serde(rename = "offSide", default)]
+    off_side: bool,
+    markers: Option<FoldingMarkersConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FoldingMarkersConfig {
+    start: String,
+    end: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +222,8 @@ struct ParsedLangConfig {
     auto_closing_pairs: Option<Vec<AutoClosingPair>>,
     surrounding_pairs: Option<Vec<(String, String)>>,
     auto_close_before: Option<String>,
+    folding_off_side: bool,
+    folding_markers: Option<(String, String)>,
 }
 
 /// One extension's `contributes.grammars` (with the resolved path and whether it exists) and
@@ -311,6 +335,8 @@ fn read_lang_config(config_path: &Path) -> Option<ParsedLangConfig> {
         auto_closing_pairs,
         surrounding_pairs,
         auto_close_before: cfg.auto_close_before,
+        folding_off_side: cfg.folding.as_ref().is_some_and(|f| f.off_side),
+        folding_markers: cfg.folding.and_then(|f| f.markers).map(|m| (m.start, m.end)),
     })
 }
 
@@ -417,6 +443,8 @@ impl SyntaxRegistry {
                 auto_closing_pairs,
                 surrounding_pairs: LanguageInfo::default_surrounding_pairs(),
                 auto_close_before: None,
+                folding_off_side: false,
+                folding_markers: None,
             };
             for ext in exts {
                 self.by_ext.insert((*ext).to_owned(), info.clone());
@@ -528,6 +556,8 @@ impl SyntaxRegistry {
                         auto_closing_pairs,
                         surrounding_pairs,
                         auto_close_before: cfg.auto_close_before,
+                        folding_off_side: cfg.folding_off_side,
+                        folding_markers: cfg.folding_markers,
                     };
                     self.by_id.insert(id, info);
                 }
@@ -579,6 +609,8 @@ impl SyntaxRegistry {
             auto_closing_pairs: LanguageInfo::default_auto_closing_pairs(),
             surrounding_pairs: LanguageInfo::default_surrounding_pairs(),
             auto_close_before: None,
+            folding_off_side: false,
+            folding_markers: None,
         })
     }
 }
@@ -765,33 +797,159 @@ pub fn highlight_line(line: &str, lang_id: &str, theme: &VsCodeTheme) -> Vec<Hig
     spans
 }
 
-/// Computes brace-based `{ ... }` foldable line regions across a slice of lines.
-pub fn compute_fold_regions(lines: &[String]) -> Vec<FoldRegion> {
-    let mut stack: Vec<usize> = Vec::new();
-    let mut regions = Vec::new();
+/// VS Code's `foldingRangesLimit` default (`editor.foldingMaximumRegions`).
+const FOLDING_RANGES_LIMIT: usize = 5000;
 
-    for (line_idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        for ch in trimmed.chars() {
-            if ch == '{' {
-                stack.push(line_idx);
-            } else if ch == '}' {
-                if let Some(start_line) = stack.pop() {
-                    if line_idx > start_line {
-                        regions.push(FoldRegion {
-                            start_line,
-                            end_line: line_idx,
-                        });
-                    }
-                }
-            }
+/// `computeIndentLevel` (`model/utils.ts`): visual indent of `line`, `None` when it is only whitespace.
+fn compute_indent_level(line: &str, tab_size: usize) -> Option<usize> {
+    let mut indent = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => indent += 1,
+            '\t' => indent = indent - indent % tab_size + tab_size,
+            '\r' | '\n' => return None,
+            _ => return Some(indent),
         }
     }
-    regions.sort_by_key(|r| r.start_line);
-    regions
+    None
+}
+
+/// Compiled `folding.markers` `(start, end)` regexes.
+type CompiledMarkers = Arc<(fancy_regex::Regex, fancy_regex::Regex)>;
+type MarkerCache = std::sync::Mutex<HashMap<(String, String), Option<CompiledMarkers>>>;
+
+/// Compiled `folding.markers` regexes, shared by every document of a language.
+fn compiled_markers(markers: &(String, String)) -> Option<CompiledMarkers> {
+    static CACHE: std::sync::OnceLock<MarkerCache> = std::sync::OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(markers.clone())
+        .or_insert_with(|| {
+            let start = fancy_regex::Regex::new(&markers.0).ok()?;
+            let end = fancy_regex::Regex::new(&markers.1).ok()?;
+            Some(Arc::new((start, end)))
+        })
+        .clone()
+}
+
+/// Fold regions when no folding range provider is active: a port of `computeRanges` in VS Code's
+/// `indentRangeProvider.ts`. Lines are scanned bottom-up; a block is the lines indented deeper than its
+/// first line, and `folding.markers` (`#region` / `#endregion`) add explicit regions. `line_at(i)` returns
+/// the 0-based line `i`.
+pub fn compute_fold_regions<'a>(
+    line_count: usize,
+    line_at: impl Fn(usize) -> std::borrow::Cow<'a, str>,
+    tab_size: usize,
+    off_side: bool,
+    markers: Option<&(String, String)>,
+) -> Vec<FoldRegion> {
+    struct PreviousRegion {
+        /// Indent, `-1` for the sentinel and `-2` for an end marker.
+        indent: isize,
+        /// 1-based line just below the block.
+        end_above: usize,
+        /// 1-based start line.
+        line: usize,
+    }
+    let tab_size = tab_size.max(1);
+    let markers = markers.and_then(compiled_markers);
+    // `(start, end, indent)` in bottom-up order, both lines 1-based (`RangesCollector`).
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut previous_regions = vec![PreviousRegion { indent: -1, end_above: line_count + 1, line: line_count + 1 }];
+
+    for line in (1..=line_count).rev() {
+        let content = line_at(line - 1);
+        let Some(indent) = compute_indent_level(&content, tab_size) else {
+            if off_side {
+                // For off-side languages, empty lines are associated with the previous block.
+                previous_regions.last_mut().expect("sentinel").end_above = line;
+            }
+            continue;
+        };
+        let (mut is_start, mut is_end) = (false, false);
+        if let Some(m) = &markers {
+            is_start = m.0.is_match(content.as_ref()).unwrap_or(false);
+            is_end = !is_start && m.1.is_match(content.as_ref()).unwrap_or(false);
+        }
+        if is_start {
+            // Discard all regions until the end marker.
+            if let Some(i) = (1..previous_regions.len()).rev().find(|&i| previous_regions[i].indent == -2) {
+                previous_regions.truncate(i + 1);
+                let previous = &mut previous_regions[i];
+                // New folding range from the markers, including the end line.
+                ranges.push((line, previous.line, indent));
+                previous.line = line;
+                previous.indent = indent as isize;
+                previous.end_above = line;
+                continue;
+            }
+            // No end marker found: treat the line as a regular line.
+        } else if is_end {
+            previous_regions.push(PreviousRegion { indent: -2, end_above: line, line });
+            continue;
+        }
+        let ind = indent as isize;
+        if previous_regions.last().expect("sentinel").indent > ind {
+            // Discard all regions with a larger indent.
+            while previous_regions.last().expect("sentinel").indent > ind {
+                previous_regions.pop();
+            }
+            let end_line = previous_regions.last().expect("sentinel").end_above - 1;
+            if end_line > line {
+                ranges.push((line, end_line, indent));
+            }
+        }
+        let previous = previous_regions.last_mut().expect("sentinel");
+        if previous.indent == ind {
+            previous.end_above = line;
+        } else {
+            // A new region with a bigger indent.
+            previous_regions.push(PreviousRegion { indent: ind, end_above: line, line });
+        }
+    }
+
+    // `toIndentRanges`: over the limit, keep the least indented regions.
+    let max_indent = if ranges.len() > FOLDING_RANGES_LIMIT {
+        let mut occurrences: Vec<usize> = Vec::new();
+        for &(_, _, indent) in &ranges {
+            if indent < 1000 {
+                if occurrences.len() <= indent {
+                    occurrences.resize(indent + 1, 0);
+                }
+                occurrences[indent] += 1;
+            }
+        }
+        let mut entries = 0usize;
+        let mut max_indent = occurrences.len();
+        for (i, &n) in occurrences.iter().enumerate() {
+            if n > 0 {
+                if n + entries > FOLDING_RANGES_LIMIT {
+                    max_indent = i;
+                    break;
+                }
+                entries += n;
+            }
+        }
+        Some((max_indent, entries))
+    } else {
+        None
+    };
+    let mut entries = max_indent.map_or(0, |m| m.1);
+    ranges
+        .into_iter()
+        .rev()
+        .filter(|&(_, _, indent)| match max_indent {
+            None => true,
+            Some((max, _)) => {
+                indent < max
+                    || (indent == max && {
+                        entries += 1;
+                        entries <= FOLDING_RANGES_LIMIT
+                    })
+            }
+        })
+        .map(|(start, end, _)| FoldRegion { start_line: start - 1, end_line: end - 1 })
+        .collect()
 }
 
 #[cfg(test)]
@@ -826,6 +984,27 @@ mod tests {
         assert!(spans.iter().any(|s| s.text == "pub" && s.scope == "storage.type"));
         assert!(spans.iter().any(|s| s.text == "main" && s.scope == "entity.name.function"));
         assert!(spans.iter().any(|s| s.scope == "comment.line"));
+    }
+
+    #[test]
+    fn fold_regions_follow_vscode_indent_ranges() {
+        let folds = |src: &str, off_side: bool, markers: Option<&(String, String)>| {
+            let lines: Vec<&str> = src.lines().collect();
+            compute_fold_regions(lines.len(), |i| std::borrow::Cow::Borrowed(lines[i]), 4, off_side, markers)
+                .into_iter()
+                .map(|r| (r.start_line, r.end_line))
+                .collect::<Vec<_>>()
+        };
+        // Python (off-side): the trailing blank line belongs to the next block.
+        let py = "def outer():\n    if True:\n        x = 1\n        y = 2\n    return x\n\nprint(outer())";
+        assert_eq!(folds(py, true, None), vec![(0, 4), (1, 3)]);
+        // Braces: the closing `}` stays visible, as in VS Code.
+        let rs = "fn a() {\n    let x = 1;\n\n    x\n}\nfn b() {}";
+        assert_eq!(folds(rs, false, None), vec![(0, 3)]);
+        // `folding.markers` from the Rust language configuration.
+        let markers = ("^\\s*//\\s*#?region\\b".to_string(), "^\\s*//\\s*#?endregion\\b".to_string());
+        let region = "// #region helpers\nfn a() {\n    1\n}\n// #endregion\nfn b() {}";
+        assert_eq!(folds(region, false, Some(&markers)), vec![(0, 4), (1, 2)]);
     }
 }
 

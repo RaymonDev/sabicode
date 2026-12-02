@@ -77,15 +77,20 @@ impl SabiWorkbench {
     }
 
     pub fn extra_doc_response(&mut self, feature: DocFeature, path: PathBuf, version: u64, generation: u64, source: Source, result: Value) {
-        let Some(tab) = self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).find(|t| t.file_path.as_deref() == Some(path.as_path())) else { return };
         match feature {
             DocFeature::Folding => {
                 let ranges = lf::parse_folding_ranges(&result);
                 if !ranges.is_empty() {
-                    tab.set_provider_folds(version, ranges);
+                    // Apply LSP folding ranges to every open view of this file (including split panes).
+                    for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+                        if tab.file_path.as_deref() == Some(path.as_path()) {
+                            tab.set_provider_folds(version, ranges.clone());
+                        }
+                    }
                 }
             }
             DocFeature::Semantic => {
+                let Some(tab) = self.tabs.iter().chain(self.split_tabs.iter()).find(|t| t.file_path.as_deref() == Some(path.as_path())) else { return };
                 let lang = tab.language.id.clone();
                 let line_count = tab.buffer.rope().len_lines();
                 let legend = match &source {

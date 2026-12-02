@@ -20,6 +20,8 @@ pub(crate) enum DragMode {
     Char,
     Word,
     Line,
+    /// `Shift+Alt+Drag` column/box selection anchored at `(line, visual_col)`.
+    Column { anchor_line: usize, anchor_vcol: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +119,7 @@ impl SabiWorkbench {
                 return f32::from(b.origin.x) + self.metrics.gutter_width;
             }
         }
-        let mut left = 1.0 + vscode_layout::ACTIVITY_BAR_WIDTH_PX;
+        let mut left = 1.0 + self.metrics.ui(vscode_layout::ACTIVITY_BAR_WIDTH_PX);
         if self.sidebar_visible {
             left += self.sidebar_width + 1.0;
         }
@@ -138,7 +140,7 @@ impl SabiWorkbench {
                 return (w - self.metrics.gutter_width - right_chrome).max(self.metrics.char_width * 10.0);
             }
         }
-        let mut area = self.viewport_width - 2.0 - vscode_layout::ACTIVITY_BAR_WIDTH_PX;
+        let mut area = self.viewport_width - 2.0 - self.metrics.ui(vscode_layout::ACTIVITY_BAR_WIDTH_PX);
         if self.sidebar_visible {
             area -= self.sidebar_width + 1.0;
         }
@@ -234,8 +236,21 @@ impl SabiWorkbench {
             return;
         }
 
+        let left_x = self.editor_code_left(group_idx, window);
+        let cw = self.metrics.char_width;
         let Some(tab) = self.active_tab_mut() else { return };
         tab.break_undo_group();
+        if ev.modifiers.shift && ev.modifiers.alt && clicks == 1 {
+            // `Shift+Alt+Drag`: column/box multi-cursor selection.
+            let vcol = ((f32::from(ev.position.x) - left_x + tab.scroll_left.get()) / cw).round().max(0.0) as usize;
+            tab.set_column_selection(line_idx.0, vcol, line_idx.0, vcol);
+            self.editor_drag = Some(EditorDrag {
+                group: group_idx,
+                mode: DragMode::Column { anchor_line: line_idx.0, anchor_vcol: vcol },
+                anchor_range: pos..pos,
+            });
+            return;
+        }
         if clicks >= 3 {
             // Triple click: select whole line and arm line-by-line drag.
             let r = Self::line_range_at(tab, pos);
@@ -312,12 +327,21 @@ impl SabiWorkbench {
             }
             return false;
         }
+        if let DragMode::Column { anchor_line, anchor_vcol } = drag.mode {
+            let left_x = self.editor_code_left(group_idx, window);
+            let cw = self.metrics.char_width;
+            let Some(tab) = self.active_tab_mut() else { return false };
+            let vcol = ((f32::from(ev.position.x) - left_x + tab.scroll_left.get()) / cw).round().max(0.0) as usize;
+            tab.set_column_selection(anchor_line, anchor_vcol, line_idx.0, vcol);
+            return true;
+        }
         let Some(pos) = self.editor_hit_test(group_idx, line_idx, f32::from(ev.position.x), window) else {
             return false;
         };
         let Some(tab) = self.active_tab_mut() else { return false };
         let new_cursor = match drag.mode {
             DragMode::Char => Cursor { anchor: drag.anchor_range.start, head: pos },
+            DragMode::Column { .. } => unreachable!(),
             DragMode::Word => {
                 let target = tab.double_click_range_at(pos);
                 if target.start < drag.anchor_range.start {

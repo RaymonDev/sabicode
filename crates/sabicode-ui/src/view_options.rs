@@ -28,7 +28,7 @@ const LINE_HEIGHT_RATIO: f32 = 22.0 / 14.0;
 const TERMINAL_FONT_SIZE: f32 = 13.0;
 const TERMINAL_ROW_HEIGHT: f32 = 17.0;
 
-/// Sizes of the editor and terminal text in this frame.
+/// Sizes of the editor, terminal, and workbench chrome in this frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct TextMetrics {
     pub font_size: f32,
@@ -40,6 +40,8 @@ pub(crate) struct TextMetrics {
     pub terminal_font_size: f32,
     pub terminal_row_height: f32,
     pub terminal_cell_width: f32,
+    /// Whole-window UI zoom factor (`1.2 ^ window.zoomLevel`).
+    pub window_scale: f32,
 }
 
 impl Default for TextMetrics {
@@ -49,6 +51,11 @@ impl Default for TextMetrics {
 }
 
 impl TextMetrics {
+    /// Scales a workbench UI dimension or font size by the active window zoom factor.
+    pub fn ui(&self, base_px: f32) -> f32 {
+        (base_px * self.window_scale).round().max(1.0)
+    }
+
     /// Metrics for `editor.fontSize` / `editor.lineHeight`, the editor font zoom level and the window zoom
     /// level, with the monospace font's advance width per pixel of font size.
     fn compute(font_size: f32, line_height: f32, editor_zoom: i32, window_zoom: f32, advance_em: f32) -> Self {
@@ -77,6 +84,7 @@ impl TextMetrics {
             terminal_font_size,
             terminal_row_height: (TERMINAL_ROW_HEIGHT * window_scale).round(),
             terminal_cell_width: terminal_font_size * advance_em,
+            window_scale,
         }
     }
 }
@@ -191,6 +199,7 @@ mod tests {
         assert_eq!(m.line_height, 30.0);
         let m = TextMetrics::compute(14.0, 30.0, 0, 1.0, 0.6);
         assert!((m.font_size - 16.8).abs() < 1e-4 && (m.line_height - 36.0).abs() < 1e-4);
+        assert!((m.window_scale - 1.2).abs() < 1e-4 && m.ui(22.0) == 26.0);
         let m = TextMetrics::compute(14.0, 0.0, 2, 0.0, 0.6);
         assert!((m.font_size - 16.8).abs() < 1e-4);
         assert_eq!(TextMetrics::compute(2.0, 0.0, 0, 0.0, 0.6).font_size, 6.0);

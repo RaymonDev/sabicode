@@ -271,6 +271,7 @@ impl SabiWorkbench {
                     documentation: if s.description.is_empty() { s.body.clone() } else { s.description.clone() },
                     insert_text,
                     caret_offset,
+                    snippet_source: Some(body),
                     sort_text: Some(format!("~{}", s.prefix)),
                     ..Default::default()
                 }

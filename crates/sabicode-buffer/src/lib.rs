@@ -64,6 +64,8 @@ struct UndoEntry {
     /// `(anchor, head)` char offsets of all cursors before and after the transaction.
     cursors_before: Vec<(usize, usize)>,
     cursors_after: Vec<(usize, usize)>,
+    /// `(before, after)` when the transaction changed the buffer's end of line (Change End of Line Sequence).
+    eol_change: Option<(LineEnding, LineEnding)>,
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +190,80 @@ impl TextBuffer {
 
     pub fn line_ending(&self) -> LineEnding {
         self.inner.read().line_ending
+    }
+
+    /// Converts all line breaks in the buffer to `eol` as a single undoable edit and updates `line_ending`.
+    pub fn set_line_ending(&mut self, eol: LineEnding) -> bool {
+        self.set_line_ending_with_cursors(eol, &[]).0
+    }
+
+    /// [`Self::set_line_ending`] that keeps `(anchor, head)` cursors on the same line and column, returns
+    /// them mapped to the new text, and records them so undo and redo restore them too.
+    pub fn set_line_ending_with_cursors(&mut self, eol: LineEnding, cursors: &[(usize, usize)]) -> (bool, Vec<(usize, usize)>) {
+        let line_cols: Vec<((usize, usize), (usize, usize))> = {
+            let inner = self.inner.read();
+            let at = |c: usize| {
+                let c = c.min(inner.rope.len_chars());
+                let line = inner.rope.char_to_line(c);
+                (line, c - inner.rope.line_to_char(line))
+            };
+            cursors.iter().map(|&(a, h)| (at(a), at(h))).collect()
+        };
+        let edits = {
+            let inner = self.inner.read();
+            let mut edits = Vec::new();
+            let target = eol.as_str();
+            let mut char_idx = 0usize;
+            for line in inner.rope.lines() {
+                let len = line.len_chars();
+                if len >= 2 && line.char(len - 2) == '\r' && line.char(len - 1) == '\n' {
+                    if target != "\r\n" {
+                        edits.push(TextEdit {
+                            range: (char_idx + len - 2)..(char_idx + len),
+                            new_text: target.to_string(),
+                        });
+                    }
+                } else if len >= 1 && line.char(len - 1) == '\n' {
+                    if target != "\n" {
+                        edits.push(TextEdit {
+                            range: (char_idx + len - 1)..(char_idx + len),
+                            new_text: target.to_string(),
+                        });
+                    }
+                } else if len >= 1 && line.char(len - 1) == '\r' {
+                    edits.push(TextEdit {
+                        range: (char_idx + len - 1)..(char_idx + len),
+                        new_text: target.to_string(),
+                    });
+                }
+                char_idx += len;
+            }
+            edits
+        };
+        let prev = {
+            let mut inner = self.inner.write();
+            std::mem::replace(&mut inner.line_ending, eol)
+        };
+        if edits.is_empty() {
+            return (prev != eol, cursors.to_vec());
+        }
+        self.apply_edits(edits);
+        let mut inner = self.inner.write();
+        let back = |(line, col): (usize, usize)| {
+            let line = line.min(inner.rope.len_lines().saturating_sub(1));
+            let text_len = inner.rope.line(line).chars().take_while(|c| *c != '\r' && *c != '\n').count();
+            inner.rope.line_to_char(line) + col.min(text_len)
+        };
+        let mapped: Vec<(usize, usize)> = line_cols.into_iter().map(|(a, h)| (back(a), back(h))).collect();
+        // Undo and redo restore the end of line too, so Enter keeps inserting the document's line break.
+        if let Some(entry) = inner.undo_stack.last_mut() {
+            entry.eol_change = Some((prev, eol));
+            if !cursors.is_empty() {
+                entry.cursors_before = cursors.to_vec();
+                entry.cursors_after = mapped.clone();
+            }
+        }
+        (true, mapped)
     }
 
     /// Strictly increasing on every content change (including undo/redo).
@@ -337,6 +413,7 @@ impl TextBuffer {
                 alt_version_after: alt_after,
                 cursors_before,
                 cursors_after,
+                eol_change: None,
             });
         }
         inner.redo_stack.clear();
@@ -374,6 +451,9 @@ impl TextBuffer {
         };
         inner.version += 1;
         inner.alt_version = entry.alt_version_before;
+        if let Some((before, _)) = entry.eol_change {
+            inner.line_ending = before;
+        }
         let first = entry.inverse_edits.first().map_or(0, |e| e.range.start);
         inner.record_change(first);
         inner.redo_stack.push(entry);
@@ -404,6 +484,9 @@ impl TextBuffer {
         };
         inner.version += 1;
         inner.alt_version = entry.alt_version_after;
+        if let Some((_, after)) = entry.eol_change {
+            inner.line_ending = after;
+        }
         let first = entry.forward_edits.last().map_or(0, |e| e.range.start);
         inner.record_change(first);
         inner.undo_stack.push(entry);
@@ -514,5 +597,28 @@ mod tests {
         assert_eq!(buf.text(), "aa bb cc");
         buf.redo();
         assert_eq!(buf.text(), "x yyyy ");
+    }
+
+    #[test]
+    fn test_set_line_ending_converts_and_undoes_cleanly() {
+        let mut buf = TextBuffer::from_text("a\nb\nc\n");
+        assert_eq!(buf.line_ending(), LineEnding::Lf);
+        assert!(buf.set_line_ending(LineEnding::CrLf));
+        assert_eq!(buf.line_ending(), LineEnding::CrLf);
+        assert_eq!(buf.text(), "a\r\nb\r\nc\r\n");
+        assert!(buf.undo().is_some());
+        // The caret on "c" (char 4 in LF) stays on "c" (char 6 in CRLF), and undo puts it back.
+        let (_, mapped) = buf.set_line_ending_with_cursors(LineEnding::CrLf, &[(4, 4)]);
+        assert_eq!(mapped, vec![(6, 6)]);
+        assert_eq!(buf.undo_with_cursors(), Some(vec![(4, 4)]));
+        assert!(buf.redo().is_some());
+        assert!(buf.is_dirty());
+
+        assert!(buf.undo().is_some());
+        assert_eq!(buf.text(), "a\nb\nc\n");
+        assert_eq!(buf.line_ending(), LineEnding::Lf);
+        assert!(!buf.is_dirty());
+        assert!(buf.redo().is_some());
+        assert_eq!(buf.line_ending(), LineEnding::CrLf);
     }
 }

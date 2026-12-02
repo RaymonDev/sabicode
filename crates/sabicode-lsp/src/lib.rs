@@ -175,6 +175,8 @@ pub struct CompletionItem {
     pub additional_edits: Vec<client::LspTextEdit>,
     /// Caret position within `insert_text` after accepting (first snippet tab stop).
     pub caret_offset: Option<usize>,
+    /// Raw LSP/VS Code snippet template (e.g. `foo(${1:arg}, ${2:val})$0`) for interactive tabstop navigation.
+    pub snippet_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

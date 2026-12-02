@@ -160,11 +160,14 @@ impl SabiWorkbench {
                 let ids: Vec<u64> = group
                     .iter()
                     .enumerate()
-                    .filter(|(i, t)| match cmd {
-                        "workbench.action.closeOtherEditors" => *i != active,
-                        "workbench.action.closeEditorsToTheRight" => *i > active,
-                        "workbench.action.closeUnmodifiedEditors" => !t.is_dirty(),
-                        _ => true,
+                    .filter(|(i, t)| {
+                        !t.pinned
+                            && match cmd {
+                                "workbench.action.closeOtherEditors" => *i != active,
+                                "workbench.action.closeEditorsToTheRight" => *i > active,
+                                "workbench.action.closeUnmodifiedEditors" => !t.is_dirty(),
+                                _ => true,
+                            }
                     })
                     .map(|(_, t)| t.id)
                     .collect();
@@ -177,7 +180,7 @@ impl SabiWorkbench {
 
     /// Ctrl+S: saves the active editor, asking for a name when untitled, or warning if the file
     /// changed externally on disk while dirty.
-    fn files_save_active(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn files_save_active(&mut self, cx: &mut Context<Self>) {
         if self.active_tab().is_some_and(|t| t.diff.as_ref().is_some_and(|d| d.modified_readonly)) {
             self.status_message = "Staged index diff is read-only.".into();
             return;
@@ -964,6 +967,7 @@ impl SabiWorkbench {
 
     /// Saves a file editor without dialogs or messages (Auto Save). Skips files with external disk conflicts.
     fn files_save_quietly(&mut self, id: u64) {
+        let cfg = std::sync::Arc::clone(&self.config);
         let Some(tab) = self.tab_by_id_mut(id).filter(|t| {
             t.file_path.is_some()
                 && t.webview.is_none()
@@ -974,6 +978,7 @@ impl SabiWorkbench {
         }) else {
             return;
         };
+        Self::apply_save_participants_to_tab(&cfg, tab, true);
         let title = tab.title.clone();
         match tab.save() {
             Ok(true) => {
@@ -1051,7 +1056,7 @@ impl SabiWorkbench {
         self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).find(|t| t.id == id)
     }
 
-    fn activate_tab_by_id(&mut self, id: u64) -> bool {
+    pub(crate) fn activate_tab_by_id(&mut self, id: u64) -> bool {
         if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
             self.focused_group = 0;
             self.active_tab_idx = i;

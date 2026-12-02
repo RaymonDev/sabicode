@@ -49,6 +49,40 @@ impl SabiWorkbench {
             "editor.action.selectHighlights" | "editor.action.changeAll" => self.with_text_editor(EditorTab::select_all_occurrences),
             "editor.action.blockComment" => self.with_text_editor(EditorTab::toggle_block_comment),
             "editor.action.jumpToBracket" => self.with_text_editor(EditorTab::jump_to_bracket),
+            "editor.action.indentationToSpaces" => self.command_convert_indentation(true),
+            "editor.action.indentationToTabs" => self.command_convert_indentation(false),
+            "editor.action.detectIndentation" => self.command_detect_indentation(),
+            "editor.action.changeIndentation" => self.open_indentation_picker(),
+            "workbench.action.editor.changeEOL" => self.open_eol_picker(),
+            "workbench.action.editor.changeEncoding" => self.open_encoding_picker(),
+            "workbench.action.editor.changeLanguageMode" => self.open_language_picker(),
+            "editor.action.trimTrailingWhitespace" => {
+                let mut trimmed = 0usize;
+                self.with_text_editor(|t| trimmed = t.trim_trailing_whitespace());
+                self.status_message = match trimmed {
+                    0 => "No trailing whitespace found.".into(),
+                    1 => "Trimmed trailing whitespace on 1 line.".into(),
+                    n => format!("Trimmed trailing whitespace on {n} lines."),
+                };
+            }
+            "editor.action.sortLinesAscending" => self.with_text_editor(|t| t.sort_lines(true)),
+            "editor.action.sortLinesDescending" => self.with_text_editor(|t| t.sort_lines(false)),
+            "editor.action.joinLines" => self.with_text_editor(EditorTab::join_lines),
+            "editor.action.transformToUppercase" => {
+                self.with_text_editor(|t| t.transform_case(sabicode_editor::CaseTransform::Uppercase));
+            }
+            "editor.action.transformToLowercase" => {
+                self.with_text_editor(|t| t.transform_case(sabicode_editor::CaseTransform::Lowercase));
+            }
+            "editor.action.transformToTitlecase" => {
+                self.with_text_editor(|t| t.transform_case(sabicode_editor::CaseTransform::TitleCase));
+            }
+            "jumpToNextSnippetPlaceholder" => self.with_text_editor(|t| { t.snippet_next(); }),
+            "jumpToPrevSnippetPlaceholder" => self.with_text_editor(|t| { t.snippet_prev(); }),
+            "leaveSnippet" => self.with_text_editor(|t| { t.cancel_snippet(); }),
+            "notifications.showList" => {
+                self.notifications_open = !self.notifications_open;
+            }
             // Find and replace
             "editor.action.startFindReplaceAction" => {
                 let mut focus = None;
@@ -343,7 +377,7 @@ impl SabiWorkbench {
     // Quick input: `:` line, `#` workspace symbol, color theme
     // ----------------------------------------------------------------------------------------------
 
-    fn open_quick_input_with(&mut self, query: &str) {
+    pub(crate) fn open_quick_input_with(&mut self, query: &str) {
         self.open_quick_input(false);
         self.quick_input_query = query.to_string();
         self.input_cursors.set_end(InputFocus::QuickInput, &self.quick_input_query);
@@ -550,6 +584,9 @@ impl SabiWorkbench {
             InputFocus::ExplorerInput => self.explorer.edit.as_ref().map(|e| e.text.as_str()),
             InputFocus::SettingsSearch => Some(self.settings_ui.query.as_str()),
             InputFocus::SettingsValue => self.settings_ui.editing.as_ref().map(|(_, t)| t.as_str()),
+            InputFocus::TerminalFind => Some(self.terminal_find_query.as_str()),
+            InputFocus::KeybindingsSearch => Some(self.keybindings_ui.query.as_str()),
+            InputFocus::KeybindingsWhen => self.keybindings_ui.editing_when.as_ref().map(|e| e.text.as_str()),
             InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
         }
     }
@@ -570,6 +607,9 @@ impl SabiWorkbench {
             InputFocus::ExplorerInput => self.explorer.edit.as_mut().map(|e| &mut e.text),
             InputFocus::SettingsSearch => Some(&mut self.settings_ui.query),
             InputFocus::SettingsValue => self.settings_ui.editing.as_mut().map(|(_, t)| t),
+            InputFocus::TerminalFind => Some(&mut self.terminal_find_query),
+            InputFocus::KeybindingsSearch => Some(&mut self.keybindings_ui.query),
+            InputFocus::KeybindingsWhen => self.keybindings_ui.editing_when.as_mut().map(|e| &mut e.text),
             InputFocus::Editor | InputFocus::Terminal | InputFocus::Explorer => None,
         }
     }
@@ -593,6 +633,10 @@ impl SabiWorkbench {
                 }
             }
             InputFocus::SettingsSearch => self.settings_ui.scroll.scroll_to_item(0),
+            InputFocus::TerminalFind => self.refresh_terminal_find(true),
+            InputFocus::KeybindingsSearch => {
+                self.keybindings_ui.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            }
             _ => {}
         }
     }

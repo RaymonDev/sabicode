@@ -296,6 +296,10 @@ const EXPLORER_CONTEXT: &[Spec] = &[
     cmd(REVEAL_IN_OS, "revealFileInOS"),
     cmd("Open in Integrated Terminal", "openInTerminal"),
     SEP,
+    when("Cut", "filesExplorer.cut", "!explorerResourceIsRoot"),
+    when("Copy", "filesExplorer.copy", "!explorerResourceIsRoot"),
+    when("Paste", "filesExplorer.paste", "explorerClipboardAvailable"),
+    SEP,
     cmd("Copy Path", "copyFilePath"),
     cmd("Copy Relative Path", "copyRelativeFilePath"),
     SEP,
@@ -336,6 +340,10 @@ const TAB_CONTEXT: &[Spec] = &[
     cmd("Close Saved", "workbench.action.closeUnmodifiedEditors"),
     cmd("Close All", "workbench.action.closeAllEditors"),
     SEP,
+    when("Pin", "workbench.action.pinEditor", "!activeEditorIsPinned"),
+    when("Unpin", "workbench.action.unpinEditor", "activeEditorIsPinned"),
+    when("Keep Open", "workbench.action.keepEditor", "activeEditorIsPreview"),
+    SEP,
     when("Copy Path", "copyFilePath", "activeEditorHasFile"),
     when("Copy Relative Path", "copyRelativeFilePath", "activeEditorHasFile"),
     SEP,
@@ -343,6 +351,8 @@ const TAB_CONTEXT: &[Spec] = &[
     when("Reveal in Explorer View", "workbench.files.action.showActiveFileInExplorer", "activeEditorHasFile"),
     SEP,
     when("Split Right", "workbench.action.splitEditor", "editorIsOpen"),
+    when("Move into Next Group", "workbench.action.moveEditorToNextGroup", "editorIsOpen"),
+    when("Move into Previous Group", "workbench.action.moveEditorToPreviousGroup", "multipleEditorGroups"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

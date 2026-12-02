@@ -576,7 +576,7 @@ impl EditorTab {
             }
             // The characters just passed are done; an outer auto-closed pair stays.
             let passed: Vec<usize> = self.cursors.iter().map(|c| c.head - 1).collect();
-            let remaining = self.auto_closed().iter().copied().filter(|p| !passed.contains(p)).collect();
+            let remaining = self.auto_closed().iter().filter(|r| !passed.contains(&r.end)).cloned().collect();
             self.set_auto_closed(remaining);
             self.ensure_primary_cursor_visible();
             return;
@@ -597,10 +597,10 @@ impl EditorTab {
             // The new closing characters, plus earlier ones (an outer pair) moved by this edit.
             let mut sorted = edits.clone();
             sorted.sort_by_key(|e| e.range.start);
-            let mut closed_positions = self.auto_closed_after(&sorted);
-            closed_positions.extend(new_cursors.iter().map(|c| c.head));
+            let mut closed_ranges = self.auto_closed_after(&sorted);
+            closed_ranges.extend(new_cursors.iter().map(|c| c.head..c.head));
             self.apply_edits_with_cursors(edits, new_cursors);
-            self.set_auto_closed(closed_positions);
+            self.set_auto_closed(closed_ranges);
             return;
         }
 
@@ -622,9 +622,9 @@ impl EditorTab {
         if !self.cursors.iter().all(|c| c.head < total && rope.char(c.head) == ch) {
             return false;
         }
-        // Always overtype if we just auto-closed at these positions.
+        // Always overtype if we auto-closed at these positions (preserved across typing & Left/Right arrows).
         let auto_closed = self.auto_closed();
-        if !auto_closed.is_empty() && self.cursors.iter().all(|c| auto_closed.contains(&c.head)) {
+        if !auto_closed.is_empty() && self.cursors.iter().all(|c| auto_closed.iter().any(|r| r.end == c.head)) {
             return true;
         }
         // For symmetric quotes (`"`, `'`, `` ` ``): overtype when the quote isn't escaped and count on line is even.
@@ -660,6 +660,16 @@ impl EditorTab {
         let rope = self.buffer.rope();
         let total = rope.len_chars();
         for c in &self.cursors {
+            // Respect `autoClosingPairs.notIn` (`"string"`, `"comment"`) using TextMate/syntax scopes.
+            if !pair.not_in.is_empty() {
+                let line = rope.char_to_line(c.head.min(total));
+                let col = c.head.saturating_sub(rope.line_to_char(line));
+                let probe_col = col.saturating_sub(1);
+                let scope = self.scope_at_line_col(line, probe_col);
+                if pair.not_in.iter().any(|forbid| scope.contains(forbid.as_str())) {
+                    return None;
+                }
+            }
             // Next character must allow auto-closing (or end of document / line).
             if c.head < total {
                 let next = rope.char(c.head);
@@ -711,13 +721,24 @@ impl EditorTab {
     }
 
     /// Matching bracket pair touching the primary cursor: `Some((pos_a, pos_b))` as char indices
-    /// (`bracketMatching.ts`). Checks the bracket at the caret first, then immediately before it.
+    /// (`bracketMatching.ts`), ignoring brackets inside string, comment, and regex scopes.
     pub fn matching_brackets(&self) -> Option<(usize, usize)> {
         let primary = self.primary_cursor();
         if !primary.is_empty() {
             return None;
         }
-        let pos = primary.head;
+        let key = (self.buffer.version(), primary.head);
+        if let Some((k, found)) = self.bracket_match_cache.get()
+            && k == key
+        {
+            return found;
+        }
+        let found = self.compute_matching_brackets(primary.head);
+        self.bracket_match_cache.set(Some((key, found)));
+        found
+    }
+
+    fn compute_matching_brackets(&self, pos: usize) -> Option<(usize, usize)> {
         let rope = self.buffer.rope();
         let total = rope.len_chars();
         let pairs: Vec<(char, char)> = self
@@ -734,12 +755,28 @@ impl EditorTab {
         if pairs.is_empty() {
             return None;
         }
+        let mut mask_cache: HashMap<usize, Vec<bool>> = HashMap::new();
+        let mut is_non_code = |char_idx: usize| -> bool {
+            let line = rope.char_to_line(char_idx);
+            let col = char_idx - rope.line_to_char(line);
+            let mask = mask_cache.entry(line).or_insert_with(|| self.line_non_code_mask(line));
+            mask.get(col).copied().unwrap_or(false)
+        };
         const MAX_SCAN: usize = 50_000;
         for cand in [Some(pos), pos.checked_sub(1)].into_iter().flatten().filter(|&i| i < total) {
+            if is_non_code(cand) {
+                continue;
+            }
             let ch = rope.char(cand);
             if let Some(&(_, close)) = pairs.iter().find(|&&(o, _)| o == ch) {
                 let mut depth = 0usize;
                 for (n, c) in rope.chars_at(cand).take(MAX_SCAN).enumerate() {
+                    if c != ch && c != close {
+                        continue;
+                    }
+                    if is_non_code(cand + n) {
+                        continue;
+                    }
                     if c == ch {
                         depth += 1;
                     } else if c == close {
@@ -752,6 +789,12 @@ impl EditorTab {
             } else if let Some(&(open, _)) = pairs.iter().find(|&&(_, cl)| cl == ch) {
                 let mut depth = 0usize;
                 for (n, c) in rope.chars_at(cand + 1).reversed().take(MAX_SCAN).enumerate() {
+                    if c != ch && c != open {
+                        continue;
+                    }
+                    if is_non_code(cand - n) {
+                        continue;
+                    }
                     if c == ch {
                         depth += 1;
                     } else if c == open {
@@ -765,6 +808,352 @@ impl EditorTab {
         }
         None
     }
+
+    /// Guesses `(insert_spaces, tab_size)` from the first 1,000 lines (`indentationGuesser.ts`).
+    pub fn detect_indentation(&self) -> Option<(bool, usize)> {
+        let rope = self.buffer.rope();
+        let scan_lines = rope.len_lines().min(1_000);
+        let mut lines_with_tabs = 0usize;
+        let mut lines_with_spaces = 0usize;
+        let mut diff_counts = [0usize; 9]; // indices 2..=8
+        let mut prev_spaces: Option<usize> = None;
+
+        for l in 0..scan_lines {
+            let raw = line_without_eol(&rope, l);
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let first = raw.chars().next().unwrap_or(' ');
+            if first == '\t' {
+                lines_with_tabs += 1;
+                prev_spaces = None;
+            } else if first == ' ' {
+                let spaces = raw.chars().take_while(|&c| c == ' ').count();
+                // Skip lone-space continuation lines like ` * doc comment`
+                if spaces == 1 && raw.get(1..2) == Some("*") {
+                    continue;
+                }
+                lines_with_spaces += 1;
+                if let Some(prev) = prev_spaces {
+                    let delta = spaces.abs_diff(prev);
+                    if (2..=8).contains(&delta) {
+                        diff_counts[delta] += 1;
+                    }
+                } else if (2..=8).contains(&spaces) {
+                    diff_counts[spaces] += 1;
+                }
+                prev_spaces = Some(spaces);
+            } else {
+                prev_spaces = Some(0);
+            }
+        }
+        if lines_with_tabs == 0 && lines_with_spaces == 0 {
+            return None;
+        }
+        if lines_with_tabs > lines_with_spaces {
+            return Some((false, self.tab_size.max(1)));
+        }
+        // Pick the most frequent positive delta in 2..=8 (preferring 2 or 4 on ties).
+        let mut best_size = 4usize;
+        let mut best_score = 0usize;
+        for size in [2usize, 4, 3, 6, 8, 5, 7] {
+            if diff_counts[size] > best_score {
+                best_score = diff_counts[size];
+                best_size = size;
+            }
+        }
+        if best_score == 0 {
+            return Some((true, self.tab_size.max(1)));
+        }
+        Some((true, best_size))
+    }
+
+    /// Runs `detect_indentation()` and stores the result as this tab's indentation overrides.
+    pub fn apply_detected_indentation(&mut self) -> Option<(bool, usize)> {
+        let detected = self.detect_indentation()?;
+        self.insert_spaces = detected.0;
+        self.insert_spaces_override = Some(detected.0);
+        if detected.0 {
+            self.tab_size = detected.1;
+            self.tab_size_override = Some(detected.1);
+        }
+        Some(detected)
+    }
+
+    /// Converts leading indentation of every line to spaces (`to_spaces == true`) or tabs (`false`)
+    /// in one undoable transaction (`editor.action.indentationToSpaces` / `indentationToTabs`).
+    pub fn convert_indentation(&mut self, to_spaces: bool) {
+        let tab_size = self.tab_size.max(1);
+        let rope = self.buffer.rope();
+        let mut edits = Vec::new();
+        for l in 0..rope.len_lines() {
+            let raw = line_without_eol(&rope, l);
+            let ws_chars = raw.chars().take_while(|&c| c == ' ' || c == '\t').count();
+            if ws_chars == 0 {
+                continue;
+            }
+            let vcol = visual_column(&raw, ws_chars, tab_size);
+            let new_ws = if to_spaces {
+                " ".repeat(vcol)
+            } else {
+                format!("{}{}", "\t".repeat(vcol / tab_size), " ".repeat(vcol % tab_size))
+            };
+            let current_ws: String = raw.chars().take(ws_chars).collect();
+            if new_ws != current_ws {
+                let start = rope.line_to_char(l);
+                edits.push(TextEdit {
+                    range: start..(start + ws_chars),
+                    new_text: new_ws,
+                });
+            }
+        }
+        self.insert_spaces = to_spaces;
+        self.insert_spaces_override = Some(to_spaces);
+        if !edits.is_empty() {
+            self.apply_cursor_edits(edits, false);
+        }
+    }
+
+    /// Strips trailing spaces and tabs from every line in one undoable step (`files.trimTrailingWhitespace`).
+    /// Returns the number of lines trimmed.
+    pub fn trim_trailing_whitespace(&mut self) -> usize {
+        self.trim_trailing_whitespace_except(&[])
+    }
+
+    /// Trims trailing whitespace except on `keep_lines`. Auto Save passes the caret lines, like VS Code's
+    /// `TrimWhitespaceParticipant`, so a space typed just before the save stays.
+    pub fn trim_trailing_whitespace_except(&mut self, keep_lines: &[usize]) -> usize {
+        let rope = self.buffer.rope();
+        let mut edits = Vec::new();
+        for l in (0..rope.len_lines()).filter(|l| !keep_lines.contains(l)) {
+            let raw = line_without_eol(&rope, l);
+            let total_chars = raw.chars().count();
+            let trimmed_chars = raw.trim_end_matches([' ', '\t']).chars().count();
+            if trimmed_chars < total_chars {
+                let line_start = rope.line_to_char(l);
+                edits.push(TextEdit {
+                    range: (line_start + trimmed_chars)..(line_start + total_chars),
+                    new_text: String::new(),
+                });
+            }
+        }
+        let n = edits.len();
+        if !edits.is_empty() {
+            self.apply_cursor_edits(edits, false);
+        }
+        n
+    }
+
+    /// Ensures a non-empty document ends with its line ending (`files.insertFinalNewline`).
+    pub fn ensure_final_newline(&mut self) -> bool {
+        let rope = self.buffer.rope();
+        let total = rope.len_chars();
+        if total == 0 || rope.char(total - 1) == '\n' {
+            return false;
+        }
+        let eol = self.buffer.line_ending().as_str().to_string();
+        self.apply_cursor_edits(
+            vec![TextEdit {
+                range: total..total,
+                new_text: eol,
+            }],
+            false,
+        );
+        true
+    }
+
+    /// `editor.action.sortLinesAscending` / `sortLinesDescending` (`sortLinesCommand.ts`).
+    /// Sorts the selected lines (or all lines if the selection is empty / single-line).
+    pub fn sort_lines(&mut self, ascending: bool) {
+        let rope = self.buffer.rope();
+        let total_lines = rope.len_lines();
+        if total_lines <= 1 {
+            return;
+        }
+        let sel = self.primary_cursor().selection_range();
+        let mut start_line = rope.char_to_line(sel.start.min(rope.len_chars()));
+        let mut end_line = rope.char_to_line(sel.end.min(rope.len_chars()));
+        if !sel.is_empty() && end_line > start_line && sel.end == rope.line_to_char(end_line) {
+            end_line -= 1;
+        }
+        if start_line == end_line {
+            // Single line / empty selection -> sort entire document (excluding trailing empty line).
+            start_line = 0;
+            end_line = total_lines - 1;
+            if end_line > 0 && line_without_eol(&rope, end_line).is_empty() {
+                end_line -= 1;
+            }
+        }
+        if start_line >= end_line {
+            return;
+        }
+        let mut lines: Vec<String> = (start_line..=end_line).map(|l| line_without_eol(&rope, l)).collect();
+        lines.sort_by(|a, b| {
+            let ord = a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b));
+            if ascending { ord } else { ord.reverse() }
+        });
+        let eol = self.buffer.line_ending().as_str();
+        let start_char = rope.line_to_char(start_line);
+        let end_char = self.line_end(end_line);
+        let new_text = lines.join(eol);
+        let new_len = new_text.chars().count();
+        self.apply_edits_with_cursors(
+            vec![TextEdit {
+                range: start_char..end_char,
+                new_text,
+            }],
+            vec![Cursor { anchor: start_char, head: start_char + new_len }],
+        );
+    }
+
+    /// `editor.action.joinLines` (`JoinLinesAction`): joins selected lines (or current line with the next)
+    /// collapsing leading indentation of joined lines into a single space.
+    pub fn join_lines(&mut self) {
+        let rope = self.buffer.rope();
+        let total_lines = rope.len_lines();
+        if total_lines <= 1 {
+            return;
+        }
+        let mut blocks = self.line_blocks(false);
+        for b in &mut blocks {
+            if b.start == b.end && b.end + 1 < total_lines {
+                b.end += 1;
+            }
+        }
+        let mut edits = Vec::new();
+        for b in &blocks {
+            if b.start >= b.end {
+                continue;
+            }
+            for l in b.start..b.end {
+                let eol_start = self.line_end(l);
+                let next_start = rope.line_to_char(l + 1);
+                let next_raw = line_without_eol(&rope, l + 1);
+                let next_ws = next_raw.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                let prev_raw = line_without_eol(&rope, l);
+                let sep = if prev_raw.trim().is_empty() || next_raw.trim().is_empty() || prev_raw.ends_with(' ') {
+                    ""
+                } else {
+                    " "
+                };
+                edits.push(TextEdit {
+                    range: eol_start..(next_start + next_ws),
+                    new_text: sep.to_string(),
+                });
+            }
+        }
+        if !edits.is_empty() {
+            self.apply_cursor_edits(edits, true);
+        }
+    }
+
+    /// `editor.action.transformToUppercase` / `Lowercase` / `Titlecase` (`linesOperations.ts`).
+    pub fn transform_case(&mut self, mode: CaseTransform) {
+        let rope = self.buffer.rope();
+        let mut edits = Vec::new();
+        let mut new_ranges = Vec::new();
+        for c in &self.cursors {
+            let r = if c.is_empty() {
+                self.word_bounds_at(c.head)
+            } else {
+                c.selection_range()
+            };
+            if r.is_empty() {
+                continue;
+            }
+            let text = rope.slice(r.clone()).to_string();
+            let transformed = match mode {
+                CaseTransform::Uppercase => text.to_uppercase(),
+                CaseTransform::Lowercase => text.to_lowercase(),
+                CaseTransform::TitleCase => to_title_case(&text),
+            };
+            new_ranges.push((transformed.chars().count(), c.is_empty()));
+            edits.push(TextEdit { range: r, new_text: transformed });
+        }
+        if edits.is_empty() {
+            return;
+        }
+        let starts = starts_after_edits(&edits);
+        let cursors: Vec<Cursor> = starts
+            .into_iter()
+            .zip(new_ranges)
+            .map(|(s, (len, was_empty))| {
+                if was_empty {
+                    Cursor::new(s + len)
+                } else {
+                    Cursor { anchor: s, head: s + len }
+                }
+            })
+            .collect();
+        self.apply_edits_with_cursors(edits, cursors);
+    }
+
+    /// Sets multi-line column/box cursors spanning visual columns `start_vcol..end_vcol` across
+    /// `start_line..=end_line` (`Shift+Alt+Drag`).
+    pub fn set_column_selection(
+        &mut self,
+        start_line: usize,
+        start_vcol: usize,
+        end_line: usize,
+        end_vcol: usize,
+    ) {
+        let rope = self.buffer.rope();
+        let total = rope.len_lines();
+        if total == 0 {
+            return;
+        }
+        let lo = start_line.min(end_line).min(total - 1);
+        let hi = start_line.max(end_line).min(total - 1);
+        let tab_size = self.tab_size.max(1);
+        let mut cursors = Vec::with_capacity(hi - lo + 1);
+        let line_iter: Box<dyn Iterator<Item = usize>> = if end_line >= start_line {
+            Box::new(lo..=hi)
+        } else {
+            Box::new((lo..=hi).rev())
+        };
+        for l in line_iter {
+            let raw = line_without_eol(&rope, l);
+            let line_start = rope.line_to_char(l);
+            let a_col = char_column_at_visual(&raw, start_vcol as f32, tab_size);
+            let h_col = char_column_at_visual(&raw, end_vcol as f32, tab_size);
+            cursors.push(Cursor {
+                anchor: line_start + a_col,
+                head: line_start + h_col,
+            });
+        }
+        if !cursors.is_empty() {
+            self.break_undo_group();
+            self.clear_desired_columns();
+            self.cursors = cursors;
+        }
+    }
+}
+
+/// Case transformation modes (`editor.action.transformTo*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseTransform {
+    Uppercase,
+    Lowercase,
+    TitleCase,
+}
+
+fn to_title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut word_start = true;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            if word_start {
+                out.extend(ch.to_uppercase());
+                word_start = false;
+            } else {
+                out.extend(ch.to_lowercase());
+            }
+        } else {
+            out.push(ch);
+            word_start = true;
+        }
+    }
+    out
 }
 
 /// Lines beyond the viewport scanned to find the active guide when the caret is off screen.
@@ -1136,5 +1525,104 @@ mod tests {
         assert_eq!(guides.get(&15_001), Some(&vec![(0, false)]));
         let guides = compute_indent_guides(&rope, &visible, 15_001, 4);
         assert_eq!(guides.get(&15_001), Some(&vec![(0, true)]));
+    }
+
+    #[test]
+    fn detect_convert_indentation_trim_whitespace_and_final_newline() {
+        let mut t = rust_tab("fn a() {\n  let x = 1;  \n  if x > 0 {\n    foo();\t\n  }\n}");
+        assert_eq!(t.detect_indentation(), Some((true, 2)));
+        t.apply_detected_indentation();
+        assert_eq!(t.tab_size, 2);
+        assert!(t.insert_spaces);
+
+        t.convert_indentation(false);
+        assert!(!t.insert_spaces);
+        assert!(t.buffer.text().contains("\tlet x = 1;  \n\tif x > 0 {\n\t\tfoo();\t"));
+
+        assert_eq!(t.trim_trailing_whitespace(), 2);
+        let mut kept = rust_tab("a  \nb  \n");
+        assert_eq!(kept.trim_trailing_whitespace_except(&[1]), 1);
+        assert_eq!(kept.buffer.text(), "a\nb  \n");
+        assert!(!t.buffer.text().contains("1;  "));
+        assert!(!t.buffer.text().contains("foo();\t"));
+
+        assert!(t.ensure_final_newline());
+        assert!(t.buffer.text().ends_with("}\n"));
+        assert!(!t.ensure_final_newline());
+    }
+
+    #[test]
+    fn render_whitespace_modes_visualize_expected_ranges() {
+        let theme = VsCodeTheme::dark_modern_default();
+        let mut t = rust_tab("  a b  ");
+        t.render_whitespace = RenderWhitespace::All;
+        let vis = t.visible_highlighted_lines(&theme);
+        let joined: String = vis[0].segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "··a·b··");
+
+        t.render_whitespace = RenderWhitespace::Boundary;
+        let vis = t.visible_highlighted_lines(&theme);
+        let joined: String = vis[0].segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "··a b··");
+
+        t.render_whitespace = RenderWhitespace::Trailing;
+        let vis = t.visible_highlighted_lines(&theme);
+        let joined: String = vis[0].segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "  a b··");
+
+        t.render_whitespace = RenderWhitespace::Selection;
+        t.cursors = vec![Cursor { anchor: 2, head: 5 }]; // "a b"
+        let vis = t.visible_highlighted_lines(&theme);
+        let joined: String = vis[0].segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "  a·b  ");
+    }
+
+    #[test]
+    fn scope_aware_brackets_and_arrow_overtype_and_text_transforms() {
+        // Brackets inside string/comment are ignored by matching_brackets!
+        let mut t = rust_tab("fn f() { let s = \"(\"; /* ) */ }");
+        t.cursors = vec![Cursor::new(7)]; // '{'
+        assert_eq!(t.matching_brackets(), Some((7, 30)));
+        // Caret on '(' inside string literal -> no bogus match
+        t.cursors = vec![Cursor::new(18)];
+        assert_eq!(t.matching_brackets(), None);
+
+        // Auto-closed bracket overtype survives Left/Right movement inside the pair!
+        let mut t = rust_tab("f");
+        t.cursors = vec![Cursor::new(1)];
+        t.type_text("(");
+        t.type_text("a");
+        t.type_text("b");
+        t.move_left();
+        t.move_right();
+        t.type_text(")");
+        assert_eq!(t.buffer.text(), "f(ab)");
+
+        // Sort lines, Join lines, Transform case, Column selection
+        let mut t = rust_tab("cherry\napple\nbanana");
+        t.sort_lines(true);
+        assert_eq!(t.buffer.text(), "apple\nbanana\ncherry");
+        t.sort_lines(false);
+        assert_eq!(t.buffer.text(), "cherry\nbanana\napple");
+
+        let mut t = rust_tab("hello\n    world");
+        t.cursors = vec![Cursor::new(0)];
+        t.join_lines();
+        assert_eq!(t.buffer.text(), "hello world");
+
+        let mut t = rust_tab("hello world");
+        t.cursors = vec![Cursor { anchor: 0, head: 11 }];
+        t.transform_case(CaseTransform::TitleCase);
+        assert_eq!(t.buffer.text(), "Hello World");
+        t.transform_case(CaseTransform::Uppercase);
+        assert_eq!(t.buffer.text(), "HELLO WORLD");
+        t.transform_case(CaseTransform::Lowercase);
+        assert_eq!(t.buffer.text(), "hello world");
+
+        let mut t = rust_tab("aaaa\nbbbb\ncccc");
+        t.set_column_selection(0, 1, 2, 3);
+        assert_eq!(t.cursors.len(), 3);
+        t.insert_text("X");
+        assert_eq!(t.buffer.text(), "aXa\nbXb\ncXc");
     }
 }

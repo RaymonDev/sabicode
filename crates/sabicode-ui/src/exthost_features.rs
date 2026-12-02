@@ -350,7 +350,9 @@ impl SabiWorkbench {
 
     fn xh_completion_item(&self, i: &Value) -> CompletionItem {
         let raw = i["insertText"].as_str().unwrap_or("").to_string();
-        let (insert_text, caret_offset) = if i["snippet"].as_bool().unwrap_or(false) {
+        let is_snippet = i["snippet"].as_bool().unwrap_or(false);
+        let snippet_source = is_snippet.then_some(raw.clone());
+        let (insert_text, caret_offset) = if is_snippet {
             sabicode_lsp::client::snippet_to_text(&raw)
         } else {
             (raw, None)
@@ -364,6 +366,7 @@ impl SabiWorkbench {
             text_edit: to_edit(&i["range"], insert_text.clone()),
             insert_text,
             caret_offset,
+            snippet_source,
             filter_text: i["filterText"].as_str().map(str::to_string),
             sort_text: i["sortText"].as_str().map(str::to_string),
             additional_edits: i["additionalEdits"]

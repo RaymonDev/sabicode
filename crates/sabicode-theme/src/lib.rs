@@ -92,6 +92,10 @@ pub mod codicons {
     pub const FILTER: &str = "\u{eaf1}";
     pub const FOLDER_OPENED: &str = "\u{eaf7}";
     pub const GIT_COMMIT: &str = "\u{eafc}";
+    pub const KEYBOARD: &str = "\u{ea65}";
+    pub const PIN: &str = "\u{eb2b}";
+    pub const PINNED: &str = "\u{eba0}";
+    pub const PINNED_DIRTY: &str = "\u{ebb2}";
     pub const PRESERVE_CASE: &str = "\u{eb2e}";
     pub const REFERENCES: &str = "\u{eb36}";
     pub const REFRESH: &str = "\u{eb37}";

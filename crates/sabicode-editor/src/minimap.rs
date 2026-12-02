@@ -23,6 +23,8 @@ pub struct MinimapLayout {
 /// (tabs expanded), plus the line's change marker and whether it has a Find match.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MinimapLine {
+    /// 0-based logical document line represented by this minimap row.
+    pub doc_line: usize,
     pub runs: Vec<(u32, u32, Rgba)>,
     pub diff: Option<GutterDiffKind>,
     pub has_find_match: bool,
@@ -46,6 +48,7 @@ pub(crate) struct MinimapKey {
     tokenized: usize,
     head: Option<(usize, usize)>,
     find_key: Option<(String, FindOptions, Option<Range<usize>>)>,
+    wrap: Option<WrapConfig>,
 }
 
 /// Time spent per frame tokenizing lines that only the minimap shows (the rest comes on later frames).
@@ -102,6 +105,36 @@ fn line_runs(spans: &[HighlightSpan], tab_size: usize, max_columns: usize, backg
     runs
 }
 
+/// Slices a line's visual-column runs into one run list per wrapped row of `breaks`.
+fn slice_runs_for_wrap(
+    runs: &[(u32, u32, Rgba)],
+    breaks: &LineBreaks,
+    max_columns: usize,
+) -> Vec<Vec<(u32, u32, Rgba)>> {
+    let mut out = Vec::with_capacity(breaks.row_count());
+    let max_c = max_columns as u32;
+    for r in 0..breaks.row_count() {
+        let (col_start, col_end) = breaks.row_columns(r);
+        let indent = if r == 0 { 0 } else { breaks.indent };
+        let cs = col_start as u32;
+        let ce = col_end as u32;
+        let ind = indent as u32;
+        let mut row_runs = Vec::new();
+        for &(s, e, color) in runs {
+            if e <= cs || s >= ce {
+                continue;
+            }
+            let local_s = (s.max(cs) - cs + ind).min(max_c);
+            let local_e = (e.min(ce) - cs + ind).min(max_c);
+            if local_e > local_s {
+                row_runs.push((local_s, local_e, color));
+            }
+        }
+        out.push(row_runs);
+    }
+    out
+}
+
 impl EditorTab {
     /// Minimap layout for a minimap of `rows` rows.
     pub fn minimap_layout(&self, rows: usize) -> MinimapLayout {
@@ -138,6 +171,7 @@ impl EditorTab {
             tokenized,
             head: self.git_head_text.as_deref().map(|s| (s.as_ptr() as usize, s.len())),
             find_key,
+            wrap: self.wrap,
         };
         if let Some((cached_key, lines)) = self.minimap_cache.borrow().as_ref()
             && *cached_key == key
@@ -162,10 +196,14 @@ impl EditorTab {
         let deadline = Instant::now() + MINIMAP_TOKENIZATION_BUDGET;
         let mut pending = false;
         let mut lines = Vec::with_capacity(end - first_line);
+        let run_limit = if self.wrap.is_some() { usize::MAX } else { max_columns };
         {
             let mut slot = self.token_cache.borrow_mut();
             let view = self.view_cache.borrow();
             for line in first_line..end {
+                if lines.len() >= rows {
+                    break;
+                }
                 let mut runs = None;
                 if has_textmate && let Some(cache) = slot.as_mut() {
                     // Like `textmate_spans`, without copying the spans.
@@ -177,18 +215,50 @@ impl EditorTab {
                         self.tokenize_cached_line(cache, line, theme);
                     }
                     if let Some(Some(spans)) = cache.spans.get(line) {
-                        runs = Some(line_runs(spans, self.tab_size.max(1), max_columns, background));
+                        runs = Some(line_runs(spans, self.tab_size.max(1), run_limit, background));
                     } else {
                         pending = true;
                     }
                 }
                 let runs = runs.unwrap_or_else(|| {
                     let spans = highlight_line(&line_without_eol(&rope, line), &self.language.id, theme);
-                    line_runs(&spans, self.tab_size.max(1), max_columns, background)
+                    line_runs(&spans, self.tab_size.max(1), run_limit, background)
                 });
                 let diff = view.as_ref().and_then(|v| v.diff_markers.get(&line).copied());
                 let has_find_match = find_match_lines.contains(&line);
-                lines.push(MinimapLine { runs, diff, has_find_match });
+                if let Some(wrap_cfg) = self.wrap {
+                    let raw = line_without_eol(&rope, line);
+                    let chars: Vec<char> = raw.chars().collect();
+                    if let Some(breaks) = compute_line_breaks(&chars, self.tab_size.max(1), wrap_cfg) {
+                        for (r_idx, row_runs) in slice_runs_for_wrap(&runs, &breaks, max_columns).into_iter().enumerate() {
+                            if lines.len() >= rows {
+                                break;
+                            }
+                            lines.push(MinimapLine {
+                                doc_line: line,
+                                runs: row_runs,
+                                diff: if r_idx == 0 { diff } else { None },
+                                has_find_match,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                let clipped_runs = if run_limit == usize::MAX {
+                    let mc = max_columns as u32;
+                    runs.into_iter()
+                        .filter(|&(s, _, _)| s < mc)
+                        .map(|(s, e, c)| (s, e.min(mc), c))
+                        .collect()
+                } else {
+                    runs
+                };
+                lines.push(MinimapLine {
+                    doc_line: line,
+                    runs: clipped_runs,
+                    diff,
+                    has_find_match,
+                });
             }
         }
         if pending {
@@ -267,5 +337,23 @@ mod tests {
         assert!(!Arc::ptr_eq(&lines, &tab.minimap_lines(&theme, 300, 100)), "an edit invalidates it");
         tab.git_head_text = Some(String::new());
         assert_eq!(tab.minimap_lines(&theme, 300, 100).lines[0].diff, Some(GutterDiffKind::Added));
+    }
+
+    #[test]
+    fn wrapped_lines_emit_multiple_minimap_rows() {
+        let reg = SyntaxRegistry::new();
+        let theme = VsCodeTheme::dark_modern_default();
+        let mut tab = EditorTab::new_untitled(
+            "wrap.rs",
+            "    alpha beta gamma delta epsilon\nshort\n",
+            reg.detect_language("wrap.rs"),
+        );
+        tab.wrap = Some(WrapConfig { column: 16, indent: WrappingIndent::Same });
+        let mm = tab.minimap_lines(&theme, 50, 40);
+        // Line 0 wraps into multiple minimap rows, all tagged with `doc_line == 0`, followed by line 1.
+        let line0_rows: Vec<&MinimapLine> = mm.lines.iter().filter(|l| l.doc_line == 0).collect();
+        assert!(line0_rows.len() >= 2, "expected wrapped minimap rows, got {}", line0_rows.len());
+        assert_eq!(line0_rows[1].runs[0].0, 4, "continuation row preserves wrap indent");
+        assert!(mm.lines.iter().any(|l| l.doc_line == 1));
     }
 }

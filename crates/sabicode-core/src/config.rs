@@ -34,6 +34,11 @@ impl ConfigurationService {
         );
         defaults.insert("editor.tabSize".into(), json!(4));
         defaults.insert("editor.insertSpaces".into(), json!(true));
+        defaults.insert("editor.detectIndentation".into(), json!(true));
+        defaults.insert("editor.formatOnSave".into(), json!(false));
+        defaults.insert("editor.renderWhitespace".into(), json!("selection"));
+        defaults.insert("editor.bracketPairColorization.enabled".into(), json!(true));
+        defaults.insert("editor.stickyScroll.enabled".into(), json!(true));
         defaults.insert("editor.lineNumbers".into(), json!("on"));
         defaults.insert("editor.wordWrap".into(), json!("off"));
         defaults.insert("editor.wordWrapColumn".into(), json!(80));
@@ -45,9 +50,17 @@ impl ConfigurationService {
         defaults.insert("workbench.colorTheme".into(), json!("SabiCode Sumi"));
         defaults.insert("workbench.iconTheme".into(), json!("vs-seti"));
         defaults.insert("workbench.sideBar.location".into(), json!("left"));
+        defaults.insert("workbench.editor.enablePreview".into(), json!(true));
+        defaults.insert("explorer.autoReveal".into(), json!(true));
+        defaults.insert("explorer.confirmDragAndDrop".into(), json!(true));
         defaults.insert("files.encoding".into(), json!("utf8"));
+        defaults.insert("files.eol".into(), json!("auto"));
         defaults.insert("files.autoSave".into(), json!("off"));
         defaults.insert("files.hotExit".into(), json!("onExit"));
+        defaults.insert("files.trimTrailingWhitespace".into(), json!(false));
+        defaults.insert("files.insertFinalNewline".into(), json!(false));
+        defaults.insert("git.blame.editorDecoration.enabled".into(), json!(false));
+        defaults.insert("git.blame.statusBarItem.enabled".into(), json!(true));
         defaults.insert("extensions.gallery.provider".into(), json!("both"));
 
         Self {

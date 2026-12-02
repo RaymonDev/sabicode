@@ -140,6 +140,22 @@ fn builtin_settings(themes: &[String]) -> Vec<SettingDef> {
         ),
         def("editor.tabSize", integer(1.0), json!(4), "The number of spaces a tab is equal to."),
         def("editor.insertSpaces", Control::Bool, json!(true), "Insert spaces when pressing `Tab`."),
+        def("editor.detectIndentation", Control::Bool, json!(true), "Controls whether `#editor.tabSize#` and `#editor.insertSpaces#` will be automatically detected when a file is opened based on the file contents."),
+        def("editor.formatOnSave", Control::Bool, json!(false), "Format a file on save. A formatter must be available and the editor must not be shutting down."),
+        def(
+            "editor.renderWhitespace",
+            enum_of(&[
+                ("none", "Do not render whitespace characters."),
+                ("boundary", "Render whitespace characters except for single spaces between words."),
+                ("selection", "Render whitespace characters only on selected text."),
+                ("trailing", "Render only trailing whitespace characters."),
+                ("all", "Render all whitespace characters."),
+            ]),
+            json!("selection"),
+            "Controls how the editor should render whitespace characters.",
+        ),
+        def("editor.bracketPairColorization.enabled", Control::Bool, json!(true), "Controls whether bracket pair colorization is enabled or not."),
+        def("editor.stickyScroll.enabled", Control::Bool, json!(true), "Shows the nested current scopes during the scroll at the top of the editor."),
         def(
             "editor.wordWrap",
             enum_of(&[
@@ -189,6 +205,11 @@ fn builtin_settings(themes: &[String]) -> Vec<SettingDef> {
         def("editor.minimap.enabled", Control::Bool, json!(true), "Controls whether the minimap is shown."),
         def("workbench.colorTheme", Control::Enum(themes), json!(sabicode_theme::DEFAULT_COLOR_THEME), "Specifies the color theme used in the workbench."),
         def("workbench.statusBar.visible", Control::Bool, json!(true), "Controls the visibility of the status bar at the bottom of the workbench."),
+        def("workbench.editor.enablePreview", Control::Bool, json!(true), "Controls whether opened editors show as preview editors. Preview editors do not stay open, are reused until explicitly set to be kept open, and show file names in italics."),
+        def("explorer.autoReveal", Control::Bool, json!(true), "Controls whether the Explorer should automatically reveal and select files when opening them."),
+        def("explorer.confirmDragAndDrop", Control::Bool, json!(true), "Controls whether the Explorer should ask for confirmation to move files and folders via drag and drop."),
+        def("git.blame.editorDecoration.enabled", Control::Bool, json!(false), "Controls whether to show blame information in the editor using editor decorations."),
+        def("git.blame.statusBarItem.enabled", Control::Bool, json!(true), "Controls whether to show blame information in the status bar."),
         def(
             "files.autoSave",
             enum_of(&[
@@ -216,6 +237,8 @@ fn builtin_settings(themes: &[String]) -> Vec<SettingDef> {
             json!("onExit"),
             "Controls whether unsaved files are remembered between sessions, allowing the save prompt when exiting the editor to be skipped.",
         ),
+        def("files.trimTrailingWhitespace", Control::Bool, json!(false), "When enabled, will trim trailing whitespace when saving a file."),
+        def("files.insertFinalNewline", Control::Bool, json!(false), "When enabled, insert a final newline at the end of the file when saving it."),
         def(
             "window.zoomLevel",
             Control::Number { integer: false, min: Some(-8.0), max: Some(8.0) },
@@ -690,6 +713,9 @@ impl SabiWorkbench {
     /// `workbench.action.openSettings` (with a query, as extensions call it) and the Workspace variant.
     pub(crate) fn settings_open(&mut self, query: Option<String>, scope: Option<SettingsScope>) {
         self.ext.details_active = false;
+        self.keybindings_ui.active = false;
+        self.keybindings_ui.recording = None;
+        self.keybindings_ui.editing_when = None;
         self.settings_ui.open = true;
         self.settings_ui.active = true;
         self.focused_group = 0;
@@ -720,6 +746,14 @@ impl SabiWorkbench {
             self.settings_commit_edit();
             self.settings_ui.active = false;
             if matches!(self.input_focus, InputFocus::SettingsSearch | InputFocus::SettingsValue) {
+                self.input_focus = InputFocus::Editor;
+            }
+        }
+        if self.keybindings_ui.active {
+            self.keybindings_ui.active = false;
+            self.keybindings_ui.recording = None;
+            self.keybindings_ui.editing_when = None;
+            if matches!(self.input_focus, InputFocus::KeybindingsSearch | InputFocus::KeybindingsWhen) {
                 self.input_focus = InputFocus::Editor;
             }
         }
@@ -1629,7 +1663,7 @@ mod tests {
         let keys: Vec<&str> = font.settings.iter().map(|&i| model.defs[i].key.as_str()).collect();
         assert_eq!(keys, vec!["editor.fontSize"]);
         let files = editor.children.iter().find(|c| c.id == "editor/files").unwrap();
-        assert_eq!(files.settings.len(), 3);
+        assert_eq!(files.settings.len(), 5);
         assert!(editor.settings.iter().all(|&i| !model.defs[i].key.starts_with("editor.font")));
         assert!(pattern_matches("workbench.*.visible", "workbench.statusBar.visible"));
         assert!(!pattern_matches("editor.font*", "editor.formatOnSave"));

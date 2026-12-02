@@ -65,8 +65,52 @@ pub fn xterm_256_color(n: u16) -> Rgba {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellProfile {
     PowerShell,
+    PwshCore,
     CommandPrompt,
+    GitBash,
+    Wsl,
     PosixSh,
+    Zsh,
+    Fish,
+}
+
+fn find_in_path(exe: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn git_bash_path() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Git\bin\bash.exe"),
+    ];
+    for p in candidates {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local).join(r"Programs\Git\bin\bash.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(git) = find_in_path("git.exe")
+        && let Some(root) = git.parent().and_then(Path::parent)
+    {
+        let p = root.join(r"bin\bash.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 impl ShellProfile {
@@ -78,20 +122,86 @@ impl ShellProfile {
         }
     }
 
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::PowerShell => "powershell",
+            Self::PwshCore => "pwsh",
+            Self::CommandPrompt => "cmd",
+            Self::GitBash => "git-bash",
+            Self::Wsl => "wsl",
+            Self::PosixSh => "posix",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "powershell" => Some(Self::PowerShell),
+            "pwsh" => Some(Self::PwshCore),
+            "cmd" => Some(Self::CommandPrompt),
+            "git-bash" => Some(Self::GitBash),
+            "wsl" => Some(Self::Wsl),
+            "posix" => Some(Self::PosixSh),
+            "zsh" => Some(Self::Zsh),
+            "fish" => Some(Self::Fish),
+            _ => None,
+        }
+    }
+
+    /// Probes the host machine for installed shells (VS Code's Terminal Profile Picker).
+    pub fn available_profiles() -> Vec<Self> {
+        #[cfg(windows)]
+        {
+            let mut profiles = Vec::new();
+            if find_in_path("pwsh.exe").is_some() {
+                profiles.push(Self::PwshCore);
+            }
+            profiles.push(Self::PowerShell);
+            profiles.push(Self::CommandPrompt);
+            if git_bash_path().is_some() {
+                profiles.push(Self::GitBash);
+            }
+            if find_in_path("wsl.exe").is_some() || Path::new(r"C:\Windows\System32\wsl.exe").is_file() {
+                profiles.push(Self::Wsl);
+            }
+            profiles
+        }
+        #[cfg(not(windows))]
+        {
+            let mut profiles = vec![Self::PosixSh];
+            if find_in_path("zsh").is_some() {
+                profiles.push(Self::Zsh);
+            }
+            if find_in_path("fish").is_some() {
+                profiles.push(Self::Fish);
+            }
+            profiles
+        }
+    }
+
     pub const fn short_name(self) -> &'static str {
         match self {
-            Self::PowerShell => "pwsh",
+            Self::PowerShell | Self::PwshCore => "pwsh",
             Self::CommandPrompt => "cmd",
-            Self::PosixSh => "bash",
+            Self::GitBash | Self::PosixSh => "bash",
+            Self::Wsl => "wsl",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
         }
     }
 
     /// The shell's process name, the default terminal title (`terminal.integrated.tabs.title: ${process}`):
-    /// `powershell`, `cmd`, or the name of `$SHELL`.
+    /// `powershell`, `pwsh`, `cmd`, `bash`, `wsl`, or the name of `$SHELL`.
     pub fn process_name(self) -> String {
         match self {
             Self::PowerShell => "powershell".into(),
+            Self::PwshCore => "pwsh".into(),
             Self::CommandPrompt => "cmd".into(),
+            Self::GitBash => "bash".into(),
+            Self::Wsl => "wsl".into(),
+            Self::Zsh => "zsh".into(),
+            Self::Fish => "fish".into(),
             Self::PosixSh => std::env::var("SHELL")
                 .ok()
                 .and_then(|s| Path::new(&s).file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -102,8 +212,39 @@ impl ShellProfile {
     pub const fn display_title(self) -> &'static str {
         match self {
             Self::PowerShell => "Windows PowerShell",
+            Self::PwshCore => "PowerShell",
             Self::CommandPrompt => "Command Prompt",
-            Self::PosixSh => "bash",
+            Self::GitBash => "Git Bash",
+            Self::Wsl => "WSL",
+            Self::PosixSh => "Default Shell",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+        }
+    }
+
+    pub fn detail(self) -> String {
+        match self {
+            Self::PowerShell => "powershell.exe".into(),
+            Self::PwshCore => find_in_path("pwsh.exe")
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "pwsh.exe".into()),
+            Self::CommandPrompt => "cmd.exe".into(),
+            Self::GitBash => {
+                #[cfg(windows)]
+                {
+                    git_bash_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "bash.exe".into())
+                }
+                #[cfg(not(windows))]
+                {
+                    "bash".into()
+                }
+            }
+            Self::Wsl => "wsl.exe".into(),
+            Self::PosixSh => std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into()),
+            Self::Zsh => "zsh".into(),
+            Self::Fish => "fish".into(),
         }
     }
 
@@ -115,15 +256,273 @@ impl ShellProfile {
                 c.arg("-NoLogo");
                 c
             }
+            Self::PwshCore => {
+                let mut c = CommandBuilder::new("pwsh.exe");
+                c.arg("-NoLogo");
+                c
+            }
             Self::CommandPrompt => CommandBuilder::new("cmd.exe"),
+            Self::GitBash => {
+                #[cfg(windows)]
+                let exe = git_bash_path()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "bash.exe".into());
+                #[cfg(not(windows))]
+                let exe = "/bin/bash".to_string();
+                let mut c = CommandBuilder::new(exe);
+                c.arg("--login");
+                c.arg("-i");
+                c
+            }
+            Self::Wsl => CommandBuilder::new("wsl.exe"),
             Self::PosixSh => {
                 let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
                 let mut c = CommandBuilder::new(shell);
                 c.arg("-l");
                 c
             }
+            Self::Zsh => {
+                let mut c = CommandBuilder::new("zsh");
+                c.arg("-l");
+                c
+            }
+            Self::Fish => {
+                let mut c = CommandBuilder::new("fish");
+                c.arg("-l");
+                c
+            }
         }
     }
+}
+
+/// Clickable link resolved from a terminal row (Ctrl+Click in the integrated terminal).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalLinkKind {
+    Url(String),
+    /// 1-based `line` and `col` matching compiler / stack-trace output.
+    File { path: String, line: usize, col: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLink {
+    pub kind: TerminalLinkKind,
+    /// Character column range on the visible row.
+    pub col_start: usize,
+    pub col_end: usize,
+}
+
+/// A search match inside the terminal's scrollback + live screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalFindMatch {
+    /// Distance in rows from the bottom of the live screen (`0` = last live row).
+    pub rows_from_bottom: usize,
+    /// Character column range within the row.
+    pub col_start: usize,
+    pub col_end: usize,
+}
+
+fn is_url_char(c: char) -> bool {
+    !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>' | '`' | '{' | '}')
+}
+
+fn trim_url_trailing(s: &str) -> &str {
+    let mut end = s.len();
+    let bytes = s.as_bytes();
+    while end > 0 {
+        let ch = bytes[end - 1] as char;
+        let strip = match ch {
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            ')' => s[..end].bytes().filter(|&b| b == b')').count() > s[..end].bytes().filter(|&b| b == b'(').count(),
+            ']' => s[..end].bytes().filter(|&b| b == b']').count() > s[..end].bytes().filter(|&b| b == b'[').count(),
+            _ => false,
+        };
+        if strip {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    &s[..end]
+}
+
+fn looks_like_file_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with("http://") || path.starts_with("https://") {
+        return false;
+    }
+    if path.contains('/') || path.contains('\\') {
+        return true;
+    }
+    if let Some((_, ext)) = path.rsplit_once('.') {
+        !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    } else {
+        false
+    }
+}
+
+/// Parses `path:line`, `path:line:col`, or `path(line,col)` / `path(line)`.
+fn parse_file_location_token(token: &str) -> Option<(String, usize, usize)> {
+    // 1. TypeScript / MSBuild: `src/app.ts(42,10)` or `src\foo.cs(12)`
+    if token.ends_with(')')
+        && let Some(open) = token.rfind('(')
+    {
+        let path_part = &token[..open];
+        let inner = &token[open + 1..token.len() - 1];
+        if looks_like_file_path(path_part) {
+            let mut parts = inner.split(',');
+            if let Some(l) = parts.next().and_then(|s| s.trim().parse::<usize>().ok())
+                && l > 0
+            {
+                let c = parts.next().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).max(1);
+                if parts.next().is_none() {
+                    return Some((path_part.to_string(), l, c));
+                }
+            }
+        }
+    }
+
+    // 2. Cargo / Rust / GCC / Go / ESLint: `crates/sabicode-ui/src/lib.rs:440:12` or `C:\src\main.rs:10`
+    // Split trailing numeric `:N` segments while preserving Windows `C:` drive letters.
+    let mut base = token;
+    let mut nums: Vec<usize> = Vec::new();
+    while nums.len() < 2 {
+        let Some(colon) = base.rfind(':') else { break };
+        // Never split a Windows drive prefix like `C:`.
+        if colon == 1 && base.as_bytes()[0].is_ascii_alphabetic() {
+            break;
+        }
+        let tail = &base[colon + 1..];
+        if let Ok(n) = tail.parse::<usize>()
+            && n > 0
+        {
+            nums.push(n);
+            base = &base[..colon];
+        } else {
+            break;
+        }
+    }
+    if !nums.is_empty() && looks_like_file_path(base) {
+        let (line, col) = if nums.len() == 2 {
+            (nums[1], nums[0])
+        } else {
+            (nums[0], 1)
+        };
+        return Some((base.to_string(), line, col));
+    }
+    None
+}
+
+/// Detects a clickable URL or `file:line[:col]` link under character column `col` on a terminal row.
+pub fn detect_terminal_link(row_text: &str, col: usize) -> Option<TerminalLink> {
+    let char_starts: Vec<(usize, char)> = row_text.char_indices().collect();
+    if col >= char_starts.len() {
+        return None;
+    }
+
+    // 1. Python traceback: `File "path/to/file.py", line 42`
+    if let Some(pos) = row_text.find("File \"") {
+        let after_quote = pos + 6;
+        if let Some(end_quote_rel) = row_text[after_quote..].find('"') {
+            let path = &row_text[after_quote..after_quote + end_quote_rel];
+            let after_path = after_quote + end_quote_rel + 1;
+            if let Some(rest) = row_text[after_path..].strip_prefix(", line ") {
+                let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits_len > 0
+                    && let Ok(line) = rest[..digits_len].parse::<usize>()
+                    && line > 0
+                {
+                    let byte_start = after_quote;
+                    let byte_end = after_path + ", line ".len() + digits_len;
+                    let col_start = row_text[..byte_start].chars().count();
+                    let col_end = row_text[..byte_end].chars().count();
+                    if col >= col_start && col < col_end {
+                        return Some(TerminalLink {
+                            kind: TerminalLinkKind::File {
+                                path: path.to_string(),
+                                line,
+                                col: 1,
+                            },
+                            col_start,
+                            col_end,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. HTTP / HTTPS URLs
+    let mut search_from = 0usize;
+    while search_from < row_text.len() {
+        let next_http = row_text[search_from..].find("http://").map(|i| search_from + i);
+        let next_https = row_text[search_from..].find("https://").map(|i| search_from + i);
+        let Some(start_b) = (match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }) else {
+            break;
+        };
+        let mut end_b = start_b;
+        for (rel, ch) in row_text[start_b..].char_indices() {
+            if !is_url_char(ch) {
+                break;
+            }
+            end_b = start_b + rel + ch.len_utf8();
+        }
+        let trimmed = trim_url_trailing(&row_text[start_b..end_b]);
+        let trimmed_end_b = start_b + trimmed.len();
+        let col_start = row_text[..start_b].chars().count();
+        let col_end = row_text[..trimmed_end_b].chars().count();
+        if col >= col_start && col < col_end && trimmed.len() > 8 {
+            return Some(TerminalLink {
+                kind: TerminalLinkKind::Url(trimmed.to_string()),
+                col_start,
+                col_end,
+            });
+        }
+        search_from = end_b.max(start_b + 1);
+    }
+
+    // 3. Token-based file:line[:col] / file(line,col) detection
+    let mut tok_start = col;
+    while tok_start > 0 && !char_starts[tok_start - 1].1.is_whitespace() {
+        tok_start -= 1;
+    }
+    let mut tok_end = col;
+    while tok_end < char_starts.len() && !char_starts[tok_end].1.is_whitespace() {
+        tok_end += 1;
+    }
+    // Strip wrapping punctuation around the token while preserving `(line,col)` at the end.
+    while tok_start < tok_end && matches!(char_starts[tok_start].1, '(' | '[' | '<' | '\'' | '"' | '`' | '{') {
+        tok_start += 1;
+    }
+    while tok_end > tok_start {
+        let last = char_starts[tok_end - 1].1;
+        let strip = matches!(last, ',' | ';' | '\'' | '"' | '`' | ']' | '>' | '}' | ':')
+            || (last == ')' && {
+                let slice_s = char_starts[tok_start].0;
+                let slice_e = if tok_end < char_starts.len() { char_starts[tok_end].0 } else { row_text.len() };
+                let s = &row_text[slice_s..slice_e];
+                s.bytes().filter(|&b| b == b')').count() > s.bytes().filter(|&b| b == b'(').count()
+            });
+        if strip {
+            tok_end -= 1;
+        } else {
+            break;
+        }
+    }
+    if tok_start < tok_end && col >= tok_start && col < tok_end {
+        let start_b = char_starts[tok_start].0;
+        let end_b = if tok_end < char_starts.len() { char_starts[tok_end].0 } else { row_text.len() };
+        let token = &row_text[start_b..end_b];
+        if let Some((path, line, c)) = parse_file_location_token(token) {
+            return Some(TerminalLink {
+                kind: TerminalLinkKind::File { path, line, col: c },
+                col_start: tok_start,
+                col_end: tok_end,
+            });
+        }
+    }
+    None
 }
 
 /// Terminal output → plain lines for problem matching, like VS Code's task `LineDecoder` (lines end at
@@ -730,6 +1129,21 @@ impl TerminalSession {
         Some(chars)
     }
 
+    /// Plain text of visible row `row` (trailing blanks stripped; column indices match cell columns).
+    pub fn row_text(&self, row: u16) -> String {
+        self.parser
+            .screen()
+            .rows(0, self.cols)
+            .nth(usize::from(row))
+            .unwrap_or_default()
+    }
+
+    /// Detects a clickable link (URL or `file:line[:col]`) under cell `(row, col)` on the visible screen.
+    pub fn link_at(&self, row: u16, col: u16) -> Option<TerminalLink> {
+        let text = self.row_text(row);
+        detect_terminal_link(&text, usize::from(col))
+    }
+
     /// Encodes and sends a key press. Returns false if the key produces no input.
     pub fn send_key(&mut self, key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bool) -> bool {
         self.selection = None;
@@ -788,6 +1202,97 @@ impl TerminalSession {
 
     pub fn scrollback_offset(&self) -> usize {
         self.parser.screen().scrollback()
+    }
+
+    /// Jumps directly to a scrollback offset (`0` = live bottom).
+    pub fn scroll_to_offset(&mut self, offset: usize) {
+        self.parser.screen_mut().set_scrollback(offset);
+        self.selection = None;
+    }
+
+    /// Maps a [`TerminalFindMatch`] to its current visible row (`0..rows`) if scrolled into view.
+    pub fn visible_row_for_match(&self, m: &TerminalFindMatch) -> Option<usize> {
+        let rows = usize::from(self.rows);
+        let sb = self.parser.screen().scrollback();
+        if m.rows_from_bottom >= sb && m.rows_from_bottom < sb + rows {
+            Some(rows - 1 - (m.rows_from_bottom - sb))
+        } else {
+            None
+        }
+    }
+
+    /// Scrolls the terminal so `m` is centered in the visible viewport.
+    pub fn reveal_find_match(&mut self, m: &TerminalFindMatch) {
+        let half = usize::from(self.rows) / 2;
+        self.scroll_to_offset(m.rows_from_bottom.saturating_sub(half));
+    }
+
+    /// Searches all scrollback + live rows for `query`, returning matches ordered oldest -> newest.
+    pub fn find_in_scrollback(&mut self, query: &str, case_sensitive: bool) -> Vec<TerminalFindMatch> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let needle: Vec<char> = if case_sensitive {
+            query.chars().collect()
+        } else {
+            query.chars().flat_map(char::to_lowercase).collect()
+        };
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let rows = usize::from(self.rows);
+        let cols = self.cols;
+        let orig_sb = self.parser.screen().scrollback();
+
+        // Discover actual scrollback depth by clamping `usize::MAX`.
+        self.parser.screen_mut().set_scrollback(usize::MAX);
+        let max_sb = self.parser.screen().scrollback();
+        let total_lines = max_sb + rows;
+
+        let mut matches = Vec::new();
+        let mut top = 0usize;
+        while top < total_lines {
+            let (sb, skip) = if top <= max_sb {
+                (max_sb - top, 0)
+            } else {
+                (0, top - max_sb)
+            };
+            self.parser.screen_mut().set_scrollback(sb);
+            for (r, line) in self.parser.screen().rows(0, cols).enumerate().skip(skip) {
+                let abs_row = (max_sb - sb) + r;
+                if abs_row >= total_lines {
+                    break;
+                }
+                let rows_from_bottom = (total_lines - 1) - abs_row;
+                let hay: Vec<char> = line.chars().collect();
+                if hay.len() < needle.len() {
+                    continue;
+                }
+                let hay_cmp: Vec<char> = if case_sensitive {
+                    hay.clone()
+                } else {
+                    hay.iter()
+                        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+                        .collect()
+                };
+                let mut col = 0usize;
+                while col + needle.len() <= hay_cmp.len() {
+                    if hay_cmp[col..col + needle.len()] == needle[..] {
+                        matches.push(TerminalFindMatch {
+                            rows_from_bottom,
+                            col_start: col,
+                            col_end: col + needle.len(),
+                        });
+                        col += needle.len();
+                    } else {
+                        col += 1;
+                    }
+                }
+            }
+            top += rows;
+        }
+        self.parser.screen_mut().set_scrollback(orig_sb);
+        matches
     }
 
     /// Drains PTY output into the emulator. Returns `(changed, exited_now)`.
@@ -1162,5 +1667,107 @@ mod tests {
             assert_eq!(process_title("me@host: ~/src").as_deref(), None);
         }
         assert_eq!(process_title("  "), None);
+    }
+
+    #[test]
+    fn detect_terminal_links_urls_and_compiler_locations() {
+        let rust_line = "  --> crates/sabicode-ui/src/lib.rs:440:12";
+        let link = detect_terminal_link(rust_line, 10).expect("rust file:line:col");
+        assert_eq!(
+            link.kind,
+            TerminalLinkKind::File {
+                path: "crates/sabicode-ui/src/lib.rs".into(),
+                line: 440,
+                col: 12,
+            }
+        );
+
+        let win_line = r"error at C:\Users\dev\app\main.rs:88";
+        let wlink = detect_terminal_link(win_line, 18).expect("windows drive file:line");
+        assert_eq!(
+            wlink.kind,
+            TerminalLinkKind::File {
+                path: r"C:\Users\dev\app\main.rs".into(),
+                line: 88,
+                col: 1,
+            }
+        );
+
+        let ts_line = "src/app.ts(42,10): error TS2304";
+        let tlink = detect_terminal_link(ts_line, 4).expect("typescript file(line,col)");
+        assert_eq!(
+            tlink.kind,
+            TerminalLinkKind::File {
+                path: "src/app.ts".into(),
+                line: 42,
+                col: 10,
+            }
+        );
+
+        let py_line = r#"  File "scripts/build.py", line 19, in main"#;
+        let plink = detect_terminal_link(py_line, 12).expect("python traceback");
+        assert_eq!(
+            plink.kind,
+            TerminalLinkKind::File {
+                path: "scripts/build.py".into(),
+                line: 19,
+                col: 1,
+            }
+        );
+
+        let url_line = "Listening on https://localhost:3000/api/v1.";
+        let ulink = detect_terminal_link(url_line, 20).expect("https url");
+        assert_eq!(ulink.kind, TerminalLinkKind::Url("https://localhost:3000/api/v1".into()));
+
+        assert_eq!(detect_terminal_link("plain text without links", 5), None);
+    }
+
+    #[test]
+    fn scrollback_find_spans_history_and_maps_visible_rows() {
+        let mut s = TerminalSession {
+            id: 1,
+            profile: ShellProfile::default_for_os(),
+            title: String::new(),
+            cwd: PathBuf::new(),
+            parser: vt100::Parser::new_with_callbacks(
+                NonZeroU16::new(4).unwrap(),
+                NonZeroU16::new(30).unwrap(),
+                50,
+                TermCallbacks::default(),
+            ),
+            pty: None,
+            rows: 4,
+            cols: 30,
+            exit_code: None,
+            spawn_error: None,
+            launch: None,
+            capture: None,
+            selection: None,
+        };
+        // Feed 10 lines into a 4-row screen so lines 0..6 are in scrollback.
+        for i in 0..10 {
+            let line = if i % 3 == 0 {
+                format!("line {i}: NEEDLE here\r\n")
+            } else {
+                format!("line {i}: quiet\r\n")
+            };
+            s.parser.process(line.as_bytes());
+        }
+        let matches = s.find_in_scrollback("needle", false);
+        assert_eq!(matches.len(), 4, "lines 0, 3, 6, 9 should match");
+        assert_eq!(s.find_in_scrollback("needle", true).len(), 0);
+        // Reveal the oldest match (line 0) and confirm it maps to a visible row.
+        s.reveal_find_match(&matches[0]);
+        let vis_row = s.visible_row_for_match(&matches[0]).expect("oldest match visible after reveal");
+        assert!(s.row_text(vis_row as u16).contains("line 0: NEEDLE"));
+    }
+
+    #[test]
+    fn available_profiles_returns_at_least_default() {
+        let profiles = ShellProfile::available_profiles();
+        assert!(!profiles.is_empty());
+        for p in profiles {
+            assert_eq!(ShellProfile::from_id(p.id()), Some(p));
+        }
     }
 }

@@ -12,20 +12,25 @@ use sabicode_syntax::{
     HighlightSpan, LanguageInfo, SyntaxRegistry, compute_fold_regions, highlight_line, spans_from_tokens,
 };
 use sabicode_theme::{ResolvedTokenStyle, Rgba, VsCodeTheme};
+mod brackets;
 mod commands;
 pub mod diff;
 mod editing;
 mod find;
 mod minimap;
+pub mod snippet;
 mod wrap;
 
+pub use brackets::StickyLine;
 pub use diff::{DiffHunk, DiffModel, DiffRow, DiffRowKind, DiffViewState, InlineDiffRow, InlineRowKind};
+pub use editing::CaseTransform;
 pub use find::FindOptions;
 pub use minimap::{MinimapLayout, MinimapLine, MinimapLines, minimap_layout};
+pub use snippet::{ParsedSnippet, SnippetGroup, parse_snippet};
 pub use wrap::{LineBreaks, WrapConfig, WrappingIndent, compute_line_breaks};
 
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -87,6 +92,29 @@ pub struct VisibleLine {
     pub last_row: bool,
     /// Vertical indentation guides `(visual_column, is_active)` drawn on this row (first row only).
     pub indent_guides: Vec<(usize, bool)>,
+}
+
+/// `editor.renderWhitespace` modes (ported from VS Code `RenderWhitespace`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderWhitespace {
+    None,
+    Boundary,
+    #[default]
+    Selection,
+    Trailing,
+    All,
+}
+
+impl RenderWhitespace {
+    pub fn from_setting(s: &str) -> Self {
+        match s {
+            "none" => Self::None,
+            "boundary" => Self::Boundary,
+            "trailing" => Self::Trailing,
+            "all" => Self::All,
+            _ => Self::Selection,
+        }
+    }
 }
 
 /// A run of one line with uniform styling and decorations.
@@ -207,6 +235,12 @@ fn utf16_col_to_char(line: &str, col16: usize) -> usize {
     line.chars().count()
 }
 
+/// `(buffer version, caret)` and the bracket pair found there.
+type BracketMatchEntry = ((u64, usize), Option<(usize, usize)>);
+
+/// A foreground override on a line: char range, color, italic, bold.
+pub(crate) type ForegroundRun = (Range<usize>, Option<Rgba>, Option<bool>, Option<bool>);
+
 /// Line-local decorations of one line (all in chars).
 #[derive(Default)]
 struct LineDecorations {
@@ -224,6 +258,10 @@ struct LineDecorations {
     find_matches: Vec<(Range<usize>, bool)>,
     /// Line-local char range of active IME pre-edit composition text.
     ime_marked: Option<Range<usize>>,
+    /// Line-local char ranges of whitespace characters to visualize (`·` / `→`).
+    whitespace_ranges: Vec<Range<usize>>,
+    /// Color for visualized whitespace glyphs (`editorWhitespace.foreground`).
+    whitespace_color: Option<Rgba>,
 }
 
 fn inlay_segment((_, text, color, bg): &(usize, String, Rgba, Rgba)) -> LineSegment {
@@ -245,9 +283,21 @@ fn inlay_segment((_, text, color, bg): &(usize, String, Rgba, Rgba)) -> LineSegm
 
 /// Splits highlight spans into drawable segments at every decoration boundary (all in line-local chars).
 fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usize) -> Vec<LineSegment> {
-    let LineDecorations { carets, selections, squiggles, backgrounds, inlays, foregrounds, bracket_matches, find_matches, ime_marked } = deco;
+    let LineDecorations {
+        carets,
+        selections,
+        squiggles,
+        backgrounds,
+        inlays,
+        foregrounds,
+        bracket_matches,
+        find_matches,
+        ime_marked,
+        whitespace_ranges,
+        whitespace_color,
+    } = deco;
     let tab_size = tab_size.max(1);
-    // Visual column, for expanding `	` to the next tab stop.
+    // Visual column, for expanding tabs to the next tab stop.
     let mut vcol = 0usize;
     let mut cuts: Vec<usize> = carets.to_vec();
     for r in selections {
@@ -267,6 +317,9 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
         cuts.extend([r.start, r.end]);
     }
     if let Some(r) = ime_marked {
+        cuts.extend([r.start, r.end]);
+    }
+    for r in whitespace_ranges {
         cuts.extend([r.start, r.end]);
     }
     cuts.sort_unstable();
@@ -294,12 +347,21 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
                     out.push(seg);
                     next_inlay += 1;
                 }
+                let is_ws = whitespace_ranges.iter().any(|r| r.start <= a && a < r.end);
                 let mut text = String::with_capacity(piece_end - a);
                 for &ch in &chars[a - start..piece_end - start] {
                     if ch == '\t' {
                         let n = tab_size - vcol % tab_size;
-                        text.extend(std::iter::repeat_n(' ', n));
+                        if is_ws {
+                            text.push('→');
+                            text.extend(std::iter::repeat_n(' ', n.saturating_sub(1)));
+                        } else {
+                            text.extend(std::iter::repeat_n(' ', n));
+                        }
                         vcol += n;
+                    } else if is_ws && ch == ' ' {
+                        text.push('·');
+                        vcol += 1;
                     } else {
                         text.push(ch);
                         vcol += 1;
@@ -308,7 +370,11 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
                 let semantic = foregrounds.iter().find(|(r, ..)| r.start <= a && a < r.end);
                 out.push(LineSegment {
                     text,
-                    color: semantic.and_then(|s| s.1).unwrap_or(span.color),
+                    color: if is_ws {
+                        whitespace_color.unwrap_or(Rgba::new(0x86, 0x86, 0x86, 0x70))
+                    } else {
+                        semantic.and_then(|s| s.1).unwrap_or(span.color)
+                    },
                     italic: semantic.and_then(|s| s.2).unwrap_or(span.italic),
                     bold: semantic.and_then(|s| s.3).unwrap_or(span.bold),
                     selected: selections.iter().any(|r| r.start <= a && a < r.end),
@@ -332,6 +398,49 @@ fn build_segments(spans: &[HighlightSpan], deco: &LineDecorations, tab_size: usi
         out.push(seg);
     }
     out
+}
+
+/// Computes contiguous char ranges on `raw_line` whose whitespace should be rendered as `·` / `→`.
+fn compute_whitespace_ranges(raw_line: &str, mode: RenderWhitespace, selections: &[Range<usize>]) -> Vec<Range<usize>> {
+    if mode == RenderWhitespace::None || raw_line.is_empty() || (mode == RenderWhitespace::Selection && selections.is_empty()) {
+        return Vec::new();
+    }
+    let chars: Vec<char> = raw_line.chars().collect();
+    let len = chars.len();
+    let leading_end = chars.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+    let trailing_start = len - chars.iter().rev().take_while(|c| **c == ' ' || **c == '\t').count();
+
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        let ch = chars[i];
+        if ch != ' ' && ch != '\t' {
+            i += 1;
+            continue;
+        }
+        let show = match mode {
+            RenderWhitespace::None => false,
+            RenderWhitespace::All => true,
+            RenderWhitespace::Trailing => i >= trailing_start,
+            RenderWhitespace::Selection => selections.iter().any(|r| r.start <= i && i < r.end),
+            RenderWhitespace::Boundary => {
+                ch == '\t'
+                    || i < leading_end
+                    || i >= trailing_start
+                    || (i > 0 && (chars[i - 1] == ' ' || chars[i - 1] == '\t'))
+                    || (i + 1 < len && (chars[i + 1] == ' ' || chars[i + 1] == '\t'))
+            }
+        };
+        if show {
+            if let Some(last) = ranges.last_mut().filter(|r| r.end == i) {
+                last.end = i + 1;
+            } else {
+                ranges.push(i..i + 1);
+            }
+        }
+        i += 1;
+    }
+    ranges
 }
 
 /// Whole-document derived state that is expensive to compute (O(file)), cached per buffer version
@@ -495,15 +604,27 @@ pub struct EditorTab {
     pub tab_size: usize,
     /// `editor.insertSpaces`: insert spaces instead of `\t` when indenting.
     pub insert_spaces: bool,
+    /// Per-file indentation overrides (from `editor.detectIndentation` or the Status Bar picker).
+    pub tab_size_override: Option<usize>,
+    pub insert_spaces_override: Option<bool>,
+    /// `editor.renderWhitespace` mode.
+    pub render_whitespace: RenderWhitespace,
+    /// `editor.bracketPairColorization.enabled`.
+    pub bracket_pair_colorization: bool,
+    bracket_cache: RefCell<Option<brackets::BracketColorCache>>,
+    /// Last `matching_brackets` result, keyed by `(buffer version, caret)`; it is asked for on every render.
+    bracket_match_cache: Cell<Option<BracketMatchEntry>>,
     /// Sticky UTF-16 columns preserved across consecutive Up/Down/Page moves (`leftoverVisibleColumns`).
     desired_columns: Vec<Option<usize>>,
     /// The cursors `desired_columns` belong to: any other cursor change (a click, Find, Go to Line)
     /// drops the sticky columns.
     desired_columns_for: Vec<Cursor>,
-    /// Offsets of closing brackets/quotes that were auto-inserted (for overtype skipping), valid while
-    /// the buffer is at `auto_closed_version`. Typing inside the pair maps them; any other edit drops them.
-    auto_closed_positions: Vec<usize>,
+    /// Interior ranges `(open + 1)..close` of auto-closed bracket/quote pairs, valid while the buffer
+    /// is at `auto_closed_version`. Typing inside the pair or moving Left/Right inside it preserves them.
+    auto_closed_ranges: Vec<Range<usize>>,
     auto_closed_version: u64,
+    /// Active interactive snippet tabstop session (`Tab` / `Shift+Tab` / `Esc`).
+    pub(crate) snippet: Option<snippet::SnippetSession>,
     /// Set for webview panels (`vscode.WebviewPanel`): the tab shows that webview instead of text.
     pub webview: Option<u64>,
     /// Folding ranges from a language server / extension: `(buffer version, line count, ranges)`.
@@ -535,6 +656,10 @@ pub struct EditorTab {
     pub diff: Option<DiffViewState>,
     /// Active IME pre-edit composition char range in `self.buffer` (underlined while composing).
     pub ime_marked_range: Option<Range<usize>>,
+    /// Pinned tab (`workbench.action.pinEditor`): kept at the start of the tab strip and skipped by bulk closes.
+    pub pinned: bool,
+    /// Preview tab (`workbench.editor.enablePreview`): italic title, reused by single-click until edited or kept.
+    pub preview: bool,
 }
 
 /// One line laid out in rows: where each char column is drawn (tabs expanded, inlay hints injected) and
@@ -622,10 +747,17 @@ impl EditorTab {
             last_edit: None,
             tab_size: 4,
             insert_spaces: true,
+            tab_size_override: None,
+            insert_spaces_override: None,
+            render_whitespace: RenderWhitespace::Selection,
+            bracket_pair_colorization: true,
+            bracket_cache: RefCell::new(None),
+            bracket_match_cache: Cell::new(None),
             desired_columns: Vec::new(),
             desired_columns_for: Vec::new(),
-            auto_closed_positions: Vec::new(),
+            auto_closed_ranges: Vec::new(),
             auto_closed_version: 0,
+            snippet: None,
             webview: None,
             provider_folds: None,
             folds_generation: 0,
@@ -641,6 +773,8 @@ impl EditorTab {
             disk_conflict: None,
             diff: None,
             ime_marked_range: None,
+            pinned: false,
+            preview: false,
         }
     }
 
@@ -662,6 +796,10 @@ impl EditorTab {
         tab.syntax = self.syntax.clone();
         tab.tab_size = self.tab_size;
         tab.insert_spaces = self.insert_spaces;
+        tab.tab_size_override = self.tab_size_override;
+        tab.insert_spaces_override = self.insert_spaces_override;
+        tab.render_whitespace = self.render_whitespace;
+        tab.bracket_pair_colorization = self.bracket_pair_colorization;
         tab.wrap = self.wrap;
         tab.word_wrap_override = self.word_wrap_override;
         tab.scroll_top_row = self.scroll_top_row;
@@ -706,6 +844,14 @@ impl EditorTab {
             .clone()
             .map(|scope| (syntax_reg.grammars(), scope));
         *self.token_cache.borrow_mut() = None;
+    }
+
+    /// Switches this tab's language mode (`Change Language Mode`) and re-attaches its grammar.
+    pub fn set_language(&mut self, lang: LanguageInfo, syntax_reg: &SyntaxRegistry) {
+        self.language = lang;
+        self.attach_syntax(syntax_reg);
+        *self.minimap_cache.borrow_mut() = None;
+        self.bracket_match_cache.set(None);
     }
 
     /// True while some visible lines are still shown with fallback colors because the TextMate
@@ -844,6 +990,7 @@ impl EditorTab {
     /// Applies one edit per cursor as a single undoable transaction and maps every cursor through it.
     /// When `collapse` is set, each cursor ends up as a caret after its own edit.
     fn apply_cursor_edits(&mut self, edits: Vec<TextEdit>, collapse: bool) {
+        self.preview = false;
         self.clear_desired_columns();
         let kind = self.next_edit_kind.take();
         let merge = match (kind, &self.last_edit) {
@@ -863,6 +1010,9 @@ impl EditorTab {
             }
         }
         let auto_closed = self.auto_closed_after(&non_overlapping);
+        if let Some(snip) = self.snippet.as_mut() {
+            snip.map_edits(&non_overlapping);
+        }
         for c in &mut self.cursors {
             let head = map_offset(c.head, &non_overlapping);
             let anchor = map_offset(c.anchor, &non_overlapping);
@@ -881,29 +1031,125 @@ impl EditorTab {
             c.anchor = c.anchor.min(max);
         }
         self.dedup_cursors();
+        if self.snippet.as_ref().is_some_and(|s| !s.cursors_inside_active(&self.cursors)) {
+            self.snippet = None;
+        }
         self.update_last_undo_cursors_after();
         self.ensure_primary_cursor_visible();
         self.last_edit = kind.map(|k| (k, self.buffer.version(), self.cursors.clone()));
     }
 
-    /// The auto-closed characters mapped through `edits` (sorted, non-overlapping, pre-edit offsets):
-    /// typing before a closing character moves it, deleting or replacing it drops it.
-    pub(crate) fn auto_closed_after(&self, edits: &[TextEdit]) -> Vec<usize> {
+    /// Maps tracked auto-closed interior ranges `(open + 1)..close` through sorted, non-overlapping `edits`.
+    pub(crate) fn auto_closed_after(&self, edits: &[TextEdit]) -> Vec<Range<usize>> {
         self.auto_closed()
             .iter()
-            .filter(|&&p| !edits.iter().any(|e| e.range.start <= p && p < e.range.end))
-            .map(|&p| map_offset(p, edits))
+            .filter(|r| !edits.iter().any(|e| e.range.start <= r.end && r.end < e.range.end))
+            .map(|r| {
+                // Keep `start` anchored when inserting at `r.start`, shift `end` after insertions before/at `r.end`.
+                let mut start_delta: isize = 0;
+                for e in edits {
+                    let ins = e.new_text.chars().count() as isize;
+                    let rem = (e.range.end - e.range.start) as isize;
+                    if e.range.end < r.start || (e.range.end == r.start && !e.range.is_empty()) {
+                        start_delta += ins - rem;
+                    } else if e.range.start < r.start {
+                        start_delta = (e.range.start as isize + start_delta) - r.start as isize;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                let new_start = (r.start as isize + start_delta).max(0) as usize;
+                let new_end = map_offset(r.end, edits).max(new_start);
+                new_start..new_end
+            })
             .collect()
     }
 
-    pub(crate) fn set_auto_closed(&mut self, positions: Vec<usize>) {
-        self.auto_closed_positions = positions;
+    pub(crate) fn set_auto_closed(&mut self, ranges: Vec<Range<usize>>) {
+        self.auto_closed_ranges = ranges;
         self.auto_closed_version = self.buffer.version();
     }
 
-    /// Auto-closed characters, if no other edit happened since they were recorded or mapped.
-    pub(crate) fn auto_closed(&self) -> &[usize] {
-        if self.auto_closed_version == self.buffer.version() { &self.auto_closed_positions } else { &[] }
+    /// Auto-closed interior ranges `(open + 1)..close`, if no untracked edit intervened.
+    pub(crate) fn auto_closed(&self) -> &[Range<usize>] {
+        if self.auto_closed_version == self.buffer.version() { &self.auto_closed_ranges } else { &[] }
+    }
+
+    /// Retains auto-closed pairs whose interior still contains at least one caret (VS Code overtype across arrows).
+    pub(crate) fn prune_auto_closed_outside_cursors(&mut self) {
+        if self.auto_closed_version != self.buffer.version() {
+            self.auto_closed_ranges.clear();
+            return;
+        }
+        let cursors = &self.cursors;
+        self.auto_closed_ranges
+            .retain(|r| cursors.iter().any(|c| c.head >= r.start && c.head <= r.end));
+    }
+
+    /// Returns the TextMate (or fallback heuristic) scope at `(line_idx, col_chars)` for scope-aware
+    /// bracket matching and `autoClosingPairs.not_in`.
+    /// Theme used only to drive the fallback highlighter when a line has no TextMate tokens yet.
+    fn fallback_theme() -> &'static VsCodeTheme {
+        static THEME: OnceLock<VsCodeTheme> = OnceLock::new();
+        THEME.get_or_init(VsCodeTheme::dark_modern_default)
+    }
+
+    pub(crate) fn scope_at_line_col(&self, line_idx: usize, col_chars: usize) -> String {
+        let rope = self.buffer.rope();
+        if line_idx >= rope.len_lines() {
+            return String::new();
+        }
+        let raw = line_without_eol(&rope, line_idx);
+        // Check cached TextMate spans first (O(1) lookup on already-tokenized lines).
+        if let Some(cache) = self.token_cache.borrow().as_ref()
+            && let Some(Some(spans)) = cache.spans.get(line_idx)
+        {
+            let mut c = 0usize;
+            for sp in spans {
+                let len = sp.text.chars().count();
+                if col_chars >= c && col_chars < c + len {
+                    return sp.scope.clone();
+                }
+                c += len;
+            }
+            if let Some(last) = spans.last() {
+                return last.scope.clone();
+            }
+        }
+        let spans = highlight_line(&raw, &self.language.id, Self::fallback_theme());
+        let mut c = 0usize;
+        for sp in &spans {
+            let len = sp.text.chars().count();
+            if col_chars >= c && col_chars < c + len {
+                return sp.scope.clone();
+            }
+            c += len;
+        }
+        String::new()
+    }
+
+    /// Per-char mask on `line_idx`: `true` when that character lies inside a string, comment, or regex scope.
+    pub(crate) fn line_non_code_mask(&self, line_idx: usize) -> Vec<bool> {
+        let rope = self.buffer.rope();
+        if line_idx >= rope.len_lines() {
+            return Vec::new();
+        }
+        let mask_of = |spans: &[HighlightSpan]| {
+            let mut mask = Vec::new();
+            for sp in spans {
+                let non_code = sp.scope.contains("string") || sp.scope.contains("comment") || sp.scope.contains("regexp");
+                mask.extend(std::iter::repeat_n(non_code, sp.text.chars().count()));
+            }
+            mask
+        };
+        if let Some(cache) = self.token_cache.borrow().as_ref()
+            && let Some(Some(cached)) = cache.spans.get(line_idx)
+        {
+            return mask_of(cached);
+        }
+        let raw = line_without_eol(&rope, line_idx);
+        mask_of(&highlight_line(&raw, &self.language.id, Self::fallback_theme()))
     }
 
     /// Converts an LSP position (`line`, UTF-16 column) to a char index.
@@ -1093,7 +1339,7 @@ impl EditorTab {
     /// and splitting matching bracket pairs (`{|}`) across three lines with an indented middle line.
     pub fn insert_newline_auto_indent(&mut self) {
         self.dedup_cursors();
-        self.auto_closed_positions.clear();
+        self.auto_closed_ranges.clear();
         let eol = self.buffer.line_ending().as_str().to_string();
         let unit = self.indent_unit();
         let rope = self.buffer.rope();
@@ -1237,7 +1483,7 @@ impl EditorTab {
     /// Undo (`Ctrl+Z`), restoring all cursors and selections from before the transaction.
     pub fn undo(&mut self) -> bool {
         self.clear_desired_columns();
-        self.auto_closed_positions.clear();
+        self.auto_closed_ranges.clear();
         match self.buffer.undo_with_cursors() {
             Some(cs) => {
                 self.cursors = cs.into_iter().map(|(anchor, head)| Cursor { anchor, head }).collect();
@@ -1255,7 +1501,7 @@ impl EditorTab {
     /// Redo (`Ctrl+Y` / `Ctrl+Shift+Z`), restoring all cursors and selections from after the transaction.
     pub fn redo(&mut self) -> bool {
         self.clear_desired_columns();
-        self.auto_closed_positions.clear();
+        self.auto_closed_ranges.clear();
         match self.buffer.redo_with_cursors() {
             Some(cs) => {
                 self.cursors = cs.into_iter().map(|(anchor, head)| Cursor { anchor, head }).collect();
@@ -1314,7 +1560,6 @@ impl EditorTab {
     pub fn move_left(&mut self) {
         self.break_undo_group();
         self.clear_desired_columns();
-        self.auto_closed_positions.clear();
         let moved: Vec<Cursor> = self
             .cursors
             .iter()
@@ -1328,13 +1573,16 @@ impl EditorTab {
             .collect();
         self.cursors = moved;
         self.dedup_cursors();
+        self.prune_auto_closed_outside_cursors();
+        if self.snippet.as_ref().is_some_and(|s| !s.cursors_inside_active(&self.cursors)) {
+            self.snippet = None;
+        }
         self.ensure_primary_cursor_visible();
     }
 
     pub fn move_right(&mut self) {
         self.break_undo_group();
         self.clear_desired_columns();
-        self.auto_closed_positions.clear();
         let moved: Vec<Cursor> = self
             .cursors
             .iter()
@@ -1348,12 +1596,16 @@ impl EditorTab {
             .collect();
         self.cursors = moved;
         self.dedup_cursors();
+        self.prune_auto_closed_outside_cursors();
+        if self.snippet.as_ref().is_some_and(|s| !s.cursors_inside_active(&self.cursors)) {
+            self.snippet = None;
+        }
         self.ensure_primary_cursor_visible();
     }
 
     fn move_vertical_impl(&mut self, down: bool, extend: bool) {
         self.break_undo_group();
-        self.auto_closed_positions.clear();
+        self.auto_closed_ranges.clear();
         if self.wrap.is_some() {
             let moved: Vec<Cursor> = self
                 .cursors
@@ -1431,7 +1683,7 @@ impl EditorTab {
     /// growing the selection; otherwise the selection collapses.
     fn move_cursors_with(&mut self, extend: bool, target: impl Fn(&Self, &Cursor) -> usize) {
         self.break_undo_group();
-        self.auto_closed_positions.clear();
+        self.auto_closed_ranges.clear();
         let moved: Vec<Cursor> = self
             .cursors
             .iter()
@@ -1454,7 +1706,8 @@ impl EditorTab {
         self.clear_desired_columns();
         self.move_cursors_with(extend, |this, c| {
             let rope = this.buffer.rope();
-            let line = rope.char_to_line(c.head.min(rope.len_chars()));
+            let head = c.head.min(rope.len_chars());
+            let line = rope.char_to_line(head);
             let line_start = rope.line_to_char(line);
             let content_len = this.buffer.line_content_len_chars(line);
             let first_non_ws = rope
@@ -1464,17 +1717,51 @@ impl EditorTab {
                 .take_while(|ch| *ch == ' ' || *ch == '\t')
                 .count();
             let smart = line_start + first_non_ws;
-            if c.head == smart { line_start } else { smart }
+            if this.wrap.is_some() {
+                let layout = this.row_layout(line);
+                if let Some(b) = &layout.breaks {
+                    let (row, _) = layout.row_and_x(head - line_start);
+                    if row > 0 {
+                        let row_start_view = b.row_range(row).start;
+                        let row_start_col = layout.map.partition_point(|&o| o < row_start_view).min(content_len);
+                        let visual_home = line_start + row_start_col;
+                        if head != visual_home {
+                            return visual_home;
+                        }
+                    }
+                }
+            }
+            if head == smart { line_start } else { smart }
         });
     }
 
-    /// `cursorEnd`: end of the line's content (before the line ending).
+    /// `cursorEnd`: when word-wrapped, stops at the end of the current visual row first and moves to the
+    /// logical line end on a second press (matching VS Code's `cursorEnd`).
     pub fn move_end(&mut self, extend: bool) {
         self.clear_desired_columns();
         self.move_cursors_with(extend, |this, c| {
             let rope = this.buffer.rope();
-            let line = rope.char_to_line(c.head.min(rope.len_chars()));
-            rope.line_to_char(line) + this.buffer.line_content_len_chars(line)
+            let head = c.head.min(rope.len_chars());
+            let line = rope.char_to_line(head);
+            let line_start = rope.line_to_char(line);
+            let content_len = this.buffer.line_content_len_chars(line);
+            let logical_end = line_start + content_len;
+            if this.wrap.is_some() {
+                let layout = this.row_layout(line);
+                if let Some(b) = &layout.breaks {
+                    let (row, _) = layout.row_and_x(head - line_start);
+                    if row + 1 < b.row_count() {
+                        let row_end_view = b.row_range(row).end;
+                        let hi = layout.map.partition_point(|&o| o < row_end_view);
+                        let row_end_col = hi.saturating_sub(1).min(content_len);
+                        let visual_end = line_start + row_end_col;
+                        if head != visual_end {
+                            return visual_end;
+                        }
+                    }
+                }
+            }
+            logical_end
         });
     }
 
@@ -1634,6 +1921,55 @@ impl EditorTab {
         (line, row, x)
     }
 
+    /// Computes `(viewport_row, visual_column)` for `char_pos` accounting for both soft word-wrap rows
+    /// and collapsed fold regions (used to place the OS IME candidate popup accurately at the caret).
+    pub fn visible_row_offset_of(&self, char_pos: usize) -> Option<(usize, usize)> {
+        self.ensure_view_cache();
+        let rope = self.buffer.rope();
+        let total = rope.len_lines();
+        if total == 0 {
+            return Some((0, 0));
+        }
+        let (target_line, target_row, vcol) = self.row_of_char(char_pos);
+        let top_line = self.scroll_top_line.min(total - 1);
+        if target_line < top_line || (target_line == top_line && target_row < self.scroll_top_row) {
+            return None;
+        }
+        let cache = self.view_cache.borrow();
+        let mut line = top_line;
+        let mut skip = self.scroll_top_row;
+        let mut screen_row = 0usize;
+        let limit = self.visible_line_count.max(1) + 4;
+        while line < total && screen_row < limit {
+            let fold_end = cache
+                .as_ref()
+                .and_then(|c| c.folds.get(&line).copied())
+                .filter(|_| self.folded_start_lines.contains(&line));
+            let row_count = if fold_end.is_some() { 1 } else { self.row_layout(line).rows() };
+            if line == target_line {
+                let row_in_line = target_row.min(row_count.saturating_sub(1));
+                if row_in_line < skip {
+                    return None;
+                }
+                return Some((screen_row + (row_in_line - skip), vcol));
+            }
+            // If the target line is inside a folded block, anchor to the folded header row.
+            if let Some(fe) = fold_end {
+                if target_line <= fe {
+                    return Some((screen_row, vcol));
+                }
+                screen_row += 1usize.saturating_sub(skip);
+                skip = 0;
+                line = fe + 1;
+            } else {
+                screen_row += row_count.saturating_sub(skip);
+                skip = 0;
+                line += 1;
+            }
+        }
+        None
+    }
+
     /// Char index on row `row` of `line` closest to `x` columns from where the text starts (clicks).
     pub fn char_at_row_x(&self, line: usize, row: usize, x: f32) -> usize {
         let rope = self.buffer.rope();
@@ -1742,6 +2078,62 @@ impl EditorTab {
         }
     }
 
+    /// Folds the innermost unfolded region containing (or starting at) the primary cursor (`Ctrl+Shift+[`).
+    pub fn fold_at_cursor(&mut self) {
+        self.ensure_view_cache();
+        let cur_line = self.buffer.char_to_position(self.primary_cursor().head).line;
+        let target = self.view_cache.borrow().as_ref().and_then(|c| {
+            c.folds
+                .iter()
+                .filter(|&(&s, &e)| s <= cur_line && cur_line <= e && !self.folded_start_lines.contains(&s))
+                .max_by_key(|&(&s, _)| s)
+                .map(|(&s, _)| s)
+        });
+        if let Some(start_line) = target {
+            self.folded_start_lines.insert(start_line);
+            if cur_line > start_line {
+                let col = self.buffer.rope().line_to_char(start_line);
+                self.cursors = vec![Cursor::new(col)];
+            }
+        }
+    }
+
+    /// Unfolds the folded region at or immediately enclosing the primary cursor (`Ctrl+Shift+]`).
+    pub fn unfold_at_cursor(&mut self) {
+        self.ensure_view_cache();
+        let cur_line = self.buffer.char_to_position(self.primary_cursor().head).line;
+        if self.folded_start_lines.remove(&cur_line) {
+            return;
+        }
+        let target = self.view_cache.borrow().as_ref().and_then(|c| {
+            c.folds
+                .iter()
+                .filter(|&(&s, &e)| s <= cur_line && cur_line <= e && self.folded_start_lines.contains(&s))
+                .max_by_key(|&(&s, _)| s)
+                .map(|(&s, _)| s)
+        });
+        if let Some(start_line) = target {
+            self.folded_start_lines.remove(&start_line);
+        }
+    }
+
+    /// Folds all foldable regions (`Ctrl+K Ctrl+0`).
+    pub fn fold_all(&mut self) {
+        self.ensure_view_cache();
+        let starts: Vec<usize> = self
+            .view_cache
+            .borrow()
+            .as_ref()
+            .map(|c| c.folds.keys().copied().collect())
+            .unwrap_or_default();
+        self.folded_start_lines.extend(starts);
+    }
+
+    /// Unfolds every folded region in the document (`Ctrl+K Ctrl+J`).
+    pub fn unfold_all(&mut self) {
+        self.folded_start_lines.clear();
+    }
+
     /// Recomputes fold regions and quick-diff markers only when the buffer or HEAD text changed.
     fn ensure_view_cache(&self) {
         let head_key = self
@@ -1774,8 +2166,14 @@ impl EditorTab {
                 }
             }
             None => {
-                let all_lines: Vec<String> = (0..rope.len_lines()).map(|i| rope.line(i).to_string()).collect();
-                for r in compute_fold_regions(&all_lines) {
+                let regions = compute_fold_regions(
+                    rope.len_lines(),
+                    |i| rope.line(i).into(),
+                    self.tab_size,
+                    self.language.folding_off_side,
+                    self.language.folding_markers.as_ref(),
+                );
+                for r in regions {
                     let e = folds.entry(r.start_line).or_insert(r.end_line);
                     *e = (*e).max(r.end_line);
                 }
@@ -1908,6 +2306,8 @@ impl EditorTab {
             None
         };
         let find_scope_bg = theme.color_or("editor.findRangeHighlightBackground", Rgba::new(0x3A, 0x3D, 0x41, 0x66));
+        let snippet_bg = theme.color_or("editor.snippetTabstopHighlightBackground", Rgba::new(0x7C, 0x7C, 0x7C, 0x4D));
+        let whitespace_color = theme.color_or("editorWhitespace.foreground", Rgba::new(0x86, 0x86, 0x86, 0x70));
         let mut out = Vec::with_capacity(self.visible_line_count);
         let mut line_idx = self.scroll_top_line.min(total_lines.saturating_sub(1));
         let mut skip_rows = self.scroll_top_row;
@@ -2015,6 +2415,15 @@ impl EditorTab {
                     backgrounds.push((s..e, find_scope_bg));
                 }
             }
+            for r in self.snippet_highlight_ranges() {
+                if r.start < line_end && r.end > line_start {
+                    let s = r.start.max(line_start) - line_start;
+                    let e = r.end.min(line_end) - line_start;
+                    if e > s {
+                        backgrounds.push((s..e, snippet_bg));
+                    }
+                }
+            }
             let mut line_find_matches: Vec<(Range<usize>, bool)> = Vec::new();
             if let Some(matches) = &active_find_matches {
                 // Binary search to first match whose end > line_start
@@ -2040,13 +2449,14 @@ impl EditorTab {
             if self.wrap.is_some() && !inlays.is_empty() {
                 wrap_inlays.insert(line_idx, inlays.iter().map(|i| (i.0, i.1.clone())).collect());
             }
-            let foregrounds = decorations
+            let mut foregrounds: Vec<ForegroundRun> = decorations
                 .foregrounds
                 .iter()
                 .filter(|f| f.start.line == line_idx)
                 .map(|f| (to_chars(&f.start, &f.end), f.color, f.italic, f.bold))
                 .filter(|(r, ..)| r.end > r.start)
                 .collect();
+            foregrounds.extend(self.bracket_color_overrides(line_idx, theme));
             let mut bracket_matches = Vec::new();
             if let Some((b1, b2)) = bracket_pair {
                 for b in [b1, b2] {
@@ -2061,6 +2471,7 @@ impl EditorTab {
                 .filter(|r| r.start < line_end && r.end > line_start)
                 .map(|r| (r.start.max(line_start) - line_start)..(r.end.min(line_end) - line_start))
                 .filter(|r| !r.is_empty());
+            let whitespace_ranges = compute_whitespace_ranges(&raw_line, self.render_whitespace, &selections);
             let deco = LineDecorations {
                 carets: carets.clone(),
                 selections,
@@ -2071,6 +2482,8 @@ impl EditorTab {
                 bracket_matches,
                 find_matches: line_find_matches,
                 ime_marked: line_ime,
+                whitespace_ranges,
+                whitespace_color: Some(whitespace_color),
             };
             let segments = build_segments(&spans, &deco, self.tab_size);
             // A caret at the end of the line is drawn before trailing virtual text instead.
@@ -2208,8 +2621,8 @@ mod tests {
         // Fold line 0 (`fn demo() { ... }`)
         tab.toggle_fold_at_line(0);
         let vis = tab.visible_highlighted_lines(&theme);
-        // Line 0 is folded so lines 1..=3 are collapsed into line 0!
-        assert_eq!(vis.len(), 2);
+        // Indentation folding (VS Code's `indentRangeProvider`) hides lines 1..=2; the closing `}` stays visible.
+        assert_eq!(vis.len(), 3);
         assert!(vis[0].is_folded);
     }
 
@@ -2494,5 +2907,43 @@ mod decoration_tests {
         assert_eq!(char_column_at_visual_with_inlays(line, 13.0, 4, &[(12, 3)]), 12);
         assert_eq!(char_column_at_visual_with_inlays(line, 16.2, 4, &[(12, 3)]), 13);
         assert_eq!(char_column_at_visual_with_inlays(line, 4.2, 4, &[(12, 3)]), 4);
+    }
+
+    #[test]
+    fn word_wrap_home_end_and_visible_row_offset_with_folding() {
+        // 1. Visual-row Home/End on a wrapped line
+        let mut tab = tests::rust_tab("    alpha beta gamma delta\n");
+        tab.wrap = Some(WrapConfig { column: 13, indent: WrappingIndent::Same });
+        // Place caret in middle of row 1 ("beta ")
+        let beta_pos = "    alpha be".len();
+        tab.cursors = vec![Cursor::new(beta_pos)];
+        tab.move_home(false);
+        // First Home stops at start of row 1 ("beta"), not column 0.
+        assert_eq!(tab.primary_cursor().head, "    alpha ".len());
+        tab.move_home(false);
+        // Second Home jumps to smart first non-whitespace of the logical line.
+        assert_eq!(tab.primary_cursor().head, 4);
+
+        // From row 0 ("    alpha "), first End stops at end of row 0, second End jumps to logical line end.
+        tab.move_end(false);
+        let row0_end = tab.primary_cursor().head;
+        assert!(row0_end < "    alpha beta gamma delta".len(), "first End should stay on row 0: {row0_end}");
+        tab.move_end(false);
+        assert_eq!(tab.primary_cursor().head, "    alpha beta gamma delta".len());
+
+        // 2. visible_row_offset_of skips folded lines and counts wrapped rows
+        let src = "fn folded() {\n    line1();\n    line2();\n}\n    alpha beta gamma delta\nfinal_line\n";
+        let mut tab2 = tests::rust_tab(src);
+        tab2.visible_line_count = 30;
+        tab2.wrap = Some(WrapConfig { column: 13, indent: WrappingIndent::Same });
+        tab2.toggle_fold_at_line(0); // hides lines 1..=2; the closing `}` stays on row 1
+        // Line 4 ("    alpha beta gamma delta") starts at viewport row 2 and wraps into 4 rows.
+        let line4_start = tab2.buffer.rope().line_to_char(4);
+        assert_eq!(tab2.visible_row_offset_of(line4_start).map(|(r, _)| r), Some(2));
+        let line4_row1 = line4_start + "    alpha ".len();
+        assert_eq!(tab2.visible_row_offset_of(line4_row1).map(|(r, _)| r), Some(3));
+        // Line 5 ("final_line") sits right below the 4 wrapped rows of line 4 ("    alpha ", "beta ", "gamma ", "delta") -> viewport row 6.
+        let line5_start = tab2.buffer.rope().line_to_char(5);
+        assert_eq!(tab2.visible_row_offset_of(line5_start).map(|(r, _)| r), Some(6));
     }
 }

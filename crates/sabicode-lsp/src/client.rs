@@ -489,6 +489,7 @@ fn parse_completion(result: &Value) -> (Vec<CompletionItem>, bool) {
                 .map(|e| e.new_text.clone())
                 .or_else(|| it.get("insertText").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_else(|| label.clone());
+            let snippet_source = is_snippet.then_some(raw_insert.clone());
             let (insert_text, caret) = if is_snippet {
                 snippet_to_text(&raw_insert)
             } else {
@@ -522,6 +523,7 @@ fn parse_completion(result: &Value) -> (Vec<CompletionItem>, bool) {
                     .map(|a| a.iter().filter_map(parse_text_edit).collect())
                     .unwrap_or_default(),
                 caret_offset: caret,
+                snippet_source,
             })
         })
         .collect();
@@ -1084,6 +1086,18 @@ impl LanguageClient {
         }
     }
 
+    /// Sends `workspace/didChangeWatchedFiles` (`1 = Created`, `2 = Changed`, `3 = Deleted`).
+    pub fn did_change_watched_files(&self, changes: &[(PathBuf, u8)]) {
+        if changes.is_empty() || !self.is_ready() {
+            return;
+        }
+        let items: Vec<Value> = changes
+            .iter()
+            .map(|(p, kind)| json!({ "uri": path_to_uri(p), "type": kind }))
+            .collect();
+        self.notify("workspace/didChangeWatchedFiles", json!({ "changes": items }));
+    }
+
     fn position_params(path: &Path, line: usize, character: usize) -> Value {
         json!({
             "textDocument": { "uri": path_to_uri(path) },
@@ -1397,6 +1411,16 @@ impl LspManager {
             self.latest_pull.remove(&key);
             self.pull_retry.remove(&key);
             self.pulled.remove(&key);
+        }
+    }
+
+    /// Broadcasts file-system changes (`1 = Created`, `2 = Changed`, `3 = Deleted`) to all running LSP servers.
+    pub fn did_change_watched_files(&mut self, changes: &[(PathBuf, u8)]) {
+        if changes.is_empty() {
+            return;
+        }
+        for client in self.clients.values() {
+            client.did_change_watched_files(changes);
         }
     }
 

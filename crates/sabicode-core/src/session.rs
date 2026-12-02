@@ -108,6 +108,31 @@ pub struct Session {
     pub panel_height: Option<u32>,
     #[serde(default)]
     pub split_ratio_pct: Option<u16>,
+    /// Editor groups after the second one (group 2, 3, ...), with more than two groups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_groups: Vec<SessionGroup>,
+    /// The editor grid (`editorGroupsService` serialized grid) with more than two groups or a non-default
+    /// two-group layout; without it two groups sit side by side at `split_ratio_pct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<SessionGridNode>,
+}
+
+/// The editors of one editor group.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGroup {
+    #[serde(default)]
+    pub tabs: Vec<SessionTab>,
+    #[serde(default)]
+    pub active: usize,
+}
+
+/// A node of the saved editor grid: a group, or a row (`vertical: false`) / column of nodes with sizes in
+/// permille.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionGridNode {
+    Group(usize),
+    Branch { vertical: bool, children: Vec<(SessionGridNode, u16)> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,9 +316,26 @@ mod tests {
             sidebar_width: Some(300),
             panel_height: Some(220),
             split_ratio_pct: Some(600),
+            extra_groups: vec![SessionGroup { tabs: vec![SessionTab { path: "c.rs".into(), line: 0, column: 0 }], active: 0 }],
+            grid: Some(SessionGridNode::Branch {
+                vertical: false,
+                children: vec![
+                    (SessionGridNode::Group(0), 500),
+                    (
+                        SessionGridNode::Branch {
+                            vertical: true,
+                            children: vec![(SessionGridNode::Group(1), 500), (SessionGridNode::Group(2), 500)],
+                        },
+                        500,
+                    ),
+                ],
+            }),
         };
         let back: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+        // Sessions saved before editor grids still load.
+        let old: Session = serde_json::from_str(r#"{"tabs":[],"split_open":true}"#).unwrap();
+        assert!(old.extra_groups.is_empty() && old.grid.is_none());
     }
 
     #[test]

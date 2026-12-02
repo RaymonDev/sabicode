@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{Bounds, Context, MouseButton, Pixels, canvas, div, prelude::*, px, relative};
+use sabicode_core::session::SessionGridNode;
 use sabicode_editor::EditorTab;
 
 use crate::palette::tca;
@@ -97,6 +98,45 @@ impl GridNode {
                 }
             }
         }
+    }
+
+    /// The grid as saved in the session (`SerializedGrid`), sizes in permille.
+    pub fn to_session(&self) -> SessionGridNode {
+        match self {
+            Self::Leaf { group_idx } => SessionGridNode::Group(*group_idx),
+            Self::Branch { orientation, children } => SessionGridNode::Branch {
+                vertical: *orientation == SplitOrientation::Vertical,
+                children: children
+                    .iter()
+                    .map(|(c, w)| (c.to_session(), (w * 1000.0).round().clamp(1.0, 1000.0) as u16))
+                    .collect(),
+            },
+        }
+    }
+
+    /// A saved grid, when it holds groups `0..group_count` exactly once each.
+    pub fn from_session(node: &SessionGridNode, group_count: usize) -> Option<Self> {
+        fn build(node: &SessionGridNode) -> Option<GridNode> {
+            match node {
+                SessionGridNode::Group(g) => Some(GridNode::Leaf { group_idx: *g }),
+                SessionGridNode::Branch { vertical, children } => {
+                    if children.len() < 2 {
+                        return None;
+                    }
+                    let mut kids = Vec::with_capacity(children.len());
+                    for (c, w) in children {
+                        kids.push((build(c)?, f32::from((*w).max(1)) / 1000.0));
+                    }
+                    normalize_weights(&mut kids);
+                    let orientation = if *vertical { SplitOrientation::Vertical } else { SplitOrientation::Horizontal };
+                    Some(GridNode::Branch { orientation, children: kids })
+                }
+            }
+        }
+        let grid = build(node)?;
+        let mut groups = grid.leaf_order();
+        groups.sort_unstable();
+        (groups == (0..group_count).collect::<Vec<_>>()).then_some(grid)
     }
 
     /// Gives every child of every branch the same size (`applyLayout` with no explicit group sizes).
@@ -954,5 +994,25 @@ mod equalize_tests {
         let GridNode::Branch { children, .. } = &g else { panic!("expected a branch") };
         assert_eq!(children.len(), 3);
         assert!(children.iter().all(|(_, w)| (w - 1.0 / 3.0).abs() < 1e-6));
+    }
+}
+
+#[cfg(test)]
+mod session_grid_tests {
+    use super::*;
+
+    #[test]
+    fn grid_round_trips_through_the_session() {
+        let mut g = GridNode::Leaf { group_idx: 0 };
+        assert!(g.split_leaf(0, 1, GroupDirection::Right));
+        assert!(g.split_leaf(0, 2, GroupDirection::Down));
+        assert!(g.split_leaf(1, 3, GroupDirection::Down));
+        let saved = g.to_session();
+        let back = GridNode::from_session(&saved, 4).expect("valid grid");
+        assert_eq!(back.leaf_order(), g.leaf_order());
+        assert_eq!(back.to_session(), saved);
+        // A grid that does not hold exactly the restored groups is not used.
+        assert!(GridNode::from_session(&saved, 3).is_none());
+        assert!(GridNode::from_session(&SessionGridNode::Branch { vertical: false, children: vec![(SessionGridNode::Group(0), 1000)] }, 1).is_none());
     }
 }

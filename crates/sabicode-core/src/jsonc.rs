@@ -213,23 +213,47 @@ fn top_level_properties(text: &str) -> Option<(usize, usize, Vec<(String, usize,
 /// (like VS Code's `jsonc-parser` `modify()` used when the Settings UI writes `settings.json`).
 /// An empty or invalid document is replaced by `{ "key": value }`.
 pub fn set_jsonc_property(text: &str, key: &str, value: &serde_json::Value) -> String {
-    let rendered = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
+    set_property(text, key, value, false)
+}
+
+/// Like [`set_jsonc_property`], writing an object or array value over several lines indented like the file
+/// (`modify()` with the editor's formatting options), as for the `folders` of a `.code-workspace`.
+pub fn set_jsonc_property_formatted(text: &str, key: &str, value: &serde_json::Value) -> String {
+    set_property(text, key, value, true)
+}
+
+fn set_property(text: &str, key: &str, value: &serde_json::Value, formatted: bool) -> String {
     let quoted_key = serde_json::to_string(key).unwrap_or_default();
-    let Some((_open, close, props)) = top_level_properties(text) else {
-        return format!("{{\n    {quoted_key}: {rendered}\n}}\n");
-    };
-    if let Some((_, _, vs, ve)) = props.iter().find(|(k, ..)| k == key) {
-        return format!("{}{}{}", &text[..*vs], rendered, &text[*ve..]);
-    }
-    // Insert after the last property (or as the first one), indented like the file.
+    let props = top_level_properties(text);
+    // The indent of the top-level properties (one level), else four spaces.
     let indent = props
-        .first()
+        .as_ref()
+        .and_then(|(_, _, props)| props.first())
         .map(|(_, ks, ..)| {
             let line_start = text[..*ks].rfind('\n').map_or(0, |p| p + 1);
             text[line_start..*ks].to_string()
         })
         .filter(|s| s.chars().all(char::is_whitespace) && !s.is_empty())
         .unwrap_or_else(|| "    ".into());
+    let rendered = if formatted {
+        let mut out = Vec::new();
+        let fmt = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
+        let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
+        match serde::Serialize::serialize(value, &mut ser) {
+            // Lines after the first sit one level in, under the property.
+            Ok(()) => String::from_utf8_lossy(&out).replace('\n', &format!("\n{indent}")),
+            Err(_) => "null".into(),
+        }
+    } else {
+        serde_json::to_string(value).unwrap_or_else(|_| "null".into())
+    };
+    let Some((_open, close, props)) = props else {
+        return format!("{{\n{indent}{quoted_key}: {rendered}\n}}\n");
+    };
+    if let Some((_, _, vs, ve)) = props.iter().find(|(k, ..)| k == key) {
+        return format!("{}{}{}", &text[..*vs], rendered, &text[*ve..]);
+    }
+    // Insert after the last property (or as the first one), indented like the file.
     match props.last() {
         Some((_, _, _, ve)) => {
             format!("{},\n{indent}{quoted_key}: {rendered}{}", &text[..*ve], &text[*ve..])

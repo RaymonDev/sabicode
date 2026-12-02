@@ -57,6 +57,14 @@ impl PortVisibility {
             Self::Public => "Public",
         }
     }
+
+    /// The local address the forward listens on: loopback only, or every interface (reachable from the network).
+    pub fn bind_host(self) -> &'static str {
+        match self {
+            Self::Private => "127.0.0.1",
+            Self::Public => "0.0.0.0",
+        }
+    }
 }
 
 /// One row in the VS Code **PORTS** panel (`tunnelView.ts`).
@@ -74,7 +82,8 @@ pub struct ForwardedPort {
 
 enum ActiveTunnel {
     SshChild(Child),
-    TcpProxy(Arc<AtomicBool>),
+    /// Stop flag and the accept thread (joined on stop, so the local port is free again afterwards).
+    TcpProxy(Arc<AtomicBool>, Option<thread::JoinHandle<()>>),
     Passive,
 }
 
@@ -85,8 +94,11 @@ impl ActiveTunnel {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            Self::TcpProxy(flag) => {
+            Self::TcpProxy(flag, accept) => {
                 flag.store(true, Ordering::Relaxed);
+                if let Some(h) = accept.take() {
+                    let _ = h.join();
+                }
             }
             Self::Passive => {}
         }
@@ -227,37 +239,7 @@ impl TunnelManager {
             return Ok(&self.ports[existing]);
         }
 
-        let tunnel = if let Some(target) = ssh_target {
-            let mut cmd = Command::new("ssh");
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd.args([
-                "-N",
-                "-o",
-                "ExitOnForwardFailure=yes",
-                "-o",
-                "BatchMode=yes",
-                "-L",
-                &format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"),
-            ]);
-            if let Some(p) = target.port {
-                cmd.args(["-p", &p.to_string()]);
-            }
-            cmd.arg(&target.destination)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let child = cmd
-                .spawn()
-                .map_err(|e| format!("Failed to start SSH tunnel on port {local_port}: {e}"))?;
-            ActiveTunnel::SshChild(child)
-        } else if local_port != remote_port {
-            let stop = spawn_tcp_relay(local_port, remote_port)?;
-            ActiveTunnel::TcpProxy(stop)
-        } else {
-            ActiveTunnel::Passive
-        };
-
+        let tunnel = spawn_tunnel(local_port, remote_port, ssh_target, PortVisibility::Private.bind_host())?;
         self.active.insert(remote_port, tunnel);
         self.ports.push(ForwardedPort {
             remote_port,
@@ -310,12 +292,46 @@ impl TunnelManager {
         added
     }
 
-    pub fn toggle_visibility(&mut self, remote_port: u16) {
-        if let Some(p) = self.ports.iter_mut().find(|p| p.remote_port == remote_port) {
-            p.visibility = match p.visibility {
-                PortVisibility::Private => PortVisibility::Public,
-                PortVisibility::Public => PortVisibility::Private,
-            };
+    /// Switches `remote_port` between Private (listening on `127.0.0.1`) and Public (every interface, so other
+    /// machines on the network can connect) by restarting its relay or `ssh -L` tunnel on the other address.
+    /// A port SabiCode does not relay (the same port on this machine) has no address of its own to change.
+    pub fn toggle_visibility(
+        &mut self,
+        remote_port: u16,
+        ssh_target: Option<&SshTarget>,
+    ) -> Result<PortVisibility, String> {
+        let Some(idx) = self.ports.iter().position(|p| p.remote_port == remote_port) else {
+            return Err(format!("Port {remote_port} is not forwarded."));
+        };
+        let (local_port, current) = (self.ports[idx].local_port, self.ports[idx].visibility);
+        if matches!(self.active.get(&remote_port), None | Some(ActiveTunnel::Passive)) {
+            return Err(format!(
+                "Port {local_port} is not relayed by SabiCode: who can reach it depends on the address the server listens on."
+            ));
+        }
+        let next = match current {
+            PortVisibility::Private => PortVisibility::Public,
+            PortVisibility::Public => PortVisibility::Private,
+        };
+        if let Some(mut t) = self.active.remove(&remote_port) {
+            t.stop();
+        }
+        match spawn_tunnel(local_port, remote_port, ssh_target, next.bind_host()) {
+            Ok(t) => {
+                self.active.insert(remote_port, t);
+                self.ports[idx].visibility = next;
+                Ok(next)
+            }
+            Err(e) => {
+                // Keep the port working on its previous address.
+                match spawn_tunnel(local_port, remote_port, ssh_target, current.bind_host()) {
+                    Ok(t) => {
+                        self.active.insert(remote_port, t);
+                    }
+                    Err(_) => self.ports[idx].active = false,
+                }
+                Err(e)
+            }
         }
     }
 
@@ -333,16 +349,60 @@ impl Drop for TunnelManager {
     }
 }
 
-/// Spawns a clean, stoppable pure-Rust TCP port forwarder (`127.0.0.1:local_port -> 127.0.0.1:remote_port`).
-fn spawn_tcp_relay(local_port: u16, remote_port: u16) -> Result<Arc<AtomicBool>, String> {
-    let listener = TcpListener::bind(("127.0.0.1", local_port))
+/// Starts the forward for `local_port -> remote_port` listening on `bind_host`: `ssh -N -L` with an SSH target,
+/// else a local relay when the ports differ, else nothing to run (the server already listens on that port).
+fn spawn_tunnel(
+    local_port: u16,
+    remote_port: u16,
+    ssh_target: Option<&SshTarget>,
+    bind_host: &str,
+) -> Result<ActiveTunnel, String> {
+    if let Some(target) = ssh_target {
+        let mut cmd = Command::new("ssh");
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "-N",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "BatchMode=yes",
+            "-L",
+            &format!("{bind_host}:{local_port}:127.0.0.1:{remote_port}"),
+        ]);
+        if let Some(p) = target.port {
+            cmd.args(["-p", &p.to_string()]);
+        }
+        cmd.arg(&target.destination)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start SSH tunnel on port {local_port}: {e}"))?;
+        Ok(ActiveTunnel::SshChild(child))
+    } else if local_port != remote_port {
+        let (stop, accept) = spawn_tcp_relay(local_port, remote_port, bind_host)?;
+        Ok(ActiveTunnel::TcpProxy(stop, Some(accept)))
+    } else {
+        Ok(ActiveTunnel::Passive)
+    }
+}
+
+/// Spawns a clean, stoppable pure-Rust TCP port forwarder (`bind_host:local_port -> 127.0.0.1:remote_port`).
+fn spawn_tcp_relay(
+    local_port: u16,
+    remote_port: u16,
+    bind_host: &str,
+) -> Result<(Arc<AtomicBool>, thread::JoinHandle<()>), String> {
+    let listener = TcpListener::bind((bind_host, local_port))
         .map_err(|e| format!("Could not bind local port {local_port}: {e}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("Could not configure listener: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
-    thread::spawn(move || {
+    let accept = thread::spawn(move || {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((client, _)) => {
@@ -370,7 +430,7 @@ fn spawn_tcp_relay(local_port: u16, remote_port: u16) -> Result<Arc<AtomicBool>,
             }
         }
     });
-    Ok(stop)
+    Ok((stop, accept))
 }
 
 #[cfg(test)]
@@ -421,6 +481,18 @@ mod tests {
 
         assert!(mgr.stop_port(backend_port));
         assert!(mgr.ports.is_empty());
+        // Stopping waits for the accept thread, so the local port is free right away.
+        drop(TcpListener::bind(("127.0.0.1", local_port)).expect("relay port released on stop"));
         let _ = bg.join();
+    }
+
+    #[test]
+    fn visibility_needs_a_forward_of_our_own() {
+        let mut mgr = TunnelManager::new();
+        assert!(mgr.toggle_visibility(4321, None).is_err());
+        mgr.forward_port(4321, 4321, String::new(), String::new(), PortOrigin::Manual, None).unwrap();
+        // Same port on this machine: nothing relayed, so there is no address to change.
+        assert!(mgr.toggle_visibility(4321, None).is_err());
+        assert_eq!(mgr.ports[0].visibility, PortVisibility::Private);
     }
 }

@@ -892,29 +892,35 @@ impl SabiWorkbench {
             (out, active)
         };
         let (tabs, active) = collect_group(&self.tabs, self.active_tab_idx);
-        let (mut split_tabs, active_split) = if self.split_editor_active {
+        let (split_tabs, active_split) = if self.split_editor_active {
             collect_group(&self.split_tabs, self.active_split_tab_idx)
         } else {
             (Vec::new(), 0)
         };
-        // The session stores two groups: editors of the third and later groups reopen in the second one.
-        for g in &self.extra_groups {
-            for t in collect_group(&g.tabs, usize::MAX).0 {
-                if !split_tabs.iter().any(|s| s.path == t.path) {
-                    split_tabs.push(t);
-                }
-            }
-        }
+        let split_open = self.split_editor_active && self.group_count() > 1;
+        let extra_groups = if split_open {
+            self.extra_groups
+                .iter()
+                .map(|g| {
+                    let (tabs, active) = collect_group(&g.tabs, g.active_idx);
+                    sabicode_core::session::SessionGroup { tabs, active }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Session {
             tabs,
             active,
             split_tabs,
             active_split,
-            split_open: self.split_editor_active && !self.split_tabs.is_empty(),
+            split_open,
             focused_group: self.focused_group,
             sidebar_width: Some(self.sidebar_width.round().max(170.0) as u32),
             panel_height: Some(self.panel_height.round().max(100.0) as u32),
             split_ratio_pct: Some((self.split_ratio * 1000.0).round().clamp(150.0, 850.0) as u16),
+            extra_groups,
+            grid: split_open.then(|| self.editor_grid.to_session()),
         }
     }
 

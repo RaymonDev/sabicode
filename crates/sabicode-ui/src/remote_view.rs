@@ -604,8 +604,44 @@ impl SabiWorkbench {
         .detach();
     }
 
-    /// Closes the active remote connection, stops tunnels, and restores the local workspace.
+    /// Closes the active remote connection, stops tunnels, and restores the local workspace. VS Code closes
+    /// the remote window, so its editors and shells go too: while one of those editors has unsaved changes
+    /// the connection stays open (a save after closing would only reach the local mirror).
     pub(crate) fn close_remote_connection(&mut self) {
+        if !self.remote.authority.is_remote() {
+            self.status_message = "No remote connection is open.".into();
+            return;
+        }
+        let mut roots: Vec<PathBuf> = match &self.remote.authority {
+            RemoteAuthority::Ssh { local_mirror, .. } | RemoteAuthority::Container { local_mirror, .. } => {
+                vec![local_mirror.clone()]
+            }
+            RemoteAuthority::Wsl { .. } | RemoteAuthority::Local => Vec::new(),
+        };
+        if self.remote.local_workspace_backup.is_some() {
+            roots.extend(self.workspace_folders.iter().map(|f| f.path.clone()));
+        }
+        let in_remote = |t: &crate::EditorTab| t.file_path.as_deref().is_some_and(|p| roots.iter().any(|r| p.starts_with(r)));
+        let mut unsaved: Vec<String> = self.all_tabs().filter(|t| in_remote(t) && t.is_dirty()).map(|t| t.title.clone()).collect();
+        if !unsaved.is_empty() {
+            unsaved.dedup();
+            self.status_message = format!(
+                "Save or revert the remote editors with unsaved changes before closing the connection: {}.",
+                unsaved.join(", ")
+            );
+            return;
+        }
+        let remote_ids: Vec<u64> = self.all_tabs().filter(|t| in_remote(t)).map(|t| t.id).collect();
+        for id in remote_ids {
+            self.close_tab_by_id(id);
+        }
+        if let Some(launch) = self.remote_terminal_launch() {
+            for i in (0..self.terminal_service.sessions.len()).rev() {
+                if self.terminal_service.sessions[i].launch() == Some(&launch) {
+                    self.terminal_service.kill_terminal(i);
+                }
+            }
+        }
         self.remote.tunnels.stop_all();
         self.remote.authority = RemoteAuthority::Local;
         if let Some((root, folders, ws_file)) = self.remote.local_workspace_backup.take() {
@@ -631,6 +667,24 @@ impl SabiWorkbench {
             self.refresh_requested = true;
         }
         self.status_message = "Closed remote connection.".into();
+    }
+
+    /// The default shell of a remote window (`getDefaultProfile` resolves to the remote shell there), used by
+    /// New Terminal and Split Terminal; `None` in a local window.
+    pub(crate) fn remote_terminal_launch(&self) -> Option<CustomLaunch> {
+        let (name, (program, args)) = match &self.remote.authority {
+            RemoteAuthority::Local => return None,
+            RemoteAuthority::Ssh { target, .. } => {
+                (format!("SSH: {}", target.display_host()), ssh_terminal_launch(target))
+            }
+            RemoteAuthority::Wsl { distro, linux_path } => {
+                (format!("WSL: {distro}"), wsl_terminal_launch(distro, Some(linux_path)))
+            }
+            RemoteAuthority::Container { id, name, workdir, .. } => {
+                (format!("Container: {name}"), container_terminal_launch(id, Some(workdir)))
+            }
+        };
+        Some(CustomLaunch { name: Some(name), program: Some(program), args, env: Vec::new() })
     }
 
     /// Streams a saved mirrored file back to the active SSH host or Docker container asynchronously.
@@ -1081,7 +1135,14 @@ impl SabiWorkbench {
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.remote.tunnels.toggle_visibility(remote_port);
+                                    let ssh = this.active_ssh_target().cloned();
+                                    this.status_message = match this.remote.tunnels.toggle_visibility(remote_port, ssh.as_ref()) {
+                                        Ok(sabicode_remote::PortVisibility::Public) => format!(
+                                            "Port {remote_port} is now Public: other machines on the network can connect to it."
+                                        ),
+                                        Ok(_) => format!("Port {remote_port} is now Private: only this machine can connect to it."),
+                                        Err(e) => e,
+                                    };
                                     cx.notify();
                                 }),
                             ),

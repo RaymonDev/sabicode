@@ -172,7 +172,7 @@ pub fn save_code_workspace(file_path: &Path, folders: &[WorkspaceFolder], templa
                 io::Error::new(io::ErrorKind::InvalidData, format!("the workspace file does not parse, so it was not changed: {e}"))
             })?;
             let folders_val = serde_json::to_value(&raw_folders).map_err(|e| io::Error::other(e.to_string()))?;
-            crate::jsonc::set_jsonc_property(&text, "folders", &folders_val)
+            crate::jsonc::set_jsonc_property_formatted(&text, "folders", &folders_val)
         }
         None => {
             let doc = json!({ "folders": raw_folders, "settings": {} });
@@ -232,6 +232,11 @@ mod tests {
         save_code_workspace(&ws_file, &loaded.folders[..1], Some(&ws_file)).unwrap();
         let text = fs::read_to_string(&ws_file).unwrap();
         assert!(text.contains("// Multi-root workspace") && text.contains("\"launch\"") && text.contains("\"editor.tabSize\": 2"));
+        // `folders` is written over several lines with the file's two-space indent.
+        assert!(text.contains("\"folders\": [\n    {\n      \"path\": \"frontend\""), "{text}");
+        assert!(text.contains("\"folders\": [
+    {
+      \"path\": \"frontend\""), "{text}");
         assert_eq!(load_code_workspace(&ws_file).unwrap().folders.len(), 1);
 
         // A file that does not parse is left alone.

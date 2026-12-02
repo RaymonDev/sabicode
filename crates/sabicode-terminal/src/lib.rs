@@ -1038,6 +1038,11 @@ impl TerminalSession {
         self.parser.process(text.replace('\n', "\r\n").as_bytes());
     }
 
+    /// The custom launch the terminal was started with (`None` for a shell profile).
+    pub fn launch(&self) -> Option<&CustomLaunch> {
+        self.launch.as_ref()
+    }
+
     pub fn is_running(&self) -> bool {
         self.pty.is_some() && self.exit_code.is_none()
     }
@@ -1465,9 +1470,13 @@ impl TerminalService {
     }
 
     /// Splits the currently active terminal side-by-side within its terminal group (`workbench.action.terminal.split`).
-    pub fn split_active_terminal(&mut self, profile: ShellProfile, cwd: PathBuf) -> usize {
+    /// `launch` is the shell of a remote window (`None`: `profile`).
+    pub fn split_active_terminal(&mut self, profile: ShellProfile, launch: Option<CustomLaunch>, cwd: PathBuf) -> usize {
         if self.sessions.is_empty() {
-            return self.create_terminal(profile, cwd);
+            return match launch {
+                Some(l) => self.create_custom_terminal(l, cwd),
+                None => self.create_terminal(profile, cwd),
+            };
         }
         let active_id = self.sessions[self.active_idx].id;
         let id = self.next_id;
@@ -1489,7 +1498,7 @@ impl TerminalService {
         let pane_count = self.groups[group_idx].len().max(1) as u16;
         let pane_cols = (self.cols / pane_count).max(16);
         self.sessions
-            .push(TerminalSession::with_size(id, profile, cwd, self.rows, pane_cols));
+            .push(TerminalSession::with_launch(id, profile, cwd, self.rows, pane_cols, launch));
         self.active_idx = self.sessions.len() - 1;
         self.resize_group(group_idx);
         self.active_idx

@@ -1007,6 +1007,9 @@ impl SabiWorkbench {
         let mut initial_sidebar_w = vscode_layout::DEFAULT_SIDEBAR_WIDTH_PX;
         let mut initial_panel_h = vscode_layout::DEFAULT_PANEL_HEIGHT_PX;
         let mut initial_split_ratio = 0.5f32;
+        // Editors of the third and later groups (`(tabs, active index)`) and the saved grid shape.
+        let mut extra_tabs: Vec<(Vec<EditorTab>, usize)> = Vec::new();
+        let mut saved_grid: Option<sabicode_core::session::SessionGridNode> = None;
         if let Some(s) = &session {
             for tab in &mut tabs {
                 if let Some(st) = s.tabs.iter().find(|st| Some(&st.path) == tab.file_path.as_ref()) {
@@ -1015,7 +1018,7 @@ impl SabiWorkbench {
             }
             let active_path = s.tabs.get(s.active).map(|t| &t.path);
             initial_active = tabs.iter().position(|t| t.file_path.as_ref() == active_path).unwrap_or(0);
-            if s.split_open && !s.split_tabs.is_empty() {
+            if s.split_open {
                 for st in &s.split_tabs {
                     if !st.path.exists() {
                         continue;
@@ -1030,11 +1033,39 @@ impl SabiWorkbench {
                     tab.reveal_line_column(st.line, st.column);
                     split_tabs.push(tab);
                 }
-                if !split_tabs.is_empty() {
+                // The third and later groups; a file already open in a group shares its buffer.
+                for sg in &s.extra_groups {
+                    let mut list: Vec<EditorTab> = Vec::new();
+                    for st in &sg.tabs {
+                        if !st.path.exists() {
+                            continue;
+                        }
+                        let shared = tabs
+                            .iter()
+                            .chain(split_tabs.iter())
+                            .chain(extra_tabs.iter().flat_map(|(l, _)| l.iter()))
+                            .find(|t| t.file_path.as_ref() == Some(&st.path))
+                            .map(EditorTab::share_view);
+                        let mut tab = match shared {
+                            Some(tab) => tab,
+                            None => match EditorTab::open_file(&st.path, &syntax_registry) {
+                                Ok(tab) => tab,
+                                Err(_) => continue,
+                            },
+                        };
+                        tab.reveal_line_column(st.line, st.column);
+                        list.push(tab);
+                    }
+                    let active_path = sg.tabs.get(sg.active).map(|t| &t.path);
+                    let active = list.iter().position(|t| t.file_path.as_ref() == active_path).unwrap_or(0);
+                    extra_tabs.push((list, active));
+                }
+                if !split_tabs.is_empty() || extra_tabs.iter().any(|(l, _)| !l.is_empty()) {
                     initial_split_open = true;
                     let active_sp = s.split_tabs.get(s.active_split).map(|t| &t.path);
                     initial_active_split = split_tabs.iter().position(|t| t.file_path.as_ref() == active_sp).unwrap_or(0);
-                    initial_focused_group = s.focused_group.min(1);
+                    initial_focused_group = s.focused_group;
+                    saved_grid = s.grid.clone();
                 }
             }
             if let Some(w) = s.sidebar_width {
@@ -1057,6 +1088,7 @@ impl SabiWorkbench {
                     let existing = tabs
                         .iter_mut()
                         .chain(split_tabs.iter_mut())
+                        .chain(extra_tabs.iter_mut().flat_map(|(l, _)| l.iter_mut()))
                         .find(|t| t.file_path.as_ref() == Some(&path));
                     if let Some(tab) = existing {
                         if tab.buffer.text() != backed_up {
@@ -1084,6 +1116,10 @@ impl SabiWorkbench {
                         tab.reveal_line_column(entry.line, entry.column);
                         if entry.group == 1 && initial_split_open {
                             split_tabs.push(tab);
+                        } else if entry.group >= 2
+                            && let Some((list, _)) = extra_tabs.get_mut(entry.group - 2)
+                        {
+                            list.push(tab);
                         } else {
                             tabs.push(tab);
                         }
@@ -1101,12 +1137,40 @@ impl SabiWorkbench {
                     tab.reveal_line_column(entry.line, entry.column);
                     if entry.group == 1 && initial_split_open {
                         split_tabs.push(tab);
+                    } else if entry.group >= 2
+                        && let Some((list, _)) = extra_tabs.get_mut(entry.group - 2)
+                    {
+                        list.push(tab);
                     } else {
                         tabs.push(tab);
                     }
                 }
             }
         }
+        // The editor grid: the saved one when it matches the restored groups, else two columns (with the
+        // editors of later groups in the second). Groups left empty are removed after `wb` is built.
+        let extra_open = extra_tabs.iter().any(|(l, _)| !l.is_empty());
+        initial_split_open |= extra_open;
+        let initial_grid = if !initial_split_open {
+            extra_tabs.clear();
+            editor_grid::GridNode::Leaf { group_idx: 0 }
+        } else if let Some(grid) = saved_grid
+            .as_ref()
+            .and_then(|g| editor_grid::GridNode::from_session(g, 2 + extra_tabs.len()))
+        {
+            grid
+        } else {
+            for (list, _) in extra_tabs.drain(..) {
+                split_tabs.extend(list);
+            }
+            editor_grid::GridNode::Branch {
+                orientation: editor_grid::SplitOrientation::Horizontal,
+                children: vec![
+                    (editor_grid::GridNode::Leaf { group_idx: 0 }, initial_split_ratio),
+                    (editor_grid::GridNode::Leaf { group_idx: 1 }, (1.0 - initial_split_ratio).max(0.15)),
+                ],
+            }
+        };
         // Nothing to restore: the editor area shows the watermark (Open Folder, Open Recent, ...).
 
         // The Search viewlet starts empty, like VS Code (no workspace-wide search at startup).
@@ -1286,18 +1350,15 @@ impl SabiWorkbench {
             split_tabs,
             active_split_tab_idx: initial_active_split,
             split_editor_active: initial_split_open,
-            editor_grid: if initial_split_open {
-                editor_grid::GridNode::Branch {
-                    orientation: editor_grid::SplitOrientation::Horizontal,
-                    children: vec![
-                        (editor_grid::GridNode::Leaf { group_idx: 0 }, initial_split_ratio),
-                        (editor_grid::GridNode::Leaf { group_idx: 1 }, (1.0 - initial_split_ratio).max(0.15)),
-                    ],
-                }
-            } else {
-                editor_grid::GridNode::Leaf { group_idx: 0 }
-            },
-            extra_groups: Vec::new(),
+            editor_grid: initial_grid,
+            extra_groups: extra_tabs
+                .into_iter()
+                .map(|(tabs, active)| {
+                    let mut g = editor_grid::ExtraEditorGroup::new(tabs);
+                    g.active_idx = active;
+                    g
+                })
+                .collect(),
             grid_sash_drag: None,
             focused_group: initial_focused_group,
             input_focus: InputFocus::Editor,
@@ -1410,6 +1471,13 @@ impl SabiWorkbench {
         };
         wb.files.untitled = restored_untitled_max;
         wb.pending_media_webviews = initial_media_tabs;
+        // Groups whose editors are gone (deleted files, untitled editors without a backup) are not restored.
+        for g in (0..wb.group_count()).rev() {
+            if wb.group_count() > 1 && wb.group_tabs(g).is_empty() {
+                wb.remove_empty_group(g);
+            }
+        }
+        wb.sync_grid_flags();
         // If launched with a `.code-workspace` file, load its multi-root folders & settings automatically.
         if let Some(ws_path) = initial_ws_file {
             wb.open_code_workspace_file(&ws_path);
@@ -3564,9 +3632,15 @@ impl SabiWorkbench {
             }
             // Terminal
             "workbench.action.terminal.new" => {
-                self.show_terminal();
-                self.terminal_service
-                    .create_terminal(ShellProfile::default_for_os(), self.workspace_root.clone());
+                // Not `show_terminal`: its `ensure_terminal` would open a second, local shell when none is open.
+                self.panel_visible = true;
+                self.active_panel_tab = PanelTab::Terminal;
+                self.input_focus = InputFocus::Terminal;
+                let root = self.workspace_root.clone();
+                match self.remote_terminal_launch() {
+                    Some(launch) => self.terminal_service.create_custom_terminal(launch, root),
+                    None => self.terminal_service.create_terminal(ShellProfile::default_for_os(), root),
+                };
             }
             "workbench.action.terminal.newWithProfile" => {
                 self.open_terminal_profile_picker();
@@ -3580,8 +3654,9 @@ impl SabiWorkbench {
                     .map(|s| s.cwd.clone())
                     .filter(|p| p.is_dir())
                     .unwrap_or_else(|| self.workspace_root.clone());
+                let launch = self.remote_terminal_launch();
                 self.terminal_service
-                    .split_active_terminal(ShellProfile::default_for_os(), cwd);
+                    .split_active_terminal(ShellProfile::default_for_os(), launch, cwd);
                 self.input_focus = InputFocus::Terminal;
             }
             "workbench.action.terminal.focusNextPane" => {

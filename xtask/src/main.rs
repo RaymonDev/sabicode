@@ -2,8 +2,10 @@
 //!
 //! - `dist`: release build + portable package `dist/SabiCode-<version>-<target>/` (exe, `assets/`,
 //!   `exthost-runtime/`, the declarative parts of the built-in extensions, SabiCode's own `extensions/`, and
-//!   the platform icon from `resources/`) zipped next to it. On Windows, writes `dist/sabicode.wxs` and, if
-//!   the WiX v4+ CLI (`wix`) is installed, builds an `.msi` from it (icon: `resources/win32/sabicode-installer.ico`).
+//!   the platform icon from `resources/`) zipped next to it, plus the platform's installer: on Windows the
+//!   User Installer `SabiCodeUserSetup-<arch>-<version>.exe` from `resources/win32/sabicode.iss` (Inno Setup 6,
+//!   ported from VS Code's `build/win32/code.iss`; skipped locally when `ISCC.exe` is missing), on macOS a
+//!   `.dmg` with `SabiCode.app`, on Linux a `.deb` (when `dpkg-deb` is installed).
 //! - `bench [runs]`: release build, then launches SabiCode `runs` times with `SABICODE_BENCH=1` and reports
 //!   time-to-first-frame and working set (median). `scripts/bench.ps1` compares against VS Code.
 
@@ -102,77 +104,112 @@ fn zip_dir(dir: &Path, zip_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// WiX v4 source: per-user install under `%LOCALAPPDATA%\Programs\SabiCode` with a Start menu shortcut.
-fn wix_source(stage: &Path, version: &str, icon: &Path) -> String {
-    fn component_tree(dir: &Path, stage: &Path, id: &mut usize, out: &mut String, indent: usize) {
-        let pad = " ".repeat(indent);
-        let mut entries: Vec<_> = fs::read_dir(dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-        entries.sort();
-        for p in entries {
-            let name = p.file_name().unwrap().to_string_lossy().replace('&', "&amp;");
-            if p.is_dir() {
-                *id += 1;
-                out.push_str(&format!("{pad}<Directory Id=\"d{id}\" Name=\"{name}\">\n"));
-                component_tree(&p, stage, id, out, indent + 2);
-                out.push_str(&format!("{pad}</Directory>\n"));
-            } else {
-                *id += 1;
-                let src = p.strip_prefix(stage).unwrap().to_string_lossy();
-                out.push_str(&format!("{pad}<Component Id=\"c{id}\" Guid=\"*\"><File Id=\"f{id}\" Source=\"$(var.Stage)\\{src}\" /></Component>\n"));
-            }
-        }
-    }
-    let mut tree = String::new();
-    let mut id = 0;
-    component_tree(stage, stage, &mut id, &mut tree, 8);
-    let icon = icon.display();
-    format!(
-        r#"<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="SabiCode" Manufacturer="SabiCode Contributors" Version="{version}" UpgradeCode="6f3d1c52-8a4b-4c1e-9d2f-5a7b0e9c3d11" Scope="perUser">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of SabiCode is already installed." />
-    <MediaTemplate EmbedCab="yes" />
-    <Icon Id="SabiCodeIcon" SourceFile="{icon}" />
-    <Property Id="ARPPRODUCTICON" Value="SabiCodeIcon" />
-    <StandardDirectory Id="LocalAppDataFolder">
-      <Directory Id="ProgramsDir" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="SabiCode">
-{tree}        </Directory>
-      </Directory>
-    </StandardDirectory>
-    <StandardDirectory Id="ProgramMenuFolder">
-      <Component Id="StartMenuShortcut" Guid="*">
-        <Shortcut Id="SabiCodeShortcut" Name="SabiCode" Description="Forged in Rust" Target="[INSTALLFOLDER]sabicode.exe" WorkingDirectory="INSTALLFOLDER" Icon="SabiCodeIcon" />
-        <RegistryValue Root="HKCU" Key="Software\SabiCode" Name="installed" Type="integer" Value="1" KeyPath="yes" />
-      </Component>
-      <!-- "Open with SabiCode" on files, folders and folder backgrounds in Explorer (like "Open with Code"),
-           and `sabicode` on the user's PATH. Per-user (HKCU), removed on uninstall. -->
-      <Component Id="ShellIntegration" Guid="*">
-        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\SabiCode" Value="Open with SabiCode" Type="string" KeyPath="yes" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\SabiCode" Name="Icon" Value="[INSTALLFOLDER]sabicode.exe" Type="string" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\SabiCode\command" Value="&quot;[INSTALLFOLDER]sabicode.exe&quot; &quot;%1&quot;" Type="string" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\SabiCode" Value="Open with SabiCode" Type="string" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\SabiCode" Name="Icon" Value="[INSTALLFOLDER]sabicode.exe" Type="string" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\SabiCode\command" Value="&quot;[INSTALLFOLDER]sabicode.exe&quot; &quot;%V&quot;" Type="string" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\SabiCode" Value="Open with SabiCode" Type="string" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\SabiCode" Name="Icon" Value="[INSTALLFOLDER]sabicode.exe" Type="string" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\SabiCode\command" Value="&quot;[INSTALLFOLDER]sabicode.exe&quot; &quot;%V&quot;" Type="string" />
-        <Environment Id="SabiCodePath" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="no" Permanent="no" />
-      </Component>
-    </StandardDirectory>
-    <Feature Id="Main">
-      <ComponentGroupRef Id="AppFiles" />
-      <ComponentRef Id="StartMenuShortcut" />
-      <ComponentRef Id="ShellIntegration" />
-    </Feature>
-  </Package>
-  <Fragment>
-    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER" />
-  </Fragment>
-</Wix>
+/// File types the installer registers SabiCode for ("Open with", `associatewithfiles`), with the label of
+/// their `<Label> Source File` description: the list of VS Code's `build/win32/code.iss`.
+const FILE_ASSOCIATIONS: &[(&str, &str)] = &[
+
+    ("ascx", "ASCX"), ("asp", "ASP"), ("aspx", "ASPX"), ("bash", "Bash"),
+    ("bash_login", "Bash Login"), ("bash_logout", "Bash Logout"), ("bash_profile", "Bash Profile"), ("bashrc", "Bash RC"),
+    ("bib", "BibTeX"), ("bowerrc", "Bower RC"), ("c++", "C++"), ("c", "C"),
+    ("cc", "C++"), ("cfg", "Configuration"), ("cjs", "JavaScript"), ("clj", "Clojure"),
+    ("cljs", "ClojureScript"), ("cljx", "CLJX"), ("clojure", "Clojure"), ("cls", "LaTeX"),
+    ("code-workspace", "Code Workspace"), ("cmake", "CMake"), ("coffee", "CoffeeScript"), ("config", "Configuration"),
+    ("containerfile", "Containerfile"), ("cpp", "C++"), ("cs", "C#"), ("cshtml", "CSHTML"),
+    ("csproj", "C# Project"), ("css", "CSS"), ("csv", "Comma Separated Values"), ("csx", "C# Script"),
+    ("ctp", "CakePHP Template"), ("cxx", "C++"), ("dart", "Dart"), ("diff", "Diff"),
+    ("dockerfile", "Dockerfile"), ("dot", "Dot"), ("dtd", "Document Type Definition"), ("editorconfig", "Editor Config"),
+    ("edn", "Extensible Data Notation"), ("erb", "Ruby"), ("eyaml", "Hiera Eyaml"), ("eyml", "Hiera Eyaml"),
+    ("fs", "F#"), ("fsi", "F# Signature"), ("fsscript", "F# Script"), ("fsx", "F# Script"),
+    ("gemspec", "Gemspec"), ("gitattributes", "Git Attributes"), ("gitconfig", "Git Config"), ("gitignore", "Git Ignore"),
+    ("go", "Go"), ("gradle", "Gradle"), ("groovy", "Groovy"), ("h", "C Header"),
+    ("handlebars", "Handlebars"), ("hbs", "Handlebars"), ("h++", "C++ Header"), ("hh", "C++ Header"),
+    ("hpp", "C++ Header"), ("htm", "HTML"), ("html", "HTML"), ("hxx", "C++ Header"),
+    ("ini", "INI"), ("ipynb", "Jupyter"), ("jade", "Jade"), ("jav", "Java"),
+    ("java", "Java"), ("js", "JavaScript"), ("jsx", "JavaScript"), ("jscsrc", "JSCS RC"),
+    ("jshintrc", "JSHint RC"), ("jshtm", "JavaScript HTML Template"), ("json", "JSON"), ("jsp", "Java Server Pages"),
+    ("less", "LESS"), ("log", "Log file"), ("lua", "Lua"), ("m", "Objective C"),
+    ("makefile", "Makefile"), ("markdown", "Markdown"), ("md", "Markdown"), ("mdoc", "MDoc"),
+    ("mdown", "Markdown"), ("mdtext", "Markdown"), ("mdtxt", "Markdown"), ("mdwn", "Markdown"),
+    ("mk", "Makefile"), ("mkd", "Markdown"), ("mkdn", "Markdown"), ("ml", "OCaml"),
+    ("mli", "OCaml"), ("mjs", "JavaScript"), ("npmignore", "NPM Ignore"), ("php", "PHP"),
+    ("phtml", "PHP HTML"), ("pl", "Perl"), ("pl6", "Perl 6"), ("plist", "Properties file"),
+    ("pm", "Perl Module"), ("pm6", "Perl 6 Module"), ("pod", "Perl POD"), ("pp", "Perl"),
+    ("profile", "Profile"), ("properties", "Properties"), ("ps1", "PowerShell"), ("psd1", "PowerShell Module Manifest"),
+    ("psgi", "Perl CGI"), ("psm1", "PowerShell Module"), ("py", "Python"), ("pyi", "Python"),
+    ("r", "R"), ("rb", "Ruby"), ("rhistory", "R History"), ("rprofile", "R Profile"),
+    ("rs", "Rust"), ("rst", "Restructured Text"), ("rt", "Rich Text"), ("sass", "Sass"),
+    ("scss", "Sass"), ("sh", "SH"), ("shtml", "SHTML"), ("sql", "SQL"),
+    ("svg", "SVG"), ("t", "Perl"), ("tex", "LaTeX"), ("ts", "TypeScript"),
+    ("toml", "Toml"), ("tsx", "TypeScript"), ("txt", "Text"), ("vb", "Visual Basic"),
+    ("vue", "VUE"), ("wxi", "WiX Include"), ("wxl", "WiX Localization"), ("wxs", "WiX"),
+    ("xaml", "XAML"), ("xhtml", "HTML"), ("xml", "XML"), ("yaml", "Yaml"),
+    ("yml", "Yaml"), ("zsh", "ZSH"),
+];
+
+/// The `[Registry]` lines of the file associations, included by `resources/win32/sabicode.iss`
+/// (`code.iss` writes the same seven values per type; the icon is SabiCode's own).
+fn inno_associations() -> String {
+    let mut out = String::new();
+    for (ext, label) in FILE_ASSOCIATIONS {
+        let progid = format!("{{#RegValueName}}.{ext}");
+        let task = "Tasks: associatewithfiles";
+        out.push_str(&format!(
+            r#"Root: HKCU; Subkey: "Software\Classes\.{ext}\OpenWithProgids"; ValueType: none; ValueName: "{{#RegValueName}}"; Flags: deletevalue uninsdeletevalue; {task}
+Root: HKCU; Subkey: "Software\Classes\.{ext}\OpenWithProgids"; ValueType: string; ValueName: "{progid}"; ValueData: ""; Flags: uninsdeletevalue; {task}
+Root: HKCU; Subkey: "Software\Classes\{progid}"; ValueType: string; ValueName: ""; ValueData: "{{cm:SourceFile,{label}}}"; Flags: uninsdeletekey; {task}
+Root: HKCU; Subkey: "Software\Classes\{progid}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{{app}}\{{#ExeBasename}}.exe,0"; {task}
+Root: HKCU; Subkey: "Software\Classes\{progid}\shell\open"; ValueType: string; ValueName: "Icon"; ValueData: """{{app}}\{{#ExeBasename}}.exe"""; {task}
+Root: HKCU; Subkey: "Software\Classes\{progid}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{{app}}\{{#ExeBasename}}.exe"" ""%1"""; {task}
 "#
-    )
+        ));
+    }
+    out
 }
 
+/// `bin\sabicode.cmd` (VS Code's `bin\code.cmd`): `sabicode [paths]` from any terminal once `bin` is on the
+/// PATH. `start` returns right away instead of waiting for the window to close.
+const WINDOWS_CLI_CMD: &str = "@echo off\r\nstart \"\" \"%~dp0..\\sabicode.exe\" %*\r\n";
+
+/// Inno Setup 6's command-line compiler: `ISCC` from the environment, the PATH, or a default install folder.
+fn find_iscc() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("ISCC").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    find_on_path("ISCC.exe").or_else(|| {
+        let dirs = [("ProgramFiles(x86)", ""), ("ProgramFiles", ""), ("LOCALAPPDATA", "Programs")];
+        dirs.iter().find_map(|(var, sub)| {
+            let p = PathBuf::from(std::env::var_os(var)?).join(sub).join("Inno Setup 6").join("ISCC.exe");
+            p.is_file().then_some(p)
+        })
+    })
+}
+
+/// Builds `dist/SabiCodeUserSetup-<arch>-<version>.exe` from `resources/win32/sabicode.iss`.
+fn windows_installer(iscc: &Path, stage: &Path, out: &Path, version: &str) -> Result<PathBuf, String> {
+    let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "x64" };
+    let base = format!("SabiCodeUserSetup-{arch}-{version}");
+    let assoc = out.join("sabicode-associations.iss");
+    fs::write(&assoc, inno_associations()).map_err(|e| e.to_string())?;
+    let raw_version: String = version.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let root = root();
+    let status = Command::new(iscc)
+        .arg("/Q")
+        .arg(format!("/DVersion={version}"))
+        .arg(format!("/DRawVersion={raw_version}"))
+        .arg(format!("/DArch={arch}"))
+        .arg(format!("/DSourceDir={}", stage.display()))
+        .arg(format!("/DRepoDir={}", root.display()))
+        .arg(format!("/DOutputDir={}", out.display()))
+        .arg(format!("/DOutputBaseFilename={base}"))
+        .arg(format!("/DAssociationsFile={}", assoc.display()))
+        .arg(root.join("resources/win32/sabicode.iss"))
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("Inno Setup failed to build the installer".into());
+    }
+    Ok(out.join(format!("{base}.exe")))
+}
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
@@ -209,6 +246,10 @@ fn dist() -> Result<(), String> {
         fs::write(stage.join("install.sh"), LINUX_INSTALL_SH).map_err(|e| e.to_string())?;
         set_executable(&stage.join("install.sh"))?;
     }
+    if cfg!(windows) {
+        fs::create_dir_all(stage.join("bin")).map_err(|e| e.to_string())?;
+        fs::write(stage.join("bin/sabicode.cmd"), WINDOWS_CLI_CMD).map_err(|e| e.to_string())?;
+    }
     println!("staged {} (built-in extensions: {:.1} MB)", stage.display(), ext_bytes as f64 / 1_048_576.0);
 
     // macOS: the portable folder becomes `SabiCode.app/Contents/MacOS` (assets stay next to the executable,
@@ -219,24 +260,16 @@ fn dist() -> Result<(), String> {
     let size = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
     println!("portable zip: {} ({:.1} MB)", zip_path.display(), size as f64 / 1_048_576.0);
 
+    // The installers. A CI build without the tool fails, so a release never goes out without its installer.
+    let on_ci = std::env::var_os("CI").is_some();
     if cfg!(windows) {
-        let wxs = out.join("sabicode.wxs");
-        fs::write(&wxs, wix_source(&stage, &version, &root.join("resources/win32/sabicode-installer.ico"))).map_err(|e| e.to_string())?;
-        match find_on_path("wix.exe") {
-            Some(wix) => {
-                let msi = out.join(format!("{name}.msi"));
-                let status = Command::new(wix)
-                    .args(["build", &wxs.to_string_lossy(), "-d", &format!("Stage={}", stage.display()), "-o", &msi.to_string_lossy()])
-                    .status()
-                    .map_err(|e| e.to_string())?;
-                if status.success() {
-                    println!("installer: {}", msi.display());
-                } else {
-                    return Err("wix build failed".into());
-                }
-            }
-            None => println!("msi: skipped (install the WiX toolset: `dotnet tool install --global wix`); source written to {}", wxs.display()),
+        match find_iscc() {
+            Some(iscc) => println!("installer: {}", windows_installer(&iscc, &stage, &out, &version)?.display()),
+            None if on_ci => return Err("Inno Setup 6 (ISCC.exe) not found".into()),
+            None => println!("installer: skipped (install Inno Setup 6, e.g. `winget install JRSoftware.InnoSetup`, or set ISCC)"),
         }
+    } else if cfg!(target_os = "macos") {
+        println!("disk image: {}", mac_dmg(&packaged, &out, &name)?.display());
     } else if cfg!(target_os = "linux") {
         match find_on_path("dpkg-deb") {
             Some(dpkg) => println!("deb: {}", linux_deb(&dpkg, &stage, &out, &version)?.display()),
@@ -445,6 +478,31 @@ fn mac_app_bundle(stage: &Path, out: &Path, version: &str) -> Result<PathBuf, St
     Ok(app)
 }
 
+/// `dist/<name>.dmg`: a compressed disk image with `SabiCode.app` next to a link to `/Applications`, so
+/// installing is dragging one onto the other.
+fn mac_dmg(app: &Path, out: &Path, name: &str) -> Result<PathBuf, String> {
+    let volume = out.join("dmg");
+    let _ = fs::remove_dir_all(&volume);
+    fs::create_dir_all(&volume).map_err(|e| e.to_string())?;
+    // `ditto` keeps the bundle's permissions, symlinks and extended attributes.
+    let copied = Command::new("ditto").arg(app).arg(volume.join("SabiCode.app")).status().map_err(|e| e.to_string())?;
+    if !copied.success() {
+        return Err("ditto failed to copy SabiCode.app".into());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/Applications", volume.join("Applications")).map_err(|e| e.to_string())?;
+    let dmg = out.join(format!("{name}.dmg"));
+    let _ = fs::remove_file(&dmg);
+    let status = Command::new("hdiutil")
+        .args(["create", "-volname", "SabiCode", "-fs", "HFS+", "-format", "UDZO", "-ov", "-srcfolder"])
+        .arg(&volume)
+        .arg(&dmg)
+        .status()
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&volume);
+    if status.success() { Ok(dmg) } else { Err("hdiutil failed to create the disk image".into()) }
+}
+
 fn bench(runs: usize) -> Result<(), String> {
     cargo_build_release()?;
     let exe = root().join("target/release").join(exe_name());
@@ -490,5 +548,30 @@ fn main() {
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn association_lines_match_code_iss() {
+        let lines = inno_associations();
+        assert_eq!(lines.lines().count(), FILE_ASSOCIATIONS.len() * 6);
+        assert!(lines.contains(
+            r#"Root: HKCU; Subkey: "Software\Classes\.rs\OpenWithProgids"; ValueType: string; ValueName: "{#RegValueName}.rs"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatewithfiles"#
+        ));
+        assert!(lines.contains(
+            r#"Root: HKCU; Subkey: "Software\Classes\{#RegValueName}.rs\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#ExeBasename}.exe"" ""%1"""; Tasks: associatewithfiles"#
+        ));
+        assert!(lines.contains(r#"ValueData: "{cm:SourceFile,Rust}""#));
+        // A label is an argument of `{cm:SourceFile,...}`: a comma or a brace would break it.
+        assert!(FILE_ASSOCIATIONS.iter().all(|(e, l)| !e.is_empty() && !l.contains([',', '{', '}', '"'])));
+    }
+
+    #[test]
+    fn windows_cli_starts_the_exe_next_to_bin() {
+        assert_eq!(WINDOWS_CLI_CMD, "@echo off\r\nstart \"\" \"%~dp0..\\sabicode.exe\" %*\r\n");
     }
 }

@@ -140,8 +140,8 @@ Download the [latest release](https://github.com/RaymonDev/sabicode/releases/lat
 
 | Platform | Package |
 | --- | --- |
-| Windows 10/11, x64 | `.msi` per-user installer, or the portable `SabiCode-<version>-windows-x86_64.zip` |
-| macOS 11+, Apple silicon | `SabiCode-<version>-macos-aarch64.zip` containing `SabiCode.app` |
+| Windows 10/11, x64 | `SabiCodeUserSetup-x64-<version>.exe` |
+| macOS 11+, Apple silicon | `SabiCode-<version>-macos-aarch64.dmg` |
 | Debian, Ubuntu and derivatives, x64 | `sabicode_<version>_amd64.deb` |
 | Any Linux, x64 | `SabiCode-<version>-linux-x86_64.zip` with `install.sh` |
 
@@ -149,22 +149,26 @@ Linux packages are built on Ubuntu 24.04 (glibc 2.39).
 
 ### Windows
 
-Run the `.msi`. It installs SabiCode for your user (no administrator rights) with:
+Run `SabiCodeUserSetup-x64-<version>.exe`. Like VS Code's User Installer, it installs SabiCode for your
+account in `%LOCALAPPDATA%\Programs\SabiCode`, with no administrator rights, and adds a Start menu entry.
+The setup lets you choose:
 
-- a Start menu entry;
-- **Open with SabiCode** when you right-click a file, a folder or the empty space inside a folder in
-  Explorer (on Windows 11 it is under **Show more options**, like other classic context-menu entries);
-- `sabicode` on your `PATH`, so `sabicode .` opens the current folder from any terminal.
+- a desktop icon;
+- **Open with SabiCode** when you right-click a file, a folder, the empty space inside a folder or a drive
+  in Explorer (on Windows 11 it is under **Show more options**, like other classic context-menu entries);
+- SabiCode in **Open with** for the source file types VS Code registers;
+- `sabicode` on your `PATH`, so `sabicode .` opens the current folder from any terminal (on by default).
 
-Uninstalling from *Settings → Apps* removes all of it. The portable zip needs no installation: unzip it
-anywhere and run `sabicode.exe`.
+To update, run the setup of the newer version: it replaces the installed one and keeps your settings. If
+SabiCode is open, the setup offers to close it (unsaved editors come back through Hot Exit). Uninstalling
+from *Settings → Apps* removes everything the setup added.
 
 The builds are not code-signed yet, so SmartScreen may ask for confirmation: choose
 **More info → Run anyway**.
 
 ### macOS
 
-Unzip and move `SabiCode.app` to `/Applications`. The app is not notarized yet; on first launch
+Open the `.dmg` and drag `SabiCode.app` onto `Applications`. The app is not notarized yet; on first launch
 right-click it and choose **Open**, or clear the quarantine flag:
 
 ```sh
@@ -230,10 +234,11 @@ cargo run --release -- path/to/project
 ```
 
 `scripts/fetch-extensions.sh` downloads only the `extensions/` folder of the VS Code commit SabiCode
-tracks. To build the portable package (and, on Windows, the WiX installer source):
+tracks. To build the packages (on Windows the setup needs [Inno Setup 6](https://jrsoftware.org/isinfo.php);
+without it only the portable zip is built):
 
 ```sh
-cargo run -p xtask -- dist           # → dist/SabiCode-<version>-<os>-<arch>.zip
+cargo run -p xtask -- dist           # → dist/SabiCodeUserSetup-x64-<version>.exe, .dmg or .deb, and a portable zip
 cargo test --workspace
 ```
 
@@ -303,7 +308,7 @@ builds are produced by CI and see less use.
 
 What is still missing before SabiCode can replace VS Code for everyday work is tracked in
 [`todo.md`](todo.md). Further out: notebooks, extension webviews on Linux, semantic-token deltas, signed
-and notarized packages, `.dmg` and `.AppImage` installers.
+and notarized packages, an `.AppImage`.
 
 ## FAQ
 

@@ -2,9 +2,10 @@
 # artifacts. Every push to `main` publishes the new packages as the Latest release (tag `build-<run number>`)
 # and deletes the previous one; pushing a `v*` tag publishes a numbered release.
 #
-# Each job: fetch VS Code's built-in extensions (grammars, themes, icons; not stored in this repo),
-# `cargo run -p xtask -- dist` (release build + portable package), upload the zip. Windows also builds an
-# MSI installer with WiX.
+# Each job: fetch VS Code's built-in extensions (grammars, themes, icons; not stored in this repo), then
+# `cargo run -p xtask -- dist` (release build + packages) and upload the installers: the Windows User
+# Installer (Inno Setup, `SabiCodeUserSetup-x64-<version>.exe`), the macOS disk image (`.dmg`) and, on Linux,
+# the `.deb` plus the package with `install.sh` for other distributions.
 
 name: Build
 
@@ -71,27 +72,33 @@ jobs:
         with:
           key: ${{ matrix.os }}
 
+      # The Windows installer is compiled by Inno Setup 6 (`resources/win32/sabicode.iss`); xtask fails on CI
+      # when it is missing, so a release never ships without it.
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            $setup = Join-Path $env:RUNNER_TEMP "innosetup-6.7.4.exe"
+            Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe" -OutFile $setup
+            if ((Get-AuthenticodeSignature $setup).Status -ne "Valid") { throw "The Inno Setup download is not validly signed" }
+            Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-" -Wait
+          }
+
       - name: Build and package
         run: cargo run -p xtask -- dist
 
-      - name: Build MSI installer
-        if: runner.os == 'Windows'
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          dotnet tool install --global wix --version 5.0.2
-          $stage = Get-ChildItem dist -Directory | Where-Object Name -like 'SabiCode-*' | Select-Object -First 1
-          wix build dist/sabicode.wxs -d "Stage=$($stage.FullName)" -o "dist/$($stage.Name).msi"
-
-      - name: Upload package
+      - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          # The zip keeps executable permissions (artifact archives do not), so it is uploaded as is.
+          # Installers only. Linux also gets the package with `install.sh` (a zip, which keeps the executable
+          # permissions that artifact archives drop) for distributions without dpkg.
           path: |
-            dist/*.zip
-            dist/*.msi
+            dist/SabiCodeUserSetup-*.exe
+            dist/*.dmg
             dist/*.deb
+            dist/*-linux-*.zip
           if-no-files-found: error
 
   release:
@@ -139,7 +146,7 @@ jobs:
       - name: Publish the latest build release
         run: |
           tag="build-${GITHUB_RUN_NUMBER}"
-          version=$(ls packages | sed -n 's/^SabiCode-\([0-9][^-]*\)-.*/\1/p' | head -n 1)
+          version=$(ls packages | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
           notes="Built from main on $(date -u '+%Y-%m-%d %H:%M UTC'), commit ${GITHUB_SHA::7}."
           notes="$notes Replaced on every push to main; numbered versions are tagged v*."
           # A re-run of the same workflow run publishes the same tag again.

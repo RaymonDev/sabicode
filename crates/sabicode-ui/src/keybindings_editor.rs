@@ -13,7 +13,11 @@ use gpui::{
     AnyElement, Context, MouseButton, SharedString, UniformListScrollHandle, div, prelude::*, px,
     uniform_list,
 };
-use sabicode_core::{KeyChord, KeybindingRule, Keystroke as CoreKeystroke, parse_jsonc, paths};
+use sabicode_core::{
+    KeyChord, KeybindingRule, Keystroke as CoreKeystroke, append_jsonc_array_element, parse_jsonc,
+    paths, remove_jsonc_array_element, remove_jsonc_array_element_property,
+    set_jsonc_array_element_property,
+};
 
 use crate::palette::{tc, tca};
 use crate::{
@@ -69,98 +73,190 @@ fn format_command_title(category: &str, title: &str) -> String {
     }
 }
 
-/// Applies a user mutation to `rules` (representing `keybindings.json`).
-fn apply_rebind_rule(
-    rules: &mut Vec<KeybindingRule>,
-    command: &str,
-    old_key_spec: Option<&str>,
-    old_when: Option<&str>,
-    old_is_user: bool,
-    new_key_spec: &str,
-) {
-    if let Some(old_k) = old_key_spec {
-        if old_is_user {
-            rules.retain(|r| !(r.command == command && r.key.eq_ignore_ascii_case(old_k)));
-        } else {
-            // Suppress the replaced default binding so only the new shortcut triggers it.
-            let neg_cmd = format!("-{command}");
-            if !rules.iter().any(|r| r.command == neg_cmd && r.key.eq_ignore_ascii_case(old_k)) {
-                rules.push(KeybindingRule {
-                    key: old_k.to_string(),
-                    command: neg_cmd,
-                    when: old_when.map(str::to_string),
+/// Logical edits performed by the Keyboard Shortcuts UI on `keybindings.json` (in place, keeping comments).
+enum KeybindingsMutation {
+    Rebind {
+        command: String,
+        old_key_spec: Option<String>,
+        old_when: Option<String>,
+        old_is_user: bool,
+        new_key_spec: String,
+    },
+    Remove {
+        command: String,
+        key_spec: String,
+        when: Option<String>,
+        is_user: bool,
+    },
+    Reset {
+        command: String,
+    },
+    SetWhen {
+        command: String,
+        key_spec: String,
+        old_when: Option<String>,
+        is_user: bool,
+        new_when: Option<String>,
+    },
+}
+
+/// Applies `mutation` to the raw JSONC contents of `keybindings.json` in place, preserving all
+/// comments and formatting (matching VS Code's `KeybindingEditingService` in `keybindingEditing.ts`).
+fn mutate_keybindings_jsonc(raw: &str, mutation: KeybindingsMutation) -> Result<String, serde_json::Error> {
+    let rules: Vec<KeybindingRule> = if raw.trim().is_empty() {
+        Vec::new()
+    } else {
+        parse_jsonc(raw)?
+    };
+    let mut text = raw.to_string();
+
+    match mutation {
+        KeybindingsMutation::Rebind {
+            command,
+            old_key_spec,
+            old_when,
+            old_is_user,
+            new_key_spec,
+        } => {
+            if let Some(old_k) = old_key_spec.as_deref() {
+                if old_is_user {
+                    let matches: Vec<usize> = rules
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| r.command == command && r.key.eq_ignore_ascii_case(old_k))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if let Some(&last_idx) = matches.last() {
+                        // Update `"key"` in place so any comments around or inside this object stay intact.
+                        text = set_jsonc_array_element_property(
+                            &text,
+                            last_idx,
+                            "key",
+                            &serde_json::json!(new_key_spec),
+                        );
+                        for &dup_idx in matches[..matches.len() - 1].iter().rev() {
+                            text = remove_jsonc_array_element(&text, dup_idx);
+                        }
+                        return Ok(text);
+                    }
+                } else {
+                    // Suppress the replaced default binding so only the new shortcut triggers it.
+                    let neg_cmd = format!("-{command}");
+                    if !rules
+                        .iter()
+                        .any(|r| r.command == neg_cmd && r.key.eq_ignore_ascii_case(old_k))
+                    {
+                        text = append_jsonc_array_element(
+                            &text,
+                            &KeybindingRule {
+                                key: old_k.to_string(),
+                                command: neg_cmd,
+                                when: old_when.clone(),
+                                args: None,
+                            },
+                        );
+                    }
+                }
+            }
+            text = append_jsonc_array_element(
+                &text,
+                &KeybindingRule {
+                    key: new_key_spec,
+                    command,
+                    when: old_when,
                     args: None,
-                });
+                },
+            );
+        }
+        KeybindingsMutation::Remove {
+            command,
+            key_spec,
+            when,
+            is_user,
+        } => {
+            if is_user {
+                let matches: Vec<usize> = rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.command == command && r.key.eq_ignore_ascii_case(&key_spec))
+                    .map(|(i, _)| i)
+                    .collect();
+                for idx in matches.into_iter().rev() {
+                    text = remove_jsonc_array_element(&text, idx);
+                }
+            } else {
+                let neg_cmd = format!("-{command}");
+                if !rules
+                    .iter()
+                    .any(|r| r.command == neg_cmd && r.key.eq_ignore_ascii_case(&key_spec))
+                {
+                    text = append_jsonc_array_element(
+                        &text,
+                        &KeybindingRule {
+                            key: key_spec,
+                            command: neg_cmd,
+                            when,
+                            args: None,
+                        },
+                    );
+                }
             }
         }
-    }
-    rules.push(KeybindingRule {
-        key: new_key_spec.to_string(),
-        command: command.to_string(),
-        when: old_when.map(str::to_string),
-        args: None,
-    });
-}
-
-fn apply_remove_rule(
-    rules: &mut Vec<KeybindingRule>,
-    command: &str,
-    key_spec: &str,
-    when: Option<&str>,
-    is_user: bool,
-) {
-    if is_user {
-        rules.retain(|r| !(r.command == command && r.key.eq_ignore_ascii_case(key_spec)));
-    } else {
-        let neg_cmd = format!("-{command}");
-        if !rules.iter().any(|r| r.command == neg_cmd && r.key.eq_ignore_ascii_case(key_spec)) {
-            rules.push(KeybindingRule {
-                key: key_spec.to_string(),
-                command: neg_cmd,
-                when: when.map(str::to_string),
-                args: None,
-            });
+        KeybindingsMutation::Reset { command } => {
+            let neg_cmd = format!("-{command}");
+            let matches: Vec<usize> = rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.command == command || r.command == neg_cmd)
+                .map(|(i, _)| i)
+                .collect();
+            for idx in matches.into_iter().rev() {
+                text = remove_jsonc_array_element(&text, idx);
+            }
+        }
+        KeybindingsMutation::SetWhen {
+            command,
+            key_spec,
+            old_when,
+            is_user,
+            new_when,
+        } => {
+            if is_user {
+                if let Some(idx) = rules
+                    .iter()
+                    .rposition(|r| r.command == command && r.key.eq_ignore_ascii_case(&key_spec))
+                {
+                    text = match new_when {
+                        Some(w) => set_jsonc_array_element_property(&text, idx, "when", &serde_json::json!(w)),
+                        None => remove_jsonc_array_element_property(&text, idx, "when"),
+                    };
+                    return Ok(text);
+                }
+            } else {
+                let neg_cmd = format!("-{command}");
+                text = append_jsonc_array_element(
+                    &text,
+                    &KeybindingRule {
+                        key: key_spec.clone(),
+                        command: neg_cmd,
+                        when: old_when,
+                        args: None,
+                    },
+                );
+            }
+            text = append_jsonc_array_element(
+                &text,
+                &KeybindingRule {
+                    key: key_spec,
+                    command,
+                    when: new_when,
+                    args: None,
+                },
+            );
         }
     }
-}
 
-fn apply_reset_rules(rules: &mut Vec<KeybindingRule>, command: &str) {
-    let neg_cmd = format!("-{command}");
-    rules.retain(|r| r.command != command && r.command != neg_cmd);
-}
-
-fn apply_when_rule(
-    rules: &mut Vec<KeybindingRule>,
-    command: &str,
-    key_spec: &str,
-    old_when: Option<&str>,
-    is_user: bool,
-    new_when: Option<String>,
-) {
-    if is_user {
-        if let Some(r) = rules
-            .iter_mut()
-            .rev()
-            .find(|r| r.command == command && r.key.eq_ignore_ascii_case(key_spec))
-        {
-            r.when = new_when;
-            return;
-        }
-    } else {
-        let neg_cmd = format!("-{command}");
-        rules.push(KeybindingRule {
-            key: key_spec.to_string(),
-            command: neg_cmd,
-            when: old_when.map(str::to_string),
-            args: None,
-        });
-    }
-    rules.push(KeybindingRule {
-        key: key_spec.to_string(),
-        command: command.to_string(),
-        when: new_when,
-        args: None,
-    });
+    Ok(text)
 }
 
 impl SabiWorkbench {
@@ -226,42 +322,34 @@ impl SabiWorkbench {
         true
     }
 
-    fn keybindings_mutate_user_file(&mut self, mutate: impl FnOnce(&mut Vec<KeybindingRule>)) {
+    fn keybindings_mutate_user_file(&mut self, mutation: KeybindingsMutation) {
         let Some(path) = paths::user_keybindings_path() else {
             self.status_message = "Could not locate user keybindings.json.".into();
             return;
         };
-        let mut rules: Vec<KeybindingRule> = match std::fs::read_to_string(&path) {
-            Ok(raw) if raw.trim().is_empty() => Vec::new(),
-            Ok(raw) => match parse_jsonc::<Vec<KeybindingRule>>(&raw) {
-                Ok(rules) => rules,
-                Err(e) => {
-                    self.status_message = format!("keybindings.json has errors, fix them before changing keybindings here: {e}");
-                    return;
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => {
                 self.status_message = format!("Could not read keybindings.json: {e}");
                 return;
             }
         };
-        mutate(&mut rules);
+        let updated = match mutate_keybindings_jsonc(&raw, mutation) {
+            Ok(text) => text,
+            Err(e) => {
+                self.status_message = format!("keybindings.json has errors, fix them before changing keybindings here: {e}");
+                return;
+            }
+        };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        match serde_json::to_string_pretty(&rules) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&path, format!("{json}\n")) {
-                    self.status_message = format!("Could not save keybindings.json: {e}");
-                    return;
-                }
-                self.reload_extension_contributions();
-            }
-            Err(e) => {
-                self.status_message = format!("Could not serialize keybindings: {e}");
-            }
+        if let Err(e) = std::fs::write(&path, updated) {
+            self.status_message = format!("Could not save keybindings.json: {e}");
+            return;
         }
+        self.reload_extension_contributions();
     }
 
     pub(crate) fn keybindings_commit_recording(&mut self) {
@@ -272,17 +360,15 @@ impl SabiWorkbench {
         let chord = KeyChord(rec.strokes);
         let new_spec = chord.spec();
         let new_label = chord.label();
-        self.keybindings_mutate_user_file(|rules| {
-            apply_rebind_rule(
-                rules,
-                &rec.command,
-                rec.old_key_spec.as_deref(),
-                rec.old_when.as_deref(),
-                rec.old_is_user,
-                &new_spec,
-            );
+        let cmd = rec.command.clone();
+        self.keybindings_mutate_user_file(KeybindingsMutation::Rebind {
+            command: rec.command,
+            old_key_spec: rec.old_key_spec,
+            old_when: rec.old_when,
+            old_is_user: rec.old_is_user,
+            new_key_spec: new_spec,
         });
-        self.status_message = format!("Bound '{}' to {new_label}.", rec.command);
+        self.status_message = format!("Bound '{cmd}' to {new_label}.");
         self.input_focus = InputFocus::KeybindingsSearch;
     }
 
@@ -290,17 +376,15 @@ impl SabiWorkbench {
         let Some(edit) = self.keybindings_ui.editing_when.take() else { return };
         let trimmed = edit.text.trim().to_string();
         let new_when = (!trimmed.is_empty()).then_some(trimmed);
-        self.keybindings_mutate_user_file(|rules| {
-            apply_when_rule(
-                rules,
-                &edit.command,
-                &edit.key_spec,
-                edit.old_when.as_deref(),
-                edit.is_user,
-                new_when,
-            );
+        let cmd = edit.command.clone();
+        self.keybindings_mutate_user_file(KeybindingsMutation::SetWhen {
+            command: edit.command,
+            key_spec: edit.key_spec,
+            old_when: edit.old_when,
+            is_user: edit.is_user,
+            new_when,
         });
-        self.status_message = format!("Updated when expression for '{}'.", edit.command);
+        self.status_message = format!("Updated when expression for '{cmd}'.");
         self.input_focus = InputFocus::KeybindingsSearch;
     }
 
@@ -1082,17 +1166,15 @@ impl SabiWorkbench {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            if let Some(ks) = row_for_remove.key_spec.as_deref() {
-                                                this.keybindings_mutate_user_file(|rules| {
-                                                    apply_remove_rule(
-                                                        rules,
-                                                        &row_for_remove.command,
-                                                        ks,
-                                                        row_for_remove.when.as_deref(),
-                                                        row_for_remove.is_user,
-                                                    );
+                                            if let Some(ks) = row_for_remove.key_spec.clone() {
+                                                let cmd = row_for_remove.command.clone();
+                                                this.keybindings_mutate_user_file(KeybindingsMutation::Remove {
+                                                    command: row_for_remove.command.clone(),
+                                                    key_spec: ks,
+                                                    when: row_for_remove.when.clone(),
+                                                    is_user: row_for_remove.is_user,
                                                 });
-                                                this.status_message = format!("Removed keybinding for '{}'.", row_for_remove.command);
+                                                this.status_message = format!("Removed keybinding for '{cmd}'.");
                                             }
                                             cx.notify();
                                         }),
@@ -1114,8 +1196,8 @@ impl SabiWorkbench {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.keybindings_mutate_user_file(|rules| {
-                                                apply_reset_rules(rules, &cmd_for_reset);
+                                            this.keybindings_mutate_user_file(KeybindingsMutation::Reset {
+                                                command: cmd_for_reset.clone(),
                                             });
                                             this.status_message = format!("Reset '{}' keybinding to default.", cmd_for_reset);
                                             cx.notify();
@@ -1135,19 +1217,38 @@ mod tests {
     use sabicode_core::KeybindingService;
 
     #[test]
-    fn rebind_remove_when_and_reset_rules_work_with_keybinding_service() {
-        let mut user_rules: Vec<KeybindingRule> = Vec::new();
-        // Rebind default Ctrl+S save to Ctrl+Alt+S.
-        apply_rebind_rule(
-            &mut user_rules,
-            "workbench.action.files.save",
-            Some("ctrl+s"),
-            None,
-            false,
-            "ctrl+alt+s",
-        );
+    fn rebind_remove_when_and_reset_keep_keybindings_json_comments() {
+        let initial = "\
+// Place your key bindings in this file to override the defaults
+[
+    // Keep this custom binding untouched
+    {
+        \"key\": \"ctrl+shift+k\", // inline comment
+        \"command\": \"editor.action.deleteLines\"
+    }
+    // Footer note
+]
+";
+        // 1. Rebind default Ctrl+S save to Ctrl+Alt+S.
+        let step1 = mutate_keybindings_jsonc(
+            initial,
+            KeybindingsMutation::Rebind {
+                command: "workbench.action.files.save".into(),
+                old_key_spec: Some("ctrl+s".into()),
+                old_when: None,
+                old_is_user: false,
+                new_key_spec: "ctrl+alt+s".into(),
+            },
+        )
+        .unwrap();
+        assert!(step1.contains("// Place your key bindings"));
+        assert!(step1.contains("// Keep this custom binding untouched"));
+        assert!(step1.contains("// inline comment"));
+        assert!(step1.contains("// Footer note"));
+
+        let rules1: Vec<KeybindingRule> = parse_jsonc(&step1).unwrap();
         let svc = KeybindingService::new();
-        for r in &user_rules {
+        for r in &rules1 {
             svc.add_rule(r.clone());
         }
         assert_eq!(
@@ -1155,21 +1256,54 @@ mod tests {
             Some("Ctrl+Alt+S")
         );
 
-        // Update `when` on user rule.
-        apply_when_rule(
-            &mut user_rules,
-            "workbench.action.files.save",
-            "ctrl+alt+s",
-            None,
-            true,
-            Some("editorTextFocus".into()),
-        );
-        assert!(user_rules
-            .iter()
-            .any(|r| r.command == "workbench.action.files.save" && r.when.as_deref() == Some("editorTextFocus")));
+        // 2. Rebind existing user shortcut in place (must keep its inline comment!).
+        let step2 = mutate_keybindings_jsonc(
+            &step1,
+            KeybindingsMutation::Rebind {
+                command: "editor.action.deleteLines".into(),
+                old_key_spec: Some("ctrl+shift+k".into()),
+                old_when: None,
+                old_is_user: true,
+                new_key_spec: "ctrl+d".into(),
+            },
+        )
+        .unwrap();
+        assert!(step2.contains("// inline comment"));
+        assert!(step2.contains("\"key\": \"ctrl+d\", // inline comment"));
 
-        // Reset removes both override and `-` suppression rule.
-        apply_reset_rules(&mut user_rules, "workbench.action.files.save");
-        assert!(user_rules.is_empty());
+        // 3. Update `when` on user rule and then clear it.
+        let step3 = mutate_keybindings_jsonc(
+            &step2,
+            KeybindingsMutation::SetWhen {
+                command: "workbench.action.files.save".into(),
+                key_spec: "ctrl+alt+s".into(),
+                old_when: None,
+                is_user: true,
+                new_when: Some("editorTextFocus".into()),
+            },
+        )
+        .unwrap();
+        assert!(step3.contains("// Footer note"));
+        let rules3: Vec<KeybindingRule> = parse_jsonc(&step3).unwrap();
+        assert!(rules3.iter().any(|r| {
+            r.command == "workbench.action.files.save" && r.when.as_deref() == Some("editorTextFocus")
+        }));
+
+        // 4. Reset save removes both the override and `-workbench.action.files.save`, keeping all comments & other rules.
+        let step4 = mutate_keybindings_jsonc(
+            &step3,
+            KeybindingsMutation::Reset {
+                command: "workbench.action.files.save".into(),
+            },
+        )
+        .unwrap();
+        assert!(step4.contains("// Place your key bindings"));
+        assert!(step4.contains("// Keep this custom binding untouched"));
+        assert!(step4.contains("// inline comment"));
+        assert!(step4.contains("// Footer note"));
+        let rules4: Vec<KeybindingRule> = parse_jsonc(&step4).unwrap();
+        assert_eq!(rules4.len(), 1);
+        assert_eq!(rules4[0].command, "editor.action.deleteLines");
+        assert_eq!(rules4[0].key, "ctrl+d");
     }
 }

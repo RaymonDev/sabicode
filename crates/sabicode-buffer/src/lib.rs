@@ -55,6 +55,26 @@ pub struct TextEdit {
     pub new_text: String,
 }
 
+/// Exact line/column (char-offset) edit span recorded sequentially for incremental caches
+/// such as VS Code's `BracketPairsTree` (`BeforeEditPositionMapper` / `TextEditInfo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineColEdit {
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub new_lines: usize,
+    pub new_cols: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ChangeLogEntry {
+    version: u64,
+    first_line: usize,
+    /// Sequential `LineColEdit`s applied in this version, or `None` for a full-document replacement.
+    edits: Option<Vec<LineColEdit>>,
+}
+
 #[derive(Debug, Clone)]
 struct UndoEntry {
     inverse_edits: Vec<TextEdit>,
@@ -77,9 +97,9 @@ struct TextBufferInner {
     saved_alt_version: u64,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
-    /// `(version after change, first line touched)` for recent changes, so caches (tokenization, folding)
-    /// can invalidate only from the first changed line instead of re-processing the whole document.
-    change_log: VecDeque<(u64, usize)>,
+    /// Recent changes, so caches (tokenization, folding, bracket pair AST) can invalidate or
+    /// incrementally update instead of re-processing the whole document.
+    change_log: VecDeque<ChangeLogEntry>,
 }
 
 /// Mirrors VS Code's `TextModel` split between `versionId` (strictly increasing on every change,
@@ -95,20 +115,43 @@ pub struct TextBuffer {
 impl TextBufferInner {
     const CHANGE_LOG_CAPACITY: usize = 512;
 
-    fn record_change(&mut self, first_char: usize) {
-        let line = self.rope.char_to_line(first_char.min(self.rope.len_chars()));
-        self.change_log.push_back((self.version, line));
+    fn record_change(&mut self, first_line: usize, edits: Option<Vec<LineColEdit>>) {
+        self.change_log.push_back(ChangeLogEntry {
+            version: self.version,
+            first_line,
+            edits,
+        });
         if self.change_log.len() > Self::CHANGE_LOG_CAPACITY {
             self.change_log.pop_front();
         }
     }
 
-    fn apply_raw(&mut self, edit: &TextEdit) {
+    fn apply_raw(&mut self, edit: &TextEdit) -> LineColEdit {
         let start = edit.range.start.min(self.rope.len_chars());
         let end = edit.range.end.min(self.rope.len_chars()).max(start);
+        let start_line = self.rope.char_to_line(start);
+        let start_col = (start - self.rope.line_to_char(start_line)).min(self.line_content_len_chars(start_line));
+        let end_line = self.rope.char_to_line(end);
+        let end_col = (end - self.rope.line_to_char(end_line)).min(self.line_content_len_chars(end_line));
         self.rope.remove(start..end);
         if !edit.new_text.is_empty() {
             self.rope.insert(start, &edit.new_text);
+        }
+        let new_end = (start + edit.new_text.chars().count()).min(self.rope.len_chars());
+        let new_end_line = self.rope.char_to_line(new_end);
+        let new_end_col = (new_end - self.rope.line_to_char(new_end_line)).min(self.line_content_len_chars(new_end_line));
+        let (new_lines, new_cols) = if new_end_line == start_line {
+            (0, new_end_col.saturating_sub(start_col))
+        } else {
+            (new_end_line - start_line, new_end_col)
+        };
+        LineColEdit {
+            start_line,
+            start_col,
+            end_line,
+            end_col,
+            new_lines,
+            new_cols,
         }
     }
 
@@ -168,7 +211,7 @@ impl TextBuffer {
         inner.saved_alt_version = inner.alt_version;
         inner.undo_stack.clear();
         inner.redo_stack.clear();
-        inner.record_change(0);
+        inner.record_change(0, None);
     }
 
     /// O(1) cloned snapshot of the underlying `Rope` (Ropey clones via atomic refcount).
@@ -289,14 +332,34 @@ impl TextBuffer {
             return None;
         }
         match inner.change_log.front() {
-            Some(&(oldest, _)) if oldest <= version + 1 => inner
+            Some(oldest) if oldest.version <= version + 1 => inner
                 .change_log
                 .iter()
-                .filter(|(v, _)| *v > version)
-                .map(|(_, l)| *l)
+                .filter(|c| c.version > version)
+                .map(|c| c.first_line)
                 .min(),
             _ => Some(0),
         }
+    }
+
+    /// Exact sequential [`LineColEdit`]s applied since `version`, or `None` when a full-document
+    /// replacement occurred or `version` fell out of the retained change log.
+    /// Returns `Some(Vec::new())` when nothing changed.
+    pub fn edits_since(&self, version: u64) -> Option<Vec<LineColEdit>> {
+        let inner = self.inner.read();
+        if version >= inner.version {
+            return Some(Vec::new());
+        }
+        let oldest = inner.change_log.front()?;
+        if oldest.version > version + 1 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for entry in inner.change_log.iter().filter(|c| c.version > version) {
+            let edits = entry.edits.as_ref()?;
+            out.extend_from_slice(edits);
+        }
+        Some(out)
     }
 
     /// Length of `line` in chars, excluding its trailing line break (`\n`, `\r\n` or `\r`).
@@ -358,6 +421,7 @@ impl TextBuffer {
         let alt_version_before = inner.alt_version;
         let mut inverse_edits = Vec::with_capacity(edits.len());
         let mut forward_edits = Vec::with_capacity(edits.len());
+        let mut recorded_edits = Vec::with_capacity(edits.len());
 
         for edit in &edits {
             let start = edit.range.start.min(inner.rope.len_chars());
@@ -372,7 +436,7 @@ impl TextBuffer {
                 range: start..end,
                 new_text: edit.new_text.clone(),
             };
-            inner.apply_raw(&clamped);
+            recorded_edits.push(inner.apply_raw(&clamped));
             forward_edits.push(clamped);
 
             inverse_edits.push(TextEdit {
@@ -390,8 +454,8 @@ impl TextBuffer {
         // Fresh ids come from the monotonic `version`, so an alt id is never reused after undo.
         inner.version += 1;
         inner.alt_version = inner.version;
-        let first = forward_edits.last().map_or(0, |e| e.range.start);
-        inner.record_change(first);
+        let first_line = recorded_edits.iter().map(|e| e.start_line).min().unwrap_or(0);
+        inner.record_change(first_line, Some(recorded_edits));
         let alt_after = inner.alt_version;
         if merge
             && inner.redo_stack.is_empty()
@@ -436,8 +500,9 @@ impl TextBuffer {
     pub fn undo_with_cursors(&mut self) -> Option<Vec<(usize, usize)>> {
         let mut inner = self.inner.write();
         let entry = inner.undo_stack.pop()?;
+        let mut recorded_edits = Vec::with_capacity(entry.inverse_edits.len());
         for edit in &entry.inverse_edits {
-            inner.apply_raw(edit);
+            recorded_edits.push(inner.apply_raw(edit));
         }
         let max = inner.rope.len_chars();
         let cursors = if !entry.cursors_before.is_empty() {
@@ -454,8 +519,8 @@ impl TextBuffer {
         if let Some((before, _)) = entry.eol_change {
             inner.line_ending = before;
         }
-        let first = entry.inverse_edits.first().map_or(0, |e| e.range.start);
-        inner.record_change(first);
+        let first_line = recorded_edits.iter().map(|e| e.start_line).min().unwrap_or(0);
+        inner.record_change(first_line, Some(recorded_edits));
         inner.redo_stack.push(entry);
         Some(cursors)
     }
@@ -469,8 +534,9 @@ impl TextBuffer {
     pub fn redo_with_cursors(&mut self) -> Option<Vec<(usize, usize)>> {
         let mut inner = self.inner.write();
         let entry = inner.redo_stack.pop()?;
+        let mut recorded_edits = Vec::with_capacity(entry.forward_edits.len());
         for edit in &entry.forward_edits {
-            inner.apply_raw(edit);
+            recorded_edits.push(inner.apply_raw(edit));
         }
         let max = inner.rope.len_chars();
         let cursors = if !entry.cursors_after.is_empty() {
@@ -487,8 +553,8 @@ impl TextBuffer {
         if let Some((_, after)) = entry.eol_change {
             inner.line_ending = after;
         }
-        let first = entry.forward_edits.last().map_or(0, |e| e.range.start);
-        inner.record_change(first);
+        let first_line = recorded_edits.iter().map(|e| e.start_line).min().unwrap_or(0);
+        inner.record_change(first_line, Some(recorded_edits));
         inner.undo_stack.push(entry);
         Some(cursors)
     }

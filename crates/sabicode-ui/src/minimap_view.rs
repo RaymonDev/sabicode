@@ -53,7 +53,12 @@ impl SabiWorkbench {
         let (row_px, block_px, char_px) = (3.0 * unit, 2.0 * unit, unit);
         let gutter = GUTTER_PX / ratio;
         let width = vscode_layout::MINIMAP_WIDTH_PX;
-        let height = tab.visible_line_count as f32 * self.metrics.line_height;
+        let measured_h = self
+            .editor_bounds
+            .get(group_idx.min(1))
+            .map(|c| f32::from(c.get().size.height))
+            .filter(|&h| h > 0.0);
+        let height = measured_h.unwrap_or(tab.visible_line_count as f32 * self.metrics.line_height).max(row_px);
         let rows = (height / row_px).floor().max(1.0) as usize;
         let max_columns = ((width - gutter) / char_px).floor().max(1.0) as usize;
         let layout = tab.minimap_layout(rows);
@@ -176,7 +181,14 @@ impl SabiWorkbench {
         let total = tab.buffer.len_lines().max(1);
         let visible = tab.visible_line_count.max(1);
         let max_scroll = total.saturating_sub(5);
-        let track_h = (visible as f32 * self.metrics.line_height).max(40.0);
+        let measured_h = self
+            .editor_bounds
+            .get(group_idx.min(1))
+            .map(|c| f32::from(c.get().size.height))
+            .filter(|&h| h > 0.0);
+        let track_h = measured_h
+            .unwrap_or(visible as f32 * self.metrics.line_height)
+            .max(40.0);
         let needs_scroll = total > visible;
 
         let thumb_h = if needs_scroll {

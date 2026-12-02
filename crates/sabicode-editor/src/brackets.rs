@@ -1,11 +1,22 @@
 //! Bracket Pair Colorization (`editor.bracketPairColorization.enabled`) and Sticky Scroll
-//! (`editor.stickyScroll.enabled`). They follow the behavior of VS Code's `bracketPairsTextModelPart` and
-//! `stickyScrollProvider`; the bracket depths come from a small lexer, not from VS Code's bracket pair AST.
+//! (`editor.stickyScroll.enabled`).
+//!
+//! Bracket pair colorization is powered by our Rust port of VS Code's incremental
+//! `bracketPairsTextModelPart/bracketPairsTree` (2,3)-tree AST driven directly by TextMate
+//! `StandardTokenType` tokens (skipping comments, strings, raw strings, and regexes while honoring
+//! `meta.embedded` template interpolations).
 
-use sabicode_syntax::{HighlightSpan, highlight_line};
+use sabicode_syntax::{HighlightSpan, StandardTokenType, highlight_line, standard_token_type_from_scope};
 use sabicode_theme::{Rgba, VsCodeTheme};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
 
-use crate::{EditorTab, line_without_eol};
+use crate::bracket_pairs_tree::{
+    AstNode, BracketConfig, Length, LineTokenSource, ParseStats, TextEditInfo, collect_brackets_on_line,
+    combine_text_edit_infos, parse_document,
+};
+use crate::{EditorTab, TokenizationCache, line_without_eol};
 
 /// Official VS Code Dark Modern defaults for `editorBracketHighlight.foreground1..6` and unexpected closer.
 const DEFAULT_BRACKET_PALETTE: [Rgba; 3] = [
@@ -47,228 +58,208 @@ impl BracketPalette {
     }
 }
 
-/// Lexer state is saved every this many lines, so an edit only rescans from the checkpoint before it.
-const CHECKPOINT_EVERY: usize = 128;
+struct TabTokenSource<'a> {
+    rope: ropey::Rope,
+    lang_id: &'a str,
+    token_cache: Option<&'a TokenizationCache>,
+}
 
-/// Cached per-line bracket color assignments `(char_col, color_index: None = unexpected)`.
-///
-/// Lines are scanned lazily, only as far as the editor asks for, and an edit drops the lines from the
-/// checkpoint before the first changed line. Typing therefore rescans a few hundred lines, not the file.
+impl LineTokenSource for TabTokenSource<'_> {
+    fn line_count(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    fn line_text(&self, line_idx: usize) -> String {
+        line_without_eol(&self.rope, line_idx)
+    }
+
+    fn line_token_types(&self, line_idx: usize, line_text: &str) -> Vec<(Range<usize>, StandardTokenType)> {
+        if let Some(cache) = self.token_cache {
+            if let Some(Some(types)) = cache.token_types.get(line_idx) {
+                return types.clone();
+            }
+            // Not tokenized yet (below the viewport): plain code until its tokens arrive, as in VS Code. Each
+            // line records a token change when it is tokenized, which reparses it. Visible brackets are not
+            // affected, because their nesting comes from the lines above, which are tokenized first.
+            return vec![(0..line_text.len(), StandardTokenType::Other)];
+        }
+        // No TextMate grammar: the fallback highlighter is all there will be.
+        let spans = highlight_line(line_text, self.lang_id, EditorTab::fallback_theme());
+        let mut out: Vec<(Range<usize>, StandardTokenType)> = Vec::with_capacity(spans.len());
+        for sp in spans {
+            let ty = standard_token_type_from_scope(&sp.scope);
+            if let Some(last) = out.last_mut()
+                && last.0.end == sp.byte_range.start
+                && last.1 == ty
+            {
+                last.0.end = sp.byte_range.end;
+            } else {
+                out.push((sp.byte_range, ty));
+            }
+        }
+        out
+    }
+}
+
+fn token_ranges_to_edits(
+    mut ranges: Vec<Range<usize>>,
+    total_lines: usize,
+    last_line_char_len: usize,
+) -> Vec<TextEditInfo> {
+    if total_lines == 0 || ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.retain_mut(|r| {
+        r.start = r.start.min(total_lines);
+        r.end = r.end.min(total_lines);
+        r.start < r.end
+    });
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
+        .into_iter()
+        .filter_map(|r| {
+            let start = Length::from_usize(r.start, 0);
+            let (end, new_length) = if r.end >= total_lines {
+                let last_line = total_lines - 1;
+                let end = Length::from_usize(last_line, last_line_char_len);
+                let new_len = Length::diff(r.start, 0, last_line, last_line_char_len);
+                (end, new_len)
+            } else {
+                let end = Length::from_usize(r.end, 0);
+                let new_len = Length::from_usize(r.end - r.start, 0);
+                (end, new_len)
+            };
+            if start == end && new_length.is_zero() {
+                return None;
+            }
+            Some(TextEditInfo {
+                start_offset: start,
+                end_offset: end,
+                new_length,
+            })
+        })
+        .collect()
+}
+
+/// Cached incremental bracket-pair (2,3)-tree AST (`BracketPairsTree`), synced lazily against both
+/// `TextBuffer` edits and `TokenizationCache` TextMate token updates.
 #[derive(Clone, Debug)]
 pub(crate) struct BracketColorCache {
-    pub buffer_version: u64,
-    pub language_id: String,
-    /// Per line: `(char_col, Option<depth_index>)` where `None` means unexpected/unmatched closer.
-    pub lines: Vec<Vec<(usize, Option<usize>)>>,
-    /// `checkpoints[k]` = lexer state at the start of line `k * CHECKPOINT_EVERY`.
-    checkpoints: Vec<(LexState, Vec<char>)>,
-    /// Lexer state at the start of line `lines.len()`.
-    state: LexState,
-    stack: Vec<char>,
+    language_id: String,
+    config: BracketConfig,
+    ast: Arc<AstNode>,
+    buffer_version: u64,
+    tokens_revision: u64,
+    has_token_cache: bool,
+    #[allow(dead_code)]
+    last_stats: ParseStats,
 }
 
 impl BracketColorCache {
-    fn new(tab: &EditorTab) -> Self {
-        Self {
-            buffer_version: tab.buffer.version(),
-            language_id: tab.language.id.clone(),
-            lines: Vec::new(),
-            checkpoints: Vec::new(),
-            state: LexState::Code,
-            stack: Vec::with_capacity(64),
-        }
-    }
-
-    /// Drops every scanned line from the checkpoint at or before `first_changed`.
-    fn invalidate_from(&mut self, first_changed: usize) {
-        if first_changed >= self.lines.len() {
-            return;
-        }
-        let k = first_changed / CHECKPOINT_EVERY;
-        let (state, stack) = self.checkpoints[k].clone();
-        self.checkpoints.truncate(k + 1);
-        self.lines.truncate(k * CHECKPOINT_EVERY);
-        self.state = state;
-        self.stack = stack;
-    }
-
-    /// Scans lines until `last_line` (inclusive) is known.
-    fn extend_to(&mut self, tab: &EditorTab, last_line: usize) {
-        let rope = tab.buffer.rope();
-        let end = last_line.min(rope.len_lines().saturating_sub(1));
-        if self.lines.len() > end {
-            return;
-        }
-        let lang_id = tab.language.id.as_str();
-        let flags = LexFlags {
-            use_hash: hash_line_comments(lang_id),
-            use_c: c_style_comments(lang_id),
-            rust_lifetimes: lang_id == "rust",
-            backtick_strings: matches!(lang_id, "javascript" | "typescript" | "javascriptreact" | "typescriptreact" | "go"),
+    fn build_full(tab: &EditorTab, token_cache: Option<&TokenizationCache>) -> Self {
+        let config = BracketConfig::from_language(&tab.language);
+        let buffer_version = tab.buffer.version();
+        let tokens_revision = token_cache.map_or(0, |c| c.tokens_revision);
+        let has_token_cache = token_cache.is_some();
+        let (ast, last_stats) = if config.is_empty() {
+            (AstNode::empty_list(), ParseStats::default())
+        } else {
+            let source = TabTokenSource {
+                rope: tab.buffer.rope(),
+                lang_id: &tab.language.id,
+                token_cache,
+            };
+            parse_document(&source, &config, &[], None)
         };
-        let mut chars: Vec<char> = Vec::new();
-        for line_idx in self.lines.len()..=end {
-            if line_idx % CHECKPOINT_EVERY == 0 && self.checkpoints.len() == line_idx / CHECKPOINT_EVERY {
-                self.checkpoints.push((self.state, self.stack.clone()));
-            }
-            chars.clear();
-            chars.extend(line_without_eol(&rope, line_idx).chars());
-            let line = scan_line(&chars, flags, &mut self.state, &mut self.stack);
-            self.lines.push(line);
+        Self {
+            language_id: tab.language.id.clone(),
+            config,
+            ast,
+            buffer_version,
+            tokens_revision,
+            has_token_cache,
+            last_stats,
         }
     }
-}
 
-#[derive(Clone, Copy)]
-struct LexFlags {
-    use_hash: bool,
-    use_c: bool,
-    rust_lifetimes: bool,
-    backtick_strings: bool,
-}
+    fn sync(&mut self, tab: &EditorTab, token_cache: Option<&TokenizationCache>) {
+        let cur_version = tab.buffer.version();
+        let cur_tokens_rev = token_cache.map_or(0, |c| c.tokens_revision);
+        let has_tm = token_cache.is_some();
 
-/// Minimal multi-line lexical state so whole-file bracket nesting ignores strings & comments
-/// even for lines below the incremental TextMate tokenization frontier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LexState {
-    Code,
-    BlockComment,
-    BacktickString,
-}
-
-fn hash_line_comments(lang_id: &str) -> bool {
-    matches!(
-        lang_id,
-        "python" | "ruby" | "shellscript" | "bash" | "sh" | "yaml" | "toml" | "perl" | "dockerfile" | "makefile" | "r"
-    )
-}
-
-fn c_style_comments(lang_id: &str) -> bool {
-    !hash_line_comments(lang_id) && !matches!(lang_id, "html" | "xml" | "markdown" | "plaintext")
-}
-
-/// Scans one line, updating the multi-line lexer `state` and the open-bracket `stack`, and returns the
-/// nesting depth of every `()[]{}` bracket on it.
-fn scan_line(chars: &[char], flags: LexFlags, state: &mut LexState, stack: &mut Vec<char>) -> Vec<(usize, Option<usize>)> {
-    let LexFlags { use_hash, use_c, rust_lifetimes, backtick_strings } = flags;
-    {
-        let len = chars.len();
-        let mut line_brackets: Vec<(usize, Option<usize>)> = Vec::new();
-        let mut i = 0usize;
-        let mut in_string: Option<char> = None;
-
-        while i < len {
-            let c = chars[i];
-            match *state {
-                LexState::BlockComment => {
-                    if c == '*' && i + 1 < len && chars[i + 1] == '/' {
-                        *state = LexState::Code;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                LexState::BacktickString => {
-                    if c == '\\' && i + 1 < len {
-                        i += 2;
-                    } else if c == '`' {
-                        *state = LexState::Code;
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                LexState::Code => {}
-            }
-
-            if let Some(q) = in_string {
-                if c == '\\' && i + 1 < len {
-                    i += 2;
-                } else if c == q {
-                    in_string = None;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-
-            // Line comments
-            if use_c && c == '/' && i + 1 < len && chars[i + 1] == '/' {
-                break;
-            }
-            if use_hash && c == '#' {
-                break;
-            }
-            // Block comments
-            if use_c && c == '/' && i + 1 < len && chars[i + 1] == '*' {
-                *state = LexState::BlockComment;
-                i += 2;
-                continue;
-            }
-            // String literals
-            if c == '"' {
-                in_string = Some('"');
-                i += 1;
-                continue;
-            }
-            if c == '`' && backtick_strings {
-                *state = LexState::BacktickString;
-                i += 1;
-                continue;
-            }
-            if c == '\'' {
-                if rust_lifetimes {
-                    // Distinguish char literal `'x'` / `'\n'` from lifetime `'a` / `'static`.
-                    if i + 2 < len && chars[i + 1] != '\\' && chars[i + 2] == '\'' {
-                        i += 3;
-                        continue;
-                    }
-                    if i + 3 < len && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
-                        i += 4;
-                        continue;
-                    }
-                    // Otherwise it's a Rust lifetime (`'a`), not a string!
-                    i += 1;
-                    continue;
-                } else {
-                    in_string = Some('\'');
-                    i += 1;
-                    continue;
-                }
-            }
-
-            // Brackets
-            match c {
-                '(' | '[' | '{' => {
-                    let expected = match c {
-                        '(' => ')',
-                        '[' => ']',
-                        _ => '}',
-                    };
-                    let depth = stack.len();
-                    stack.push(expected);
-                    line_brackets.push((i, Some(depth)));
-                }
-                ')' | ']' | '}' => {
-                    if stack.last() == Some(&c) {
-                        stack.pop();
-                        line_brackets.push((i, Some(stack.len())));
-                    } else if let Some(pos) = stack.iter().rposition(|&exp| exp == c) {
-                        // Error recovery: unwind unmatched inner openers so outer pairs keep matching.
-                        stack.truncate(pos);
-                        line_brackets.push((i, Some(stack.len())));
-                    } else {
-                        line_brackets.push((i, None));
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
+        if self.language_id != tab.language.id || self.has_token_cache != has_tm {
+            *self = Self::build_full(tab, token_cache);
+            return;
         }
-        line_brackets
+        if self.buffer_version == cur_version && self.tokens_revision == cur_tokens_rev {
+            return;
+        }
+        if self.config.is_empty() {
+            self.buffer_version = cur_version;
+            self.tokens_revision = cur_tokens_rev;
+            return;
+        }
+
+        let Some(raw_buf_edits) = tab.buffer.edits_since(self.buffer_version) else {
+            *self = Self::build_full(tab, token_cache);
+            return;
+        };
+
+        let mut combined: Vec<TextEditInfo> = Vec::new();
+        for edit in raw_buf_edits {
+            combined = combine_text_edit_infos(combined, vec![TextEditInfo::from_line_col_edit(edit)]);
+        }
+
+        let rope = tab.buffer.rope();
+        let total_lines = rope.len_lines();
+        let last_line_char_len = if total_lines == 0 {
+            0
+        } else {
+            line_without_eol(&rope, total_lines - 1).chars().count()
+        };
+
+        if let Some(cache) = token_cache
+            && self.tokens_revision != cur_tokens_rev
+        {
+            let Some(ranges) = cache.token_changes_since(self.tokens_revision, cur_version) else {
+                *self = Self::build_full(tab, token_cache);
+                return;
+            };
+            let token_edits = token_ranges_to_edits(ranges, total_lines, last_line_char_len);
+            if !token_edits.is_empty() {
+                combined = combine_text_edit_infos(combined, token_edits);
+            }
+        }
+
+        if combined.is_empty() {
+            self.buffer_version = cur_version;
+            self.tokens_revision = cur_tokens_rev;
+            return;
+        }
+
+        let source = TabTokenSource {
+            rope,
+            lang_id: &tab.language.id,
+            token_cache,
+        };
+        let (ast, stats) = parse_document(&source, &self.config, &combined, Some(Arc::clone(&self.ast)));
+        self.ast = ast;
+        self.buffer_version = cur_version;
+        self.tokens_revision = cur_tokens_rev;
+        self.last_stats = stats;
     }
 }
 
@@ -327,48 +318,82 @@ fn is_sticky_header_line(trimmed: &str) -> bool {
 
 impl EditorTab {
     /// Returns per-character foreground overrides for bracket pair colorization on `line_idx`.
+    /// When called outside `visible_lines_with` (e.g. in tests), ensures TextMate tokens are
+    /// initialized up to `line_idx` within a single tokenization budget.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bracket_color_overrides(
         &self,
         line_idx: usize,
         theme: &VsCodeTheme,
     ) -> Vec<crate::ForegroundRun> {
+        self.bracket_color_overrides_inner(line_idx, theme, true)
+    }
+
+    pub(crate) fn bracket_color_overrides_with_deadline(
+        &self,
+        line_idx: usize,
+        theme: &VsCodeTheme,
+        allow_tokenize: bool,
+    ) -> Vec<crate::ForegroundRun> {
+        self.bracket_color_overrides_inner(line_idx, theme, allow_tokenize)
+    }
+
+    fn bracket_color_overrides_inner(
+        &self,
+        line_idx: usize,
+        theme: &VsCodeTheme,
+        allow_tokenize: bool,
+    ) -> Vec<crate::ForegroundRun> {
         if !self.bracket_pair_colorization {
             return Vec::new();
         }
-        {
-            let mut slot = self.bracket_cache.borrow_mut();
-            if slot.as_ref().is_none_or(|c| c.language_id != self.language.id) {
-                *slot = Some(BracketColorCache::new(self));
-            }
-            let cache = slot.as_mut().expect("just initialised");
-            let version = self.buffer.version();
-            if cache.buffer_version != version {
-                if let Some(first) = self.buffer.first_changed_line_since(cache.buffer_version) {
-                    cache.invalidate_from(first);
-                }
-                cache.buffer_version = version;
-            }
-            cache.extend_to(self, line_idx);
+        let rope = self.buffer.rope();
+        let total_lines = rope.len_lines();
+        if line_idx >= total_lines {
+            return Vec::new();
         }
-        let palette = BracketPalette::from_theme(theme);
+
+        if allow_tokenize && self.sync_token_cache(theme) {
+            let needs_tok = self
+                .token_cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| !matches!(c.token_types.get(line_idx), Some(Some(_))));
+            if needs_tok {
+                let target = total_lines.saturating_sub(1).min(line_idx.saturating_add(256));
+                // Start the budget *after* grammar compilation in `sync_token_cache` (matching `visible_lines_with`).
+                self.advance_tokenization_to(target, theme, Instant::now() + crate::TOKENIZATION_BUDGET);
+            }
+        }
+
+        {
+            let token_slot = self.token_cache.borrow();
+            let token_cache = token_slot.as_ref();
+            let mut slot = self.bracket_cache.borrow_mut();
+            match slot.as_mut() {
+                Some(cache) => cache.sync(self, token_cache),
+                None => *slot = Some(BracketColorCache::build_full(self, token_cache)),
+            }
+        }
+
+        let line_char_len = line_without_eol(&rope, line_idx).chars().count();
         let cache = self.bracket_cache.borrow();
-        let Some(entries) = cache.as_ref().and_then(|c| c.lines.get(line_idx)) else {
+        let Some(cache) = cache.as_ref() else {
             return Vec::new();
         };
-        if entries.is_empty() {
+        let collected = collect_brackets_on_line(&cache.ast, line_idx, line_char_len, true);
+        if collected.is_empty() {
             return Vec::new();
         }
-        let non_code = self.line_non_code_mask(line_idx);
-        let mut out = Vec::with_capacity(entries.len());
-        for &(col, depth_opt) in entries {
-            if non_code.get(col).copied().unwrap_or(false) {
-                continue;
-            }
-            let color = match depth_opt {
-                Some(d) => palette.colors[d % palette.colors.len()],
-                None => palette.unexpected,
+        let palette = BracketPalette::from_theme(theme);
+        let mut out = Vec::with_capacity(collected.len());
+        for b in collected {
+            let color = if b.is_invalid {
+                palette.unexpected
+            } else {
+                palette.colors[b.nesting_level % palette.colors.len()]
             };
-            out.push((col..col + 1, Some(color), None, None));
+            out.push((b.col_start..b.col_end, Some(color), None, None));
         }
         out
     }
@@ -444,6 +469,14 @@ mod tests {
     use super::*;
     use sabicode_syntax::SyntaxRegistry;
 
+    fn registry_with_vscode_grammars() -> SyntaxRegistry {
+        let mut reg = SyntaxRegistry::new();
+        reg.scan_vscode_extensions_dir(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../reference/vscode/extensions"),
+        );
+        reg
+    }
+
     #[test]
     fn bracket_pair_colorization_cycles_depths_skips_strings_and_flags_unexpected() {
         let reg = SyntaxRegistry::new();
@@ -483,17 +516,112 @@ mod tests {
         let theme = VsCodeTheme::dark_modern_default();
         let mut src = String::new();
         for i in 0..700 {
-            src.push_str(if i % 7 == 0 { "fn f() {\n" } else if i % 7 == 6 { "}\n" } else { "    g(a[1], /* ( */ b);\n" });
+            src.push_str(if i % 7 == 0 {
+                "fn f() {\n"
+            } else if i % 7 == 6 {
+                "}\n"
+            } else {
+                "    g(a[1], /* ( */ b);\n"
+            });
         }
         let lang = reg.language_by_id("rust");
         let mut tab = EditorTab::new_untitled("a.rs", &src, lang.clone());
-        let all = |t: &EditorTab| (0..t.buffer.rope().len_lines()).map(|l| t.bracket_color_overrides(l, &theme)).collect::<Vec<_>>();
+        let all = |t: &EditorTab| {
+            (0..t.buffer.rope().len_lines())
+                .map(|l| t.bracket_color_overrides(l, &theme))
+                .collect::<Vec<_>>()
+        };
         let _ = all(&tab);
         // An unmatched opener deep in the file shifts the depth of every bracket after it.
         let at = tab.buffer.rope().line_to_char(400);
-        tab.buffer.apply_edits(vec![sabicode_buffer::TextEdit { range: at..at, new_text: "{\n".into() }]);
+        tab.buffer.apply_edits(vec![sabicode_buffer::TextEdit {
+            range: at..at,
+            new_text: "{\n".into(),
+        }]);
         let fresh = EditorTab::new_untitled("a.rs", &tab.buffer.text(), lang);
         assert_eq!(all(&tab), all(&fresh));
+        // Incremental 2-3 tree parse must have reused untouched subtrees before line 400.
+        let reused = tab.bracket_cache.borrow().as_ref().unwrap().last_stats.nodes_reused;
+        assert!(reused > 0, "expected incremental AST reuse after edit, got {reused}");
+    }
+
+    #[test]
+    fn bracket_ast_follows_textmate_tokens_for_rust_raw_strings_and_nested_comments() {
+        let reg = registry_with_vscode_grammars();
+        let theme = VsCodeTheme::dark_modern_default();
+        // A small regex/char lexer gets raw strings `r#"..."#` and nested `/* /* */ */` comments wrong.
+        let src = "\
+fn raw_demo() {
+    let raw = r#\"
+        \" } ] ) (
+    \"#;
+    /* outer /* inner } */ still comment ( */
+    let ok = [1, (2)];
+}
+";
+        let mut tab = EditorTab::new_untitled("raw.rs", src, reg.language_by_id("rust"));
+        tab.attach_syntax(&reg);
+        tab.bracket_pair_colorization = true;
+
+        // Line 0: `(` depth 0, `)` depth 0, `{` depth 0 (matched with line 6 `}`, NOT corrupted by raw string!)
+        let l0 = tab.bracket_color_overrides(0, &theme);
+        assert_eq!(l0.len(), 3);
+        assert_eq!(l0[2].1, Some(DEFAULT_BRACKET_PALETTE[0]));
+
+        // Lines 2 & 4 (inside multi-line raw string and nested block comment) must emit NO brackets.
+        assert!(tab.bracket_color_overrides(2, &theme).is_empty());
+        assert!(tab.bracket_color_overrides(4, &theme).is_empty());
+
+        // Line 5: inside `{` (depth 1): `[` depth 1, `(` depth 2, `)` depth 2, `]` depth 1.
+        let l5 = tab.bracket_color_overrides(5, &theme);
+        assert_eq!(l5.len(), 4);
+        assert_eq!(l5[0].1, Some(DEFAULT_BRACKET_PALETTE[1]));
+        assert_eq!(l5[1].1, Some(DEFAULT_BRACKET_PALETTE[2]));
+        assert_eq!(l5[2].1, Some(DEFAULT_BRACKET_PALETTE[2]));
+        assert_eq!(l5[3].1, Some(DEFAULT_BRACKET_PALETTE[1]));
+
+        // Line 6: closing `}` matches line 0 `{` at depth 0.
+        let l6 = tab.bracket_color_overrides(6, &theme);
+        assert_eq!(l6.len(), 1);
+        assert_eq!(l6[0].1, Some(DEFAULT_BRACKET_PALETTE[0]));
+    }
+
+    #[test]
+    fn bracket_ast_colorizes_typescript_template_interpolations_via_meta_embedded() {
+        let reg = registry_with_vscode_grammars();
+        let theme = VsCodeTheme::dark_modern_default();
+        let src = "function f() {\n    return `text (not bracket) ${(1 + 2)} }`;\n}\n";
+        let mut tab = EditorTab::new_untitled("t.ts", src, reg.language_by_id("typescript"));
+        tab.attach_syntax(&reg);
+        tab.bracket_pair_colorization = true;
+
+        // Pump the viewport tokenizer just like the workbench frame loop until TextMate finishes
+        // compiling and tokenizing `TypeScript.tmLanguage.json`.
+        for _ in 0..32 {
+            let _ = tab.visible_highlighted_lines(&theme);
+            if !tab.tokenization_pending() {
+                break;
+            }
+        }
+        assert!(!tab.tokenization_pending(), "TypeScript tokenization should finish within a few frames");
+
+        let l1 = tab.bracket_color_overrides(1, &theme);
+        // Only the `(` and `)` inside `${(1 + 2)}` are code brackets; `(not bracket)` and trailing `}` are string text.
+        assert_eq!(l1.len(), 2, "expected only interpolation parens, got {l1:?}");
+        assert_eq!(l1[0].1, Some(DEFAULT_BRACKET_PALETTE[1]));
+        assert_eq!(l1[1].1, Some(DEFAULT_BRACKET_PALETTE[1]));
+    }
+
+    #[test]
+    fn bracket_ast_respects_colorized_bracket_pairs_in_markdown() {
+        let reg = registry_with_vscode_grammars();
+        let theme = VsCodeTheme::dark_modern_default();
+        // Markdown defines `"colorizedBracketPairs": []` in VS Code's language-configuration.json.
+        let src = "See [link](https://example.com) and {braces}.\n";
+        let mut tab = EditorTab::new_untitled("README.md", src, reg.language_by_id("markdown"));
+        tab.attach_syntax(&reg);
+        tab.bracket_pair_colorization = true;
+        assert!(tab.bracket_color_overrides(0, &theme).is_empty());
     }
 
     #[test]

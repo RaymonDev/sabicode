@@ -278,6 +278,273 @@ pub fn remove_jsonc_property(text: &str, key: &str) -> String {
     out
 }
 
+/// Byte spans of the top-level elements of a JSONC array: `(open_bracket, close_bracket, Vec<(elem_start, elem_end)>)`.
+/// Comments and strings are skipped; returns `None` if `text` is not a JSONC array.
+/// `(open bracket, close bracket, [(element start, element end)])` byte offsets of a top-level array.
+type ArrayElements = (usize, usize, Vec<(usize, usize)>);
+
+fn top_level_array_elements(text: &str) -> Option<ArrayElements> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    let skip_ws = |i: &mut usize| {
+        while *i < b.len() {
+            if b[*i].is_ascii_whitespace() {
+                *i += 1;
+            } else if b[*i] == b'/' && b.get(*i + 1) == Some(&b'/') {
+                while *i < b.len() && b[*i] != b'\n' {
+                    *i += 1;
+                }
+            } else if b[*i] == b'/' && b.get(*i + 1) == Some(&b'*') {
+                *i += 2;
+                while *i + 1 < b.len() && !(b[*i] == b'*' && b[*i + 1] == b'/') {
+                    *i += 1;
+                }
+                *i = (*i + 2).min(b.len());
+            } else {
+                break;
+            }
+        }
+    };
+    let skip_string = |i: &mut usize| {
+        *i += 1;
+        while *i < b.len() && b[*i] != b'"' {
+            if b[*i] == b'\\' {
+                *i += 1;
+            }
+            *i += 1;
+        }
+        *i = (*i + 1).min(b.len());
+    };
+    skip_ws(&mut i);
+    if b.get(i) != Some(&b'[') {
+        return None;
+    }
+    let open = i;
+    i += 1;
+    let mut elems = Vec::new();
+    loop {
+        skip_ws(&mut i);
+        match b.get(i) {
+            Some(b']') => return Some((open, i, elems)),
+            Some(b',') => {
+                i += 1;
+                continue;
+            }
+            Some(_) => {}
+            None => return None,
+        }
+        let elem_start = i;
+        let elem_end = match b[i] {
+            b'"' => {
+                skip_string(&mut i);
+                i
+            }
+            b'{' | b'[' => {
+                let mut depth = 0i32;
+                while i < b.len() {
+                    match b[i] {
+                        b'"' => {
+                            skip_string(&mut i);
+                            continue;
+                        }
+                        b'/' if matches!(b.get(i + 1), Some(b'/') | Some(b'*')) => {
+                            skip_ws(&mut i);
+                            continue;
+                        }
+                        b'{' | b'[' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        b'}' | b']' => {
+                            depth -= 1;
+                            i += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+                i
+            }
+            _ => {
+                while i < b.len() {
+                    if b[i].is_ascii_whitespace()
+                        || matches!(b[i], b',' | b']')
+                        || (b[i] == b'/' && matches!(b.get(i + 1), Some(b'/') | Some(b'*')))
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                text[..i].trim_end().len().max(elem_start)
+            }
+        };
+        elems.push((elem_start, elem_end));
+    }
+}
+
+fn format_indented_json<T: serde::Serialize + ?Sized>(value: &T, elem_indent: &str, eol: &str) -> String {
+    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
+    let mut out = String::with_capacity(pretty.len() + elem_indent.len() * 8);
+    for (idx, line) in pretty.lines().enumerate() {
+        if idx > 0 {
+            out.push_str(eol);
+        }
+        out.push_str(elem_indent);
+        let leading_spaces = line.len() - line.trim_start_matches(' ').len();
+        let depth = leading_spaces / 2;
+        for _ in 0..depth {
+            out.push_str(elem_indent);
+        }
+        out.push_str(&line[depth * 2..]);
+    }
+    out
+}
+
+/// Finds the first `,` outside whitespace and comments starting at `from` before `limit`.
+fn find_comma_outside_comments(text: &str, from: usize, limit: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let end = limit.min(b.len());
+    let mut i = from.min(end);
+    while i < end {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if b[i] == b'/' && i + 1 < end && b[i + 1] == b'/' {
+            while i < end && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i] == b'/' && i + 1 < end && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < end && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(end);
+        } else if b[i] == b',' {
+            return Some(i);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// Appends `value` to a top-level JSONC array (e.g. `keybindings.json`), preserving all comments,
+/// line endings, and existing element formatting (like VS Code's `jsonc-parser` `modify(text, [-1], value)`).
+pub fn append_jsonc_array_element<T: serde::Serialize + ?Sized>(text: &str, value: &T) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let Some((open, close, elems)) = top_level_array_elements(text) else {
+        let rendered = format_indented_json(value, "    ", eol);
+        return format!("[{eol}{rendered}{eol}]{eol}");
+    };
+    let indent = elems
+        .first()
+        .map(|&(es, _)| {
+            let line_start = text[..es].rfind('\n').map_or(0, |p| p + 1);
+            text[line_start..es].to_string()
+        })
+        .filter(|s| s.chars().all(char::is_whitespace) && !s.is_empty())
+        .unwrap_or_else(|| "    ".into());
+    let rendered = format_indented_json(value, &indent, eol);
+
+    let mut out = text.to_string();
+    let mut close_pos = close;
+    if let Some(&(_, last_end)) = elems.last()
+        && find_comma_outside_comments(&out, last_end, close_pos).is_none()
+    {
+        out.insert(last_end, ',');
+        close_pos += 1;
+    }
+
+    let close_line_start = out[..close_pos].rfind('\n').map_or(0, |p| p + 1);
+    let close_on_own_line = close_line_start > open && out[close_line_start..close_pos].trim().is_empty();
+    if close_on_own_line {
+        out.insert_str(close_line_start, &format!("{rendered}{eol}"));
+    } else {
+        let before = out[..close_pos].trim_end_matches([' ', '\t']);
+        let trim_len = close_pos - before.len();
+        out.replace_range(close_pos - trim_len..close_pos, &format!("{eol}{rendered}{eol}"));
+    }
+    out
+}
+
+/// Removes element `index` from a top-level JSONC array while keeping all surrounding comments and formatting.
+/// Returns `text` unchanged when `text` is not a JSONC array or `index` is out of bounds.
+pub fn remove_jsonc_array_element(text: &str, index: usize) -> String {
+    let Some((_, close, elems)) = top_level_array_elements(text) else {
+        return text.to_string();
+    };
+    let Some(&(elem_start, elem_end)) = elems.get(index) else {
+        return text.to_string();
+    };
+    let line_start = text[..elem_start].rfind('\n').map_or(0, |p| p + 1);
+    let own_line = text[line_start..elem_start].trim().is_empty();
+    let start = if own_line { line_start } else { elem_start };
+
+    let mut end = elem_end;
+    let spaces = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+    let after = &text[end..];
+    let ws = spaces(after);
+    let had_comma = after[ws..].starts_with(',');
+    if had_comma {
+        end += ws + 1;
+    }
+    let rest = &text[end..];
+    let ws_nl = rest.len() - rest.trim_start_matches([' ', '\t', '\r']).len();
+    if own_line && rest[ws_nl..].starts_with('\n') {
+        end += ws_nl + 1;
+    } else if !own_line {
+        end += spaces(rest);
+    }
+
+    let mut out = format!("{}{}", &text[..start], &text[end..]);
+    // If we removed the last element (or one with no trailing comma after it), drop the preceding comma
+    // so the array remains valid strict JSON as well as JSONC.
+    let is_last = index + 1 == elems.len();
+    if (is_last || !had_comma) && index > 0 {
+        let prev_end = elems[index - 1].1;
+        let search_limit = start.min(out.len()).min(close);
+        if let Some(comma_pos) = find_comma_outside_comments(&out, prev_end, search_limit) {
+            out.replace_range(comma_pos..comma_pos + 1, "");
+        }
+    }
+    out
+}
+
+/// Updates property `key` inside object element `index` of a top-level JSONC array in place,
+/// preserving comments both outside and inside that object.
+pub fn set_jsonc_array_element_property(
+    text: &str,
+    index: usize,
+    key: &str,
+    value: &serde_json::Value,
+) -> String {
+    let Some((_, _, elems)) = top_level_array_elements(text) else {
+        return text.to_string();
+    };
+    let Some(&(elem_start, elem_end)) = elems.get(index) else {
+        return text.to_string();
+    };
+    let updated = set_jsonc_property(&text[elem_start..elem_end], key, value);
+    format!("{}{}{}", &text[..elem_start], updated, &text[elem_end..])
+}
+
+/// Removes property `key` inside object element `index` of a top-level JSONC array in place,
+/// preserving comments both outside and inside that object.
+pub fn remove_jsonc_array_element_property(text: &str, index: usize, key: &str) -> String {
+    let Some((_, _, elems)) = top_level_array_elements(text) else {
+        return text.to_string();
+    };
+    let Some(&(elem_start, elem_end)) = elems.get(index) else {
+        return text.to_string();
+    };
+    let updated = remove_jsonc_property(&text[elem_start..elem_end], key);
+    format!("{}{}{}", &text[..elem_start], updated, &text[elem_end..])
+}
+
 #[cfg(test)]
 mod set_property_tests {
     use super::*;
@@ -318,5 +585,66 @@ mod set_property_tests {
         assert_eq!(remove_jsonc_property("{ \"x\": 0, \"z\": 1 }", "x"), "{ \"z\": 1 }");
         assert_eq!(remove_jsonc_property("{\n    \"a\": 1\n}\n", "a"), "{\n}\n");
         assert_eq!(remove_jsonc_property("{ \"a\": 1 }", "b"), "{ \"a\": 1 }");
+    }
+
+    #[test]
+    fn test_jsonc_array_edit_preserves_comments_and_formatting() {
+        let src = "\
+// Place your key bindings in this file to override the defaults
+[
+    // Save shortcut
+    {
+        \"key\": \"ctrl+alt+s\", // inline key comment
+        \"command\": \"workbench.action.files.save\"
+    }
+    // footer comment
+]
+";
+        // Update `"key"` in place without losing any comment.
+        let updated = set_jsonc_array_element_property(src, 0, "key", &json!("ctrl+shift+s"));
+        assert!(updated.contains("// Place your key bindings"));
+        assert!(updated.contains("// Save shortcut"));
+        assert!(updated.contains("// inline key comment"));
+        assert!(updated.contains("// footer comment"));
+        let parsed: Vec<serde_json::Value> = parse_jsonc(&updated).unwrap();
+        assert_eq!(parsed[0]["key"], "ctrl+shift+s");
+
+        // Add `"when"` then remove `"when"` in place.
+        let with_when = set_jsonc_array_element_property(&updated, 0, "when", &json!("editorTextFocus"));
+        assert!(with_when.contains("// inline key comment"));
+        let parsed: Vec<serde_json::Value> = parse_jsonc(&with_when).unwrap();
+        assert_eq!(parsed[0]["when"], "editorTextFocus");
+        let without_when = remove_jsonc_array_element_property(&with_when, 0, "when");
+        assert!(without_when.contains("// inline key comment"));
+        let parsed: Vec<serde_json::Value> = parse_jsonc(&without_when).unwrap();
+        assert!(parsed[0].get("when").is_none());
+
+        // Append a second rule while preserving header, element, inline, and footer comments.
+        let appended = append_jsonc_array_element(
+            &without_when,
+            &json!({ "key": "f2", "command": "editor.action.rename" }),
+        );
+        assert!(appended.contains("// Place your key bindings"));
+        assert!(appended.contains("// Save shortcut"));
+        assert!(appended.contains("// inline key comment"));
+        assert!(appended.contains("// footer comment"));
+        let parsed: Vec<serde_json::Value> = parse_jsonc(&appended).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1]["command"], "editor.action.rename");
+
+        // Remove the second rule and verify valid strict JSON without dangling comma + comments intact.
+        let removed = remove_jsonc_array_element(&appended, 1);
+        assert!(removed.contains("// Place your key bindings"));
+        assert!(removed.contains("// footer comment"));
+        let parsed: Vec<serde_json::Value> = parse_jsonc(&removed).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["key"], "ctrl+shift+s");
+
+        // Appending into an empty comments-only array preserves header and interior comments.
+        let empty_commented = "// header\n[\n    // put rules here\n]\n";
+        let added = append_jsonc_array_element(empty_commented, &json!({ "key": "f1", "command": "cmd" }));
+        assert!(added.contains("// header") && added.contains("// put rules here"));
+        let parsed: Vec<serde_json::Value> = parse_jsonc(&added).unwrap();
+        assert_eq!(parsed.len(), 1);
     }
 }

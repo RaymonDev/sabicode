@@ -731,6 +731,7 @@ impl SabiWorkbench {
                 .then(a.line.cmp(&b.line))
         });
         self.lsp_engine.diagnostics = all;
+        self.explorer.decorations.invalidate_diagnostics();
     }
 
     /// Answers a pending extension quick pick / input box with "cancelled".

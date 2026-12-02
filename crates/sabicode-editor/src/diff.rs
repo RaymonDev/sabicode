@@ -406,6 +406,21 @@ impl DiffViewState {
     pub fn invalidate(&self) {
         *self.cache.borrow_mut() = None;
     }
+
+    /// Creates an independent diff pane view sharing the same base text and flags (for Split Editor).
+    pub fn clone_view(&self) -> Self {
+        Self {
+            original_label: self.original_label.clone(),
+            modified_label: self.modified_label.clone(),
+            original_text: self.original_text.clone(),
+            repo_relative_path: self.repo_relative_path.clone(),
+            modified_readonly: self.modified_readonly,
+            inline_mode: self.inline_mode,
+            scroll_row: self.scroll_row,
+            active_hunk: self.active_hunk,
+            cache: RefCell::new(self.cache.borrow().clone()),
+        }
+    }
 }
 
 #[cfg(test)]

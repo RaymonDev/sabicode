@@ -517,11 +517,16 @@ impl EntityInputHandler for SabiWorkbench {
                     let y = f32::from(eb.origin.y) + rel_row * self.metrics.line_height;
                     return Some(Bounds::new(point(px(x.max(0.0)), px(y.max(0.0))), size(px(2.0), px(self.metrics.line_height))));
                 }
+                let sticky_rows = if self.config.get_bool("editor.stickyScroll.enabled").unwrap_or(true) {
+                    tab.sticky_scroll_lines(&self.theme, 5, None).len()
+                } else {
+                    0
+                };
                 let (rel_row, caret_vcol) = tab
                     .visible_row_offset_of(tab.primary_cursor().head)
                     .unwrap_or_else(|| (line.saturating_sub(tab.scroll_top_line), vcol));
                 let x = f32::from(eb.origin.x) + self.metrics.gutter_width + caret_vcol as f32 * self.metrics.char_width - tab.scroll_left.get();
-                let y = f32::from(eb.origin.y) + rel_row as f32 * self.metrics.line_height;
+                let y = f32::from(eb.origin.y) + (sticky_rows + rel_row) as f32 * self.metrics.line_height;
                 return Some(Bounds::new(point(px(x.max(0.0)), px(y.max(0.0))), size(px(2.0), px(self.metrics.line_height))));
             }
         }

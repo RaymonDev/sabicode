@@ -352,7 +352,9 @@ impl SabiWorkbench {
                 active_path = Some((tab.id, tab.file_path.clone()));
             }
             let same = self.tabs.iter_mut().find(|t| {
-                tab.file_path.is_some() && t.file_path == tab.file_path && t.diff.is_some() == tab.diff.is_some() && t.title == tab.title
+                let same_source = t.buffer.ptr_eq(&tab.buffer)
+                    || (tab.file_path.is_some() && t.file_path == tab.file_path);
+                same_source && t.diff.is_some() == tab.diff.is_some() && t.title == tab.title
             });
             match same {
                 Some(t) if t.buffer.ptr_eq(&tab.buffer) || !tab.is_dirty() => t.cursors = tab.cursors,

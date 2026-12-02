@@ -45,6 +45,10 @@ pub struct LanguageInfo {
     /// Bracket pairs (`brackets` from `language-configuration.json`).
     #[serde(default)]
     pub brackets: Vec<(String, String)>,
+    /// Explicitly colorized bracket pairs (`colorizedBracketPairs` from `language-configuration.json`).
+    /// `None` means use `brackets` minus `("<", ">")` (matching VS Code's `LanguageBracketsConfiguration`).
+    #[serde(default)]
+    pub colorized_bracket_pairs: Option<Vec<(String, String)>>,
     /// Auto-closing pairs (`autoClosingPairs` from `language-configuration.json`).
     #[serde(default)]
     pub auto_closing_pairs: Vec<AutoClosingPair>,
@@ -92,6 +96,89 @@ impl LanguageInfo {
             ("`".into(), "`".into()),
         ]
     }
+}
+
+/// Standard token classification matching `StandardTokenType` in `vscode-textmate` and
+/// `vs/editor/common/encodedTokenAttributes.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandardTokenType {
+    Other = 0,
+    Comment = 1,
+    String = 2,
+    RegEx = 3,
+}
+
+fn scope_has_segment(scope: &str, seg: &str) -> bool {
+    scope.split('.').any(|part| part == seg)
+}
+
+fn scope_is_meta_embedded(scope: &str) -> bool {
+    let mut parts = scope.split('.');
+    while let Some(p) = parts.next() {
+        if p == "meta" && parts.clone().next() == Some("embedded") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classifies a single scope name into a `StandardTokenType`, or `None` if it does not override the parent scope.
+/// Mirrors `BasicScopeAttributesProvider._toStandardTokenType` in `vscode-textmate`
+/// (`/\b(comment|string|regex|meta\.embedded)\b/`).
+pub fn standard_token_type_for_single_scope(scope: &str) -> Option<StandardTokenType> {
+    if scope_is_meta_embedded(scope) {
+        return Some(StandardTokenType::Other);
+    }
+    if scope_has_segment(scope, "comment") {
+        return Some(StandardTokenType::Comment);
+    }
+    if scope_has_segment(scope, "string") {
+        return Some(StandardTokenType::String);
+    }
+    if scope_has_segment(scope, "regex") || scope_has_segment(scope, "regexp") {
+        return Some(StandardTokenType::RegEx);
+    }
+    None
+}
+
+/// Classifies a full TextMate scope stack (outermost-first) into a [`StandardTokenType`].
+/// Innermost matching scope wins, and `meta.embedded` resets an outer `string` scope back to `Other`
+/// (e.g. template string interpolations `${...}` in JS/TS).
+pub fn standard_token_type_from_scopes<S: AsRef<str>>(scopes: &[S]) -> StandardTokenType {
+    for s in scopes.iter().rev() {
+        if let Some(ty) = standard_token_type_for_single_scope(s.as_ref()) {
+            return ty;
+        }
+    }
+    StandardTokenType::Other
+}
+
+/// Classifies a single fallback highlighter scope into a [`StandardTokenType`].
+pub fn standard_token_type_from_scope(scope: &str) -> StandardTokenType {
+    standard_token_type_for_single_scope(scope).unwrap_or(StandardTokenType::Other)
+}
+
+/// Extracts coalesced `(byte_range, StandardTokenType)` runs directly from TextMate tokens before
+/// theme style merging, preserving full scope-stack accuracy for bracket parsing and scope checks.
+pub fn token_types_from_tokens(line_len: usize, tokens: &[Token]) -> Vec<(Range<usize>, StandardTokenType)> {
+    let mut out: Vec<(Range<usize>, StandardTokenType)> = Vec::with_capacity(tokens.len());
+    for t in tokens {
+        let s = t.start.min(line_len);
+        let e = t.end.min(line_len);
+        if s >= e {
+            continue;
+        }
+        let ty = standard_token_type_from_scopes(t.scopes.as_slice());
+        if let Some(last) = out.last_mut()
+            && last.0.end == s
+            && last.1 == ty
+        {
+            last.0.end = e;
+            continue;
+        }
+        out.push((s..e, ty));
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +269,8 @@ struct LanguageConfiguration {
     comments: Option<LanguageComments>,
     #[serde(default)]
     brackets: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "colorizedBracketPairs", default)]
+    colorized_bracket_pairs: Option<Vec<serde_json::Value>>,
     #[serde(rename = "autoClosingPairs", default)]
     auto_closing_pairs: Option<Vec<serde_json::Value>>,
     #[serde(rename = "surroundingPairs", default)]
@@ -219,6 +308,7 @@ struct ParsedLangConfig {
     line_comment: Option<String>,
     block_comment: Option<(String, String)>,
     brackets: Option<Vec<(String, String)>>,
+    colorized_bracket_pairs: Option<Vec<(String, String)>>,
     auto_closing_pairs: Option<Vec<AutoClosingPair>>,
     surrounding_pairs: Option<Vec<(String, String)>>,
     auto_close_before: Option<String>,
@@ -326,12 +416,16 @@ fn read_lang_config(config_path: &Path) -> Option<ParsedLangConfig> {
         None => (None, None),
     };
     let brackets = cfg.brackets.map(|v| v.iter().filter_map(parse_pair_tuple).collect());
+    let colorized_bracket_pairs = cfg
+        .colorized_bracket_pairs
+        .map(|v| v.iter().filter_map(parse_pair_tuple).collect());
     let auto_closing_pairs = cfg.auto_closing_pairs.map(|v| v.iter().filter_map(parse_auto_closing_pair).collect());
     let surrounding_pairs = cfg.surrounding_pairs.map(|v| v.iter().filter_map(parse_pair_tuple).collect());
     Some(ParsedLangConfig {
         line_comment,
         block_comment,
         brackets,
+        colorized_bracket_pairs,
         auto_closing_pairs,
         surrounding_pairs,
         auto_close_before: cfg.auto_close_before,
@@ -440,6 +534,7 @@ impl SyntaxRegistry {
                 grammar_path: None,
                 scope_name: None,
                 brackets: LanguageInfo::default_brackets(),
+                colorized_bracket_pairs: None,
                 auto_closing_pairs,
                 surrounding_pairs: LanguageInfo::default_surrounding_pairs(),
                 auto_close_before: None,
@@ -517,6 +612,9 @@ impl SyntaxRegistry {
                     if let Some(b) = cfg.brackets {
                         existing.brackets = b;
                     }
+                    if let Some(cb) = cfg.colorized_bracket_pairs {
+                        existing.colorized_bracket_pairs = Some(cb);
+                    }
                     if let Some(ac) = cfg.auto_closing_pairs {
                         existing.auto_closing_pairs = ac;
                     }
@@ -553,6 +651,7 @@ impl SyntaxRegistry {
                         grammar_path: gpath,
                         scope_name,
                         brackets,
+                        colorized_bracket_pairs: cfg.colorized_bracket_pairs,
                         auto_closing_pairs,
                         surrounding_pairs,
                         auto_close_before: cfg.auto_close_before,
@@ -606,6 +705,7 @@ impl SyntaxRegistry {
             grammar_path: None,
             scope_name: None,
             brackets: LanguageInfo::default_brackets(),
+            colorized_bracket_pairs: None,
             auto_closing_pairs: LanguageInfo::default_auto_closing_pairs(),
             surrounding_pairs: LanguageInfo::default_surrounding_pairs(),
             auto_close_before: None,

@@ -11,6 +11,7 @@
 //! A single click on a file opens it and leaves the focus in the tree, like VS Code; a double click moves
 //! it to the editor.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,134 @@ pub struct ExplorerClipboard {
     pub cut: bool,
 }
 
+/// Cached per-file and ancestor-folder Git and Problems decorations for the Explorer tree.
+/// Rebuilt lazily only when `git_state` or `lsp_engine.diagnostics` changes, avoiding per-frame
+/// HashMap rebuilds when a workspace has thousands of Git changes or diagnostics.
+#[derive(Debug)]
+pub struct ExplorerDecorationsCache {
+    git_file_status: HashMap<PathBuf, sabicode_git::GitFileStatus>,
+    git_dir_status: HashMap<PathBuf, sabicode_git::GitFileStatus>,
+    diag_files: HashMap<PathBuf, (usize, usize)>,
+    diag_dirs: HashMap<PathBuf, (usize, usize)>,
+    git_dirty: bool,
+    diag_dirty: bool,
+    #[cfg(test)]
+    git_rebuilds: usize,
+    #[cfg(test)]
+    diag_rebuilds: usize,
+}
+
+impl Default for ExplorerDecorationsCache {
+    fn default() -> Self {
+        Self {
+            git_file_status: HashMap::new(),
+            git_dir_status: HashMap::new(),
+            diag_files: HashMap::new(),
+            diag_dirs: HashMap::new(),
+            git_dirty: true,
+            diag_dirty: true,
+            #[cfg(test)]
+            git_rebuilds: 0,
+            #[cfg(test)]
+            diag_rebuilds: 0,
+        }
+    }
+}
+
+impl ExplorerDecorationsCache {
+    pub fn invalidate_git(&mut self) {
+        self.git_dirty = true;
+    }
+
+    pub fn invalidate_diagnostics(&mut self) {
+        self.diag_dirty = true;
+    }
+
+    pub fn sync_git(&mut self, git: &sabicode_git::GitRepositoryState, workspace_root: &Path) {
+        if !self.git_dirty {
+            return;
+        }
+        self.git_dirty = false;
+        #[cfg(test)]
+        {
+            self.git_rebuilds += 1;
+        }
+        self.git_file_status.clear();
+        self.git_dir_status.clear();
+        for item in git.staged_changes.iter().chain(git.working_tree_changes.iter()) {
+            self.git_file_status.insert(item.path.clone(), item.status);
+            let mut cur = item.path.parent();
+            while let Some(dir) = cur {
+                if self.git_dir_status.contains_key(dir) {
+                    break;
+                }
+                self.git_dir_status.insert(dir.to_path_buf(), item.status);
+                if dir == workspace_root {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+
+    pub fn sync_diagnostics(&mut self, diagnostics: &[sabicode_lsp::DiagnosticMarker], workspace_root: &Path) {
+        if !self.diag_dirty {
+            return;
+        }
+        self.diag_dirty = false;
+        #[cfg(test)]
+        {
+            self.diag_rebuilds += 1;
+        }
+        self.diag_files.clear();
+        self.diag_dirs.clear();
+        for d in diagnostics {
+            let is_err = d.severity == sabicode_lsp::DiagnosticSeverity::Error;
+            let is_warn = d.severity == sabicode_lsp::DiagnosticSeverity::Warning;
+            if !is_err && !is_warn {
+                continue;
+            }
+            if let Some(counts) = self.diag_files.get_mut(&d.file_path) {
+                if is_err { counts.0 += 1; } else { counts.1 += 1; }
+            } else {
+                self.diag_files
+                    .insert(d.file_path.clone(), if is_err { (1, 0) } else { (0, 1) });
+            }
+        }
+        for (file_path, &(errs, warns)) in &self.diag_files {
+            let mut cur = file_path.parent();
+            while let Some(dir) = cur {
+                if let Some(de) = self.diag_dirs.get_mut(dir) {
+                    de.0 += errs;
+                    de.1 += warns;
+                } else {
+                    self.diag_dirs.insert(dir.to_path_buf(), (errs, warns));
+                }
+                if dir == workspace_root {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+
+    pub fn git_for_file(&self, path: &Path) -> Option<sabicode_git::GitFileStatus> {
+        self.git_file_status.get(path).copied()
+    }
+
+    pub fn git_for_dir(&self, path: &Path) -> Option<sabicode_git::GitFileStatus> {
+        self.git_dir_status.get(path).copied()
+    }
+
+    pub fn diags_for_file(&self, path: &Path) -> (usize, usize) {
+        self.diag_files.get(path).copied().unwrap_or((0, 0))
+    }
+
+    pub fn diags_for_dir(&self, path: &Path) -> (usize, usize) {
+        self.diag_dirs.get(path).copied().unwrap_or((0, 0))
+    }
+}
+
 #[derive(Default)]
 pub struct ExplorerState {
     /// The selected (and, with the focus in the tree, focused) file or folder.
@@ -52,6 +181,8 @@ pub struct ExplorerState {
     pub drag_over: Option<PathBuf>,
     /// True once the pointer moved after mouse-down, distinguishing drag from click.
     pub drag_moved: bool,
+    /// Cached Git and Problems badges for files and ancestor directories.
+    pub decorations: ExplorerDecorationsCache,
     pub scroll: UniformListScrollHandle,
 }
 
@@ -707,47 +838,13 @@ impl SabiWorkbench {
         let warn_fg = self.c("list.warningForeground", 0xCCA700);
         let selection_bg = if focused { tc(0x04395E) } else { tc(0x37373D) };
 
-        // Precompute per-path Git status & LSP diagnostics (with ancestor folder propagation).
-        let mut git_file_status: std::collections::HashMap<PathBuf, sabicode_git::GitFileStatus> =
-            std::collections::HashMap::new();
-        let mut git_dir_status: std::collections::HashMap<PathBuf, sabicode_git::GitFileStatus> =
-            std::collections::HashMap::new();
-        for item in self
-            .git_state
-            .staged_changes
-            .iter()
-            .chain(self.git_state.working_tree_changes.iter())
-        {
-            git_file_status.insert(item.path.clone(), item.status);
-            let mut cur = item.path.parent();
-            while let Some(dir) = cur {
-                git_dir_status.entry(dir.to_path_buf()).or_insert(item.status);
-                if dir == self.workspace_root {
-                    break;
-                }
-                cur = dir.parent();
-            }
-        }
-        let mut diag_counts: std::collections::HashMap<PathBuf, (usize, usize)> = std::collections::HashMap::new();
-        let mut diag_dirs: std::collections::HashMap<PathBuf, (usize, usize)> = std::collections::HashMap::new();
-        for d in &self.lsp_engine.diagnostics {
-            let is_err = d.severity == sabicode_lsp::DiagnosticSeverity::Error;
-            let is_warn = d.severity == sabicode_lsp::DiagnosticSeverity::Warning;
-            if !is_err && !is_warn {
-                continue;
-            }
-            let e = diag_counts.entry(d.file_path.clone()).or_insert((0, 0));
-            if is_err { e.0 += 1; } else { e.1 += 1; }
-            let mut cur = d.file_path.parent();
-            while let Some(dir) = cur {
-                let de = diag_dirs.entry(dir.to_path_buf()).or_insert((0, 0));
-                if is_err { de.0 += 1; } else { de.1 += 1; }
-                if dir == self.workspace_root {
-                    break;
-                }
-                cur = dir.parent();
-            }
-        }
+        // Sync cached per-path Git status & LSP diagnostics (no-op unless invalidated).
+        self.explorer
+            .decorations
+            .sync_git(&self.git_state, &self.workspace_root);
+        self.explorer
+            .decorations
+            .sync_diagnostics(&self.lsp_engine.diagnostics, &self.workspace_root);
 
         rows[range.start.min(rows.len())..range.end.min(rows.len())]
             .iter()
@@ -780,12 +877,20 @@ impl SabiWorkbench {
                         let seti = self.seti_icons.icon_for_file(&tree_row.name, None);
                         seti_glyph(seti.glyph, seti.color, 18.0)
                     };
-                    let file_git = if is_dir { None } else { git_file_status.get(&path).copied() };
-                    let dir_git = if is_dir { git_dir_status.get(&path).copied() } else { None };
-                    let (errs, warns) = if is_dir {
-                        diag_dirs.get(&path).copied().unwrap_or((0, 0))
+                    let file_git = if is_dir {
+                        None
                     } else {
-                        diag_counts.get(&path).copied().unwrap_or((0, 0))
+                        self.explorer.decorations.git_for_file(&path)
+                    };
+                    let dir_git = if is_dir {
+                        self.explorer.decorations.git_for_dir(&path)
+                    } else {
+                        None
+                    };
+                    let (errs, warns) = if is_dir {
+                        self.explorer.decorations.diags_for_dir(&path)
+                    } else {
+                        self.explorer.decorations.diags_for_file(&path)
                     };
                     let label_color = if is_cut {
                         tc(0x6E6E6E)
@@ -1112,5 +1217,81 @@ mod tests {
         assert!(!is_valid_move_target(&sub, &dir));
         assert!(is_valid_move_target(&dir.join("main.rs"), &sub));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_decorations_cache_propagates_and_reuses_until_invalidated() {
+        let root = PathBuf::from("/workspace");
+        let src_dir = root.join("src");
+        let nested_dir = src_dir.join("nested");
+        let file_a = nested_dir.join("a.rs");
+        let file_b = src_dir.join("b.rs");
+
+        let mut git = sabicode_git::GitRepositoryState::default();
+        git.working_tree_changes.push(sabicode_git::GitResourceItem {
+            path: file_a.clone(),
+            relative_path: "src/nested/a.rs".into(),
+            file_name: "a.rs".into(),
+            dir_display: "src/nested".into(),
+            status: sabicode_git::GitFileStatus::Modified,
+            is_staged: false,
+        });
+        let diags = vec![
+            sabicode_lsp::DiagnosticMarker {
+                file_path: file_a.clone(),
+                relative_path: "src/nested/a.rs".into(),
+                file_name: "a.rs".into(),
+                line: 1,
+                column: 1,
+                end_line: 1,
+                end_column: 5,
+                severity: sabicode_lsp::DiagnosticSeverity::Error,
+                message: "err".into(),
+                source: "rustc".into(),
+                code: None,
+            },
+            sabicode_lsp::DiagnosticMarker {
+                file_path: file_b.clone(),
+                relative_path: "src/b.rs".into(),
+                file_name: "b.rs".into(),
+                line: 2,
+                column: 1,
+                end_line: 2,
+                end_column: 5,
+                severity: sabicode_lsp::DiagnosticSeverity::Warning,
+                message: "warn".into(),
+                source: "rustc".into(),
+                code: None,
+            },
+        ];
+
+        let mut cache = ExplorerDecorationsCache::default();
+        cache.sync_git(&git, &root);
+        cache.sync_diagnostics(&diags, &root);
+        assert_eq!(cache.git_rebuilds, 1);
+        assert_eq!(cache.diag_rebuilds, 1);
+
+        assert_eq!(cache.git_for_file(&file_a), Some(sabicode_git::GitFileStatus::Modified));
+        assert_eq!(cache.git_for_dir(&nested_dir), Some(sabicode_git::GitFileStatus::Modified));
+        assert_eq!(cache.git_for_dir(&src_dir), Some(sabicode_git::GitFileStatus::Modified));
+        assert_eq!(cache.diags_for_file(&file_a), (1, 0));
+        assert_eq!(cache.diags_for_dir(&nested_dir), (1, 0));
+        assert_eq!(cache.diags_for_dir(&src_dir), (1, 1));
+
+        // Repeated frames without invalidation must not rebuild either map.
+        for _ in 0..10 {
+            cache.sync_git(&git, &root);
+            cache.sync_diagnostics(&diags, &root);
+        }
+        assert_eq!(cache.git_rebuilds, 1);
+        assert_eq!(cache.diag_rebuilds, 1);
+
+        // Invalidating only diagnostics rebuilds diagnostics without touching the Git cache.
+        cache.invalidate_diagnostics();
+        cache.sync_git(&git, &root);
+        cache.sync_diagnostics(&[], &root);
+        assert_eq!(cache.git_rebuilds, 1);
+        assert_eq!(cache.diag_rebuilds, 2);
+        assert_eq!(cache.diags_for_dir(&src_dir), (0, 0));
     }
 }

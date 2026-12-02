@@ -130,7 +130,11 @@ impl SabiWorkbench {
             "workbench.action.files.revert" => self.files_revert(),
             "workbench.action.files.save" => self.files_save_active(cx),
             "workbench.action.files.saveAs" => {
-                if let Some(id) = self.active_tab().map(|t| t.id) {
+                if let Some(id) = self
+                    .active_tab()
+                    .filter(|t| !t.diff.as_ref().is_some_and(|d| d.modified_readonly))
+                    .map(|t| t.id)
+                {
                     self.files_save_as(id, cx, None);
                 }
             }
@@ -277,7 +281,10 @@ impl SabiWorkbench {
     /// Revert File: drops the unsaved changes and loads the file from disk again across all split panes.
     pub(crate) fn files_revert(&mut self) {
         let registry = std::sync::Arc::clone(&self.syntax_registry);
-        let Some((path, position)) = self.active_tab().filter(|t| t.webview.is_none()).and_then(|t| {
+        let Some((path, position)) = self
+            .active_tab()
+            .filter(|t| t.webview.is_none() && !t.diff.as_ref().is_some_and(|d| d.modified_readonly))
+            .and_then(|t| {
             let p = t.file_path.clone()?;
             let pos = t.buffer.char_to_position(t.primary_cursor().head.min(t.buffer.len_chars()));
             Some((p, pos))

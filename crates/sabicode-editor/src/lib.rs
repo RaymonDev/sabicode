@@ -9,9 +9,11 @@ use sabicode_fs::{TextEncoding, read_text_file, write_text_file_atomic};
 use sabicode_git::{GutterDiffKind, compute_gutter_diff_markers};
 use sabicode_syntax::textmate::{CompiledGrammar, GrammarRegistry, LineState};
 use sabicode_syntax::{
-    HighlightSpan, LanguageInfo, SyntaxRegistry, compute_fold_regions, highlight_line, spans_from_tokens,
+    HighlightSpan, LanguageInfo, StandardTokenType, SyntaxRegistry, compute_fold_regions, highlight_line,
+    spans_from_tokens, standard_token_type_from_scope, token_types_from_tokens,
 };
 use sabicode_theme::{ResolvedTokenStyle, Rgba, VsCodeTheme};
+mod bracket_pairs_tree;
 mod brackets;
 mod commands;
 pub mod diff;
@@ -30,11 +32,11 @@ pub use snippet::{ParsedSnippet, SnippetGroup, parse_snippet};
 pub use wrap::{LineBreaks, WrapConfig, WrappingIndent, compute_line_breaks};
 
 use std::cell::{Cell, RefCell};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
@@ -455,9 +457,20 @@ struct DocumentViewCache {
     diff_markers: HashMap<usize, GutterDiffKind>,
 }
 
+#[derive(Clone)]
+struct TokenChangeEntry {
+    revision: u64,
+    buffer_version: u64,
+    lines: Range<usize>,
+}
+
+/// `StandardTokenType` runs of one line, as byte ranges.
+type TokenTypeRuns = Vec<(Range<usize>, StandardTokenType)>;
+
 /// Incremental TextMate tokenization state for one document (like VS Code's `TextMateTokenizationSupport`
-/// + `TokenizationStateStore`): the tokenizer state at the start of every line reached so far, and the
-/// colored spans of every tokenized line. Edits invalidate from the first changed line downwards only.
+/// and `TokenizationStateStore`): the tokenizer state at the start of every line reached so far, the
+/// colored spans, and the `StandardTokenType` runs of every tokenized line. Edits invalidate from the
+/// first changed line downwards only.
 #[derive(Clone)]
 struct TokenizationCache {
     grammar: Arc<CompiledGrammar>,
@@ -467,7 +480,150 @@ struct TokenizationCache {
     states: Vec<LineState>,
     /// `spans[i]` = colored spans of line `i`, once tokenized.
     spans: Vec<Option<Vec<HighlightSpan>>>,
+    /// `token_types[i]` = TextMate `StandardTokenType` byte-range runs for line `i` (before theme merging).
+    token_types: Vec<Option<TokenTypeRuns>>,
+    /// Monotonic revision bumped whenever a tokenized line gets different `token_types`.
+    tokens_revision: u64,
+    /// Recent line ranges whose `token_types` changed (for incremental `BracketPairsTree` reparsing).
+    token_changes: VecDeque<TokenChangeEntry>,
     style_cache: HashMap<Vec<Arc<str>>, ResolvedTokenStyle>,
+    /// Line count of the text at `buffer_version`.
+    line_count: usize,
+    /// Tokenized lines below the last edit, kept until the tokenizer reaches them again.
+    stale: Option<StaleTail>,
+}
+
+/// Lines below an edit with the states and tokens they had before it (VS Code's `TokenizationStateStore`
+/// keeps them as well): when re-tokenizing reaches line `start + k` with the start state `states[k]`, the
+/// rest of the tail is valid again and is taken over in one step, so an edit costs a line, not the rest
+/// of the file.
+#[derive(Clone)]
+struct StaleTail {
+    /// First line of the tail in the current text.
+    start: usize,
+    /// Start state of every tail line, plus the end state of the last one.
+    states: Vec<LineState>,
+    spans: Vec<Option<Vec<HighlightSpan>>>,
+    token_types: Vec<Option<TokenTypeRuns>>,
+}
+
+/// Number of lines at the end of the document that `edits` (applied in order to a text of `old_total` lines)
+/// left untouched, or `None` when the edits do not add up to `new_total` lines.
+fn unchanged_suffix_lines(old_total: usize, new_total: usize, edits: &[sabicode_buffer::LineColEdit]) -> Option<usize> {
+    let mut lines = old_total;
+    let mut suffix = old_total;
+    for e in edits {
+        if e.end_line >= lines || e.start_line > e.end_line {
+            return None;
+        }
+        suffix = suffix.min(lines - 1 - e.end_line);
+        lines = lines - (e.end_line - e.start_line) + e.new_lines;
+    }
+    (lines == new_total).then_some(suffix)
+}
+
+impl TokenizationCache {
+    const TOKEN_CHANGE_LOG_CAPACITY: usize = 512;
+
+    /// Moves the tokenized lines from `old_start` on out of the cache as the stale tail that starts at
+    /// `new_start` in the edited text. When the tokenizer had not reached `old_start`, the previous tail is
+    /// shifted instead.
+    fn take_tail(&mut self, old_start: usize, new_start: usize) -> Option<StaleTail> {
+        let previous = self.stale.take();
+        let frontier = self.states.len() - 1;
+        if old_start < frontier {
+            let states = self.states.split_off(old_start);
+            let mut spans = self.spans.split_off(old_start.min(self.spans.len()));
+            let mut token_types = self.token_types.split_off(old_start.min(self.token_types.len()));
+            let n = states.len() - 1;
+            spans.resize(n, None);
+            token_types.resize(n, None);
+            return Some(StaleTail { start: new_start, states, spans, token_types });
+        }
+        let mut tail = previous?;
+        let skip = old_start.checked_sub(tail.start)?;
+        if skip >= tail.spans.len() {
+            return None;
+        }
+        tail.states.drain(..skip);
+        tail.spans.drain(..skip);
+        tail.token_types.drain(..skip);
+        tail.start = new_start;
+        Some(tail)
+    }
+
+    /// Called once line `next_line - 1` has been tokenized and `states[next_line]` is known: takes the stale
+    /// tail over when that state is the one it was tokenized with.
+    fn try_converge(&mut self, next_line: usize) {
+        let Some(tail) = self.stale.as_ref() else {
+            return;
+        };
+        if next_line < tail.start {
+            return;
+        }
+        let k = next_line - tail.start;
+        if k >= tail.spans.len() {
+            self.stale = None;
+            return;
+        }
+        if tail.states[k] != self.states[next_line] {
+            return;
+        }
+        let tail = self.stale.take().expect("checked above");
+        self.states.truncate(next_line + 1);
+        self.states.extend(tail.states.into_iter().skip(k + 1));
+        self.spans.resize(next_line, None);
+        self.spans.extend(tail.spans.into_iter().skip(k));
+        self.token_types.resize(next_line, None);
+        self.token_types.extend(tail.token_types.into_iter().skip(k));
+    }
+
+    fn record_token_change(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        self.tokens_revision += 1;
+        if let Some(back) = self.token_changes.back_mut()
+            && back.buffer_version == self.buffer_version
+            && back.lines.start <= range.end
+            && range.start <= back.lines.end
+            && back.lines.end.saturating_sub(back.lines.start) < 256
+        {
+            back.revision = self.tokens_revision;
+            back.lines.start = back.lines.start.min(range.start);
+            back.lines.end = back.lines.end.max(range.end);
+            return;
+        }
+        self.token_changes.push_back(TokenChangeEntry {
+            revision: self.tokens_revision,
+            buffer_version: self.buffer_version,
+            lines: range,
+        });
+        if self.token_changes.len() > Self::TOKEN_CHANGE_LOG_CAPACITY {
+            self.token_changes.pop_front();
+        }
+    }
+
+    /// Returns all line ranges whose TextMate `token_types` changed since `since_rev` if every recorded
+    /// change occurred at `expected_buffer_version` and `since_rev` is still in the retained log.
+    /// Returns `Some(Vec::new())` when nothing changed, or `None` when a full reparse is required.
+    fn token_changes_since(&self, since_rev: u64, expected_buffer_version: u64) -> Option<Vec<Range<usize>>> {
+        if since_rev >= self.tokens_revision {
+            return Some(Vec::new());
+        }
+        let oldest = self.token_changes.front()?;
+        if oldest.revision > since_rev + 1 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for entry in self.token_changes.iter().filter(|e| e.revision > since_rev) {
+            if entry.buffer_version != expected_buffer_version {
+                return None;
+            }
+            out.push(entry.lines.clone());
+        }
+        Some(out)
+    }
 }
 
 /// Time spent per frame catching up on tokenization; the rest is done on following frames.
@@ -779,7 +935,7 @@ impl EditorTab {
     }
 
     /// Creates a new editor view (with a fresh `id` and independent cursors/scroll/find caches)
-    /// sharing the exact same underlying `TextBuffer` (used for Split Editor and Diff Editor).
+    /// sharing the exact same underlying `TextBuffer` (plain text editor view without diff state).
     pub fn share_view(&self) -> Self {
         let mut tab = Self::with_buffer(
             self.title.clone(),
@@ -805,6 +961,15 @@ impl EditorTab {
         tab.scroll_top_row = self.scroll_top_row;
         tab.disk_stamp = self.disk_stamp;
         tab.disk_conflict = self.disk_conflict;
+        tab
+    }
+
+    /// Creates a split-pane view of this tab (`Split Editor`), preserving any attached 2-way Diff
+    /// state (both read-only staged diffs and live editable working-tree diffs) while sharing the
+    /// underlying `TextBuffer` and keeping independent scroll/inline/cursor state.
+    pub fn share_split_view(&self) -> Self {
+        let mut tab = self.share_view();
+        tab.diff = self.diff.as_ref().map(DiffViewState::clone_view);
         tab
     }
 
@@ -1135,21 +1300,36 @@ impl EditorTab {
         if line_idx >= rope.len_lines() {
             return Vec::new();
         }
-        let mask_of = |spans: &[HighlightSpan]| {
-            let mut mask = Vec::new();
-            for sp in spans {
-                let non_code = sp.scope.contains("string") || sp.scope.contains("comment") || sp.scope.contains("regexp");
-                mask.extend(std::iter::repeat_n(non_code, sp.text.chars().count()));
-            }
-            mask
-        };
-        if let Some(cache) = self.token_cache.borrow().as_ref()
-            && let Some(Some(cached)) = cache.spans.get(line_idx)
-        {
-            return mask_of(cached);
-        }
         let raw = line_without_eol(&rope, line_idx);
-        mask_of(&highlight_line(&raw, &self.language.id, Self::fallback_theme()))
+        if let Some(cache) = self.token_cache.borrow().as_ref()
+            && let Some(Some(runs)) = cache.token_types.get(line_idx)
+        {
+            let mut mask = Vec::with_capacity(raw.len());
+            let mut byte_pos = 0usize;
+            for (r, ty) in runs {
+                let s = r.start.min(raw.len());
+                let e = r.end.min(raw.len());
+                if s >= e || !raw.is_char_boundary(s) || !raw.is_char_boundary(e) {
+                    continue;
+                }
+                if s > byte_pos && raw.is_char_boundary(byte_pos) {
+                    mask.extend(std::iter::repeat_n(false, raw[byte_pos..s].chars().count()));
+                }
+                let non_code = *ty != StandardTokenType::Other;
+                mask.extend(std::iter::repeat_n(non_code, raw[s..e].chars().count()));
+                byte_pos = e;
+            }
+            if byte_pos < raw.len() && raw.is_char_boundary(byte_pos) {
+                mask.extend(std::iter::repeat_n(false, raw[byte_pos..].chars().count()));
+            }
+            return mask;
+        }
+        let mut mask = Vec::new();
+        for sp in highlight_line(&raw, &self.language.id, Self::fallback_theme()) {
+            let non_code = standard_token_type_from_scope(&sp.scope) != StandardTokenType::Other;
+            mask.extend(std::iter::repeat_n(non_code, sp.text.chars().count()));
+        }
+        mask
     }
 
     /// Converts an LSP position (`line`, UTF-16 column) to a char index.
@@ -2210,42 +2390,106 @@ impl EditorTab {
                 theme_name: theme.name.clone(),
                 states: vec![initial],
                 spans: Vec::new(),
+                token_types: Vec::new(),
+                tokens_revision: 0,
+                token_changes: VecDeque::new(),
                 style_cache: HashMap::new(),
+                line_count: self.buffer.rope().len_lines(),
+                stale: None,
             });
         }
         let cache = slot.as_mut().expect("just initialised");
+        let cur_version = self.buffer.version();
         if let Some(first) = self.buffer.first_changed_line_since(cache.buffer_version) {
-            // The start state of `first` is still valid; everything from that line on is stale.
+            // The start state of `first` is still valid; the lines below the edit become a stale tail that is
+            // taken over again once re-tokenizing reaches it with the same state (`try_converge`).
+            // Dropping tokens is not recorded as a token change: the bracket pair tree keeps what it parsed
+            // (VS Code keeps stale tokens too), the text edits reparse the edited lines, and each line
+            // records a change when it is tokenized again with different types.
+            let new_total = self.buffer.rope().len_lines();
+            let stale = self
+                .buffer
+                .edits_since(cache.buffer_version)
+                .and_then(|edits| unchanged_suffix_lines(cache.line_count, new_total, &edits))
+                .filter(|&suffix| suffix > 0 && new_total - suffix > first)
+                .and_then(|suffix| cache.take_tail(cache.line_count - suffix, new_total - suffix));
             cache.states.truncate(first + 1);
             cache.spans.truncate(first);
+            cache.token_types.truncate(first);
+            cache.stale = stale;
+            cache.line_count = new_total;
+            cache.buffer_version = cur_version;
+        } else {
+            cache.buffer_version = cur_version;
         }
-        cache.buffer_version = self.buffer.version();
         if cache.theme_name != theme.name {
             cache.theme_name = theme.name.clone();
             cache.spans.clear();
             cache.style_cache.clear();
+            cache.stale = None;
         }
         true
     }
 
-    /// Tokenizes `line` (whose start state must be known), storing its spans and the next line's state.
+    /// Tokenizes `line` (whose start state must be known), storing its spans, `StandardTokenType` runs,
+    /// and the next line's state.
     fn tokenize_cached_line(&self, cache: &mut TokenizationCache, line: usize, theme: &VsCodeTheme) {
         let rope = self.buffer.rope();
         let text = line_without_eol(&rope, line);
         let (tokens, next) = cache.grammar.tokenize_line(&text, &cache.states[line], line == 0);
         let spans = spans_from_tokens(&text, &tokens, theme, &mut cache.style_cache);
+        let types = token_types_from_tokens(text.len(), &tokens);
         if cache.spans.len() <= line {
             cache.spans.resize(line + 1, None);
         }
         cache.spans[line] = Some(spans);
+        if cache.token_types.len() <= line {
+            cache.token_types.resize(line + 1, None);
+        }
+        let types_changed = cache.token_types[line].as_ref() != Some(&types);
+        cache.token_types[line] = Some(types);
+        if types_changed {
+            cache.record_token_change(line..line + 1);
+        }
         if cache.states.len() == line + 1 {
             cache.states.push(next);
+            cache.try_converge(line + 1);
         } else if cache.states[line + 1] != next {
             // The end state changed (e.g. a `/*` was typed): every following line must be re-tokenized.
+            // As above, the following lines record their own changes when they are tokenized again.
             cache.states.truncate(line + 1);
             cache.states.push(next);
             cache.spans.truncate(line + 1);
+            cache.token_types.truncate(line + 1);
         }
+    }
+
+    /// Advances TextMate tokenization up to `target_line` (inclusive) until `deadline`.
+    /// Returns `true` if `target_line` was reached, `false` if the time budget expired first.
+    pub(crate) fn advance_tokenization_to(&self, target_line: usize, theme: &VsCodeTheme, deadline: Instant) -> bool {
+        let total = self.buffer.rope().len_lines();
+        if total == 0 {
+            return true;
+        }
+        let target = target_line.min(total - 1);
+        let mut slot = self.token_cache.borrow_mut();
+        let Some(cache) = slot.as_mut() else {
+            return true;
+        };
+        while cache.states.len() <= target {
+            if Instant::now() > deadline {
+                return false;
+            }
+            let next_line = cache.states.len() - 1;
+            self.tokenize_cached_line(cache, next_line, theme);
+        }
+        if !matches!(cache.spans.get(target), Some(Some(_))) || !matches!(cache.token_types.get(target), Some(Some(_))) {
+            if Instant::now() > deadline {
+                return false;
+            }
+            self.tokenize_cached_line(cache, target, theme);
+        }
+        true
     }
 
     /// TextMate spans for `line`, advancing the tokenizer until `deadline`.
@@ -2313,6 +2557,31 @@ impl EditorTab {
         let mut skip_rows = self.scroll_top_row;
         let mut wrap_inlays = self.wrap_inlays.borrow_mut();
         wrap_inlays.clear();
+
+        // Pre-tokenize the viewport (and spend a small background slice below it when bracket pair
+        // colorization is active) BEFORE the render loop so `BracketPairsTree` syncs at most once per frame.
+        if has_textmate && total_lines > 0 {
+            let mut probe = line_idx;
+            let mut vis_count = 0usize;
+            let mut last_visible = line_idx;
+            while probe < total_lines && vis_count < self.visible_line_count {
+                last_visible = probe;
+                vis_count += 1;
+                let fold_end = cache.folds.get(&probe).copied();
+                if self.folded_start_lines.contains(&probe)
+                    && let Some(end) = fold_end
+                {
+                    probe = end + 1;
+                } else {
+                    probe += 1;
+                }
+            }
+            // Only up to the last visible line: the nesting of a visible bracket depends on the lines above it,
+            // which are tokenized first, so tokenizing the rest of the document would only cost frames.
+            if !self.advance_tokenization_to(last_visible, theme, deadline) {
+                pending = true;
+            }
+        }
 
         while line_idx < total_lines && out.len() < self.visible_line_count {
             let fold_end = cache.folds.get(&line_idx).copied();
@@ -2456,7 +2725,7 @@ impl EditorTab {
                 .map(|f| (to_chars(&f.start, &f.end), f.color, f.italic, f.bold))
                 .filter(|(r, ..)| r.end > r.start)
                 .collect();
-            foregrounds.extend(self.bracket_color_overrides(line_idx, theme));
+            foregrounds.extend(self.bracket_color_overrides_with_deadline(line_idx, theme, false));
             let mut bracket_matches = Vec::new();
             if let Some((b1, b2)) = bracket_pair {
                 for b in [b1, b2] {
@@ -2598,6 +2867,48 @@ mod tests {
     pub(super) fn rust_tab(text: &str) -> EditorTab {
         let reg = SyntaxRegistry::new();
         EditorTab::new_untitled("lib.rs", text, reg.detect_language("lib.rs"))
+    }
+
+    #[test]
+    fn tokenization_converges_after_an_edit_and_matches_a_fresh_run() {
+        let mut reg = SyntaxRegistry::new();
+        reg.scan_vscode_extensions_dir(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../reference/vscode/extensions"));
+        let theme = VsCodeTheme::dark_modern_default();
+        let src: String = (0..400).map(|i| format!("fn f{i}() {{ let s = \"x\"; }}\n")).collect();
+        let lang = reg.language_by_id("rust");
+        let mut tab = EditorTab::new_untitled("a.rs", &src, lang.clone());
+        tab.attach_syntax(&reg);
+        let far = Instant::now() + Duration::from_secs(30);
+        let spans_of = |t: &EditorTab| {
+            let last = t.buffer.rope().len_lines() - 1;
+            assert!(t.advance_tokenization_to(last, &theme, Instant::now() + Duration::from_secs(30)));
+            let c = t.token_cache.borrow();
+            let c = c.as_ref().unwrap();
+            (c.spans.iter().map(|s| s.as_ref().map(|v| v.iter().map(|x| (x.text.clone(), x.scope.clone())).collect::<Vec<_>>())).collect::<Vec<_>>(), c.token_types.clone())
+        };
+        tab.sync_token_cache(&theme);
+        assert!(tab.advance_tokenization_to(399, &theme, far));
+        // Typing on line 100: the tail is taken over right after the edited line.
+        let at = tab.buffer.rope().line_to_char(100);
+        tab.buffer.apply_edits(vec![TextEdit { range: at..at, new_text: "let x = 1;\n".into() }]);
+        tab.sync_token_cache(&theme);
+        assert!(tab.advance_tokenization_to(102, &theme, far));
+        assert!(tab.token_cache.borrow().as_ref().unwrap().states.len() > 400, "the stale tail was not reused");
+        let fresh = |t: &EditorTab| {
+            let mut f = EditorTab::new_untitled("a.rs", &t.buffer.text(), lang.clone());
+            f.attach_syntax(&reg);
+            f.sync_token_cache(&theme);
+            spans_of(&f)
+        };
+        assert!(spans_of(&tab) == fresh(&tab));
+        // Opening a block comment changes every following line; closing it converges again.
+        let at = tab.buffer.rope().line_to_char(50);
+        tab.buffer.apply_edits(vec![TextEdit { range: at..at, new_text: "/*".into() }]);
+        tab.sync_token_cache(&theme);
+        assert!(spans_of(&tab) == fresh(&tab));
+        tab.buffer.apply_edits(vec![TextEdit { range: at..at + 2, new_text: String::new() }]);
+        tab.sync_token_cache(&theme);
+        assert!(spans_of(&tab) == fresh(&tab));
     }
 
     #[test]
@@ -2879,6 +3190,36 @@ mod tests {
         // External delete -> DiskConflict::Deleted detected!
         let _ = std::fs::remove_file(&path);
         assert_eq!(left.check_disk_conflict(), Some(DiskConflict::Deleted));
+    }
+
+    #[test]
+    fn test_share_split_view_preserves_staged_and_working_tree_diffs() {
+        // 1. Staged (read-only) diff stays read-only when split.
+        let mut staged = rust_tab("fn staged() {}\n");
+        staged.title = "lib.rs (Index)".into();
+        staged.diff = Some(DiffViewState::new("HEAD", "Index (Staged)", "fn old() {}\n".into(), None, true));
+        let staged_split = staged.share_split_view();
+        assert_ne!(staged.id, staged_split.id);
+        assert!(staged.buffer.ptr_eq(&staged_split.buffer));
+        assert_eq!(staged_split.title, "lib.rs (Index)");
+        assert!(staged_split.diff.as_ref().is_some_and(|d| d.modified_readonly));
+
+        // 2. Working-tree diff stays a live 2-way diff when split, with shared buffer & independent scroll/inline state.
+        let mut wt = rust_tab("fn v1() {}\n");
+        wt.title = "lib.rs (Working Tree)".into();
+        wt.diff = Some(DiffViewState::new("HEAD / Index", "Working Tree", "fn base() {}\n".into(), Some("src/lib.rs".into()), false));
+        let mut wt_split = wt.share_split_view();
+        assert!(wt_split.diff.as_ref().is_some_and(|d| !d.modified_readonly));
+        wt_split.diff.as_mut().unwrap().inline_mode = true;
+        assert!(!wt.diff.as_ref().unwrap().inline_mode, "split diff has independent view mode");
+
+        // Editing the modified buffer in one split pane updates the diff model of both panes.
+        wt_split.cursors = vec![Cursor::new(11)];
+        wt_split.insert_text("fn v2() {}\n");
+        let m_left = wt.diff.as_ref().unwrap().model(&wt.buffer);
+        let m_right = wt_split.diff.as_ref().unwrap().model(&wt_split.buffer);
+        assert_eq!(m_left.mod_lines, m_right.mod_lines);
+        assert!(m_left.mod_lines.iter().any(|l| l == "fn v2() {}"));
     }
 }
 

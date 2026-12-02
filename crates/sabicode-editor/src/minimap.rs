@@ -60,9 +60,8 @@ pub fn minimap_layout(total: usize, visible: usize, scroll_top: usize, max_scrol
     let max_scroll = max_scroll.max(scroll_top).max(1) as f32;
     let slider_rows = visible as f32;
     if total <= rows {
-        // Everything fits: the slider moves over the lines themselves.
-        let max_slider_top = (total as f32 - 1.0).min(rows as f32 - slider_rows).max(0.0);
-        return MinimapLayout { first_line: 0, slider_top: scroll_top as f32, slider_rows, ratio: max_slider_top / max_scroll };
+        // Everything fits: the slider moves 1:1 over the lines themselves (`slider_top == scroll_top`).
+        return MinimapLayout { first_line: 0, slider_top: scroll_top as f32, slider_rows, ratio: 1.0 };
     }
     // The slider goes from the top to the bottom of the minimap while the editor scrolls from the first
     // to the last line, and the minimap scrolls under it to keep the viewport's lines inside it.
@@ -278,9 +277,9 @@ mod tests {
     #[test]
     fn short_documents_fit_and_the_slider_follows_the_scroll() {
         let l = minimap_layout(100, 30, 0, 95, 300);
-        assert_eq!((l.first_line, l.slider_top, l.slider_rows), (0, 0.0, 30.0));
+        assert_eq!((l.first_line, l.slider_top, l.slider_rows, l.ratio), (0, 0.0, 30.0, 1.0));
         let l = minimap_layout(100, 30, 40, 95, 300);
-        assert_eq!((l.first_line, l.slider_top), (0, 40.0));
+        assert_eq!((l.first_line, l.slider_top, l.ratio), (0, 40.0, 1.0));
     }
 
     #[test]

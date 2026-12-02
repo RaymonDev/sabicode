@@ -1324,6 +1324,8 @@ impl SabiWorkbench {
                 // Language-server diagnostics are owned by the LSP client, not the heuristic scan.
                 if wb.lsp_engine.diagnostics.is_empty() {
                     wb.lsp_engine.diagnostics = diagnostics;
+                } else {
+                    wb.explorer.decorations.invalidate_diagnostics();
                 }
                 if wb.git_generation == git_generation {
                     wb.apply_git_state(git);
@@ -1367,6 +1369,7 @@ impl SabiWorkbench {
         git.staged_expanded = self.git_state.staged_expanded || !self.git_state.is_git_repo;
         git.changes_expanded = self.git_state.changes_expanded || !self.git_state.is_git_repo;
         self.git_state = git;
+        self.explorer.decorations.invalidate_git();
     }
 
     /// Surfaces git command failures in the status bar instead of silently dropping them.
@@ -1886,22 +1889,14 @@ impl SabiWorkbench {
     }
 
     pub fn split_editor_right(&mut self) {
-        // A webview lives in one place: its tab is not duplicated. Neither is a read-only diff (its buffer
-        // holds the index, not the file). A live diff splits into a plain editor of its file.
-        // Share the underlying TextBuffer with a fresh view id so both panes edit the exact same model.
+        // A webview lives in one place: its tab is not duplicated.
+        // Plain editors AND 2-way Diff editors (both staged read-only diffs and live working-tree diffs)
+        // share their underlying TextBuffer with a fresh view id and independent scroll/cursor/diff state.
         let source = self
-            .tabs
-            .get(self.active_tab_idx)
-            .filter(|t| t.webview.is_none() && !t.diff.as_ref().is_some_and(|d| d.modified_readonly));
-        if let Some(tab) = source.map(|t| {
-            let mut view = t.share_view();
-            if t.diff.is_some()
-                && let Some(name) = t.file_path.as_deref().and_then(Path::file_name)
-            {
-                view.title = name.to_string_lossy().into_owned();
-            }
-            view
-        }) {
+            .active_tab()
+            .filter(|t| t.webview.is_none())
+            .map(EditorTab::share_split_view);
+        if let Some(tab) = source {
             if !self.split_editor_active {
                 self.split_editor_active = true;
                 self.split_tabs = vec![tab];
@@ -5013,6 +5008,7 @@ impl SabiWorkbench {
             // Right Editor Group Actions (Split Editor Right + More Actions)
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -5157,6 +5153,12 @@ impl SabiWorkbench {
         let stop_line = self.dbg.stopped_at.as_ref().filter(|(p, _)| Some(p) == cur_path.as_ref()).map(|(_, l)| *l);
 
         // Suggest widget anchor (`SuggestWidget` is placed below the word start, above it if it would not fit).
+        let sticky_lines = if self.config.get_bool("editor.stickyScroll.enabled").unwrap_or(true) {
+            cur_tab.sticky_scroll_lines(&self.theme, 5, None)
+        } else {
+            Vec::new()
+        };
+        let sticky_h = sticky_lines.len() as f32 * lh;
         let suggest_pos = {
             let head = cur_tab.primary_cursor().head;
             let word_len = cur_tab.prefix_at_primary_cursor().0.chars().count();
@@ -5174,6 +5176,7 @@ impl SabiWorkbench {
             let row = (row_idx + lens_above) as f32;
             let top_of_code = vscode_layout::EDITOR_TAB_HEIGHT_PX
                 + find_bar_height
+                + sticky_h
                 + 2.0;
             let line_top = top_of_code + row * lh;
             let rows = self.suggest_items.len().min(12) as f32;
@@ -5190,12 +5193,6 @@ impl SabiWorkbench {
             let left = (gutter + col * cw - 30.0 - cur_tab.scroll_left.get()).max(4.0);
             (top, left, line_top)
         };
-
-        let sticky_lines = if self.config.get_bool("editor.stickyScroll.enabled").unwrap_or(true) {
-            cur_tab.sticky_scroll_lines(&self.theme, 5, None)
-        } else {
-            Vec::new()
-        };
         let sticky_bg = self.c("editorStickyScroll.background", 0x1F1F1F);
         let sticky_hover = self.c("editorStickyScrollHover.background", 0x2A2D2E);
         let sticky_border = self.c("editorStickyScroll.border", 0x2B2B2B);
@@ -5203,6 +5200,8 @@ impl SabiWorkbench {
 
         div()
             .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .h_full()
             .relative()
             .flex()
@@ -5226,6 +5225,8 @@ impl SabiWorkbench {
                 div()
                     .h(px(find_bar_height))
                     .w_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .bg(ed_bg)
                     .px(px(16.0))
                     .flex()
@@ -5235,11 +5236,22 @@ impl SabiWorkbench {
                     .text_size(px(12.0))
                     .text_color(tc(0x9D9D9D))
                     .child(
-                        div().h(px(find_bar_height)).flex().flex_row().items_center().gap(px(4.0)).children(
+                        div()
+                            .h(px(find_bar_height))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(
                             breadcrumb_segments.iter().enumerate().map(|(i, seg)| {
                                 let is_last = i + 1 == breadcrumb_segments.len();
                                 let f_icon = active_file_icon.clone();
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -5378,74 +5390,14 @@ impl SabiWorkbench {
                             }),
                     )
             }))
-                // Sticky Scroll pinned scope headers (`editor.stickyScroll.enabled`)
-            .children((!sticky_lines.is_empty()).then(|| {
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(sticky_bg)
-                    .border_b_1()
-                    .border_color(sticky_border)
-                    .font_family(MONO_FONT)
-                    .text_size(px(m.font_size))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .children(sticky_lines.into_iter().map(|sl| {
-                        let target_line = sl.line_index;
-                        div()
-                            .h(px(lh))
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .hover(move |s| s.bg(sticky_hover).cursor_pointer())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.focused_group = group_idx;
-                                    this.input_focus = InputFocus::Editor;
-                                    if let Some(tab) = this.active_tab_mut() {
-                                        tab.reveal_line_column(target_line, 0);
-                                        tab.scroll_to_line(target_line);
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(gutter))
-                                    .flex_shrink_0()
-                                    .pr(px(16.0))
-                                    .flex()
-                                    .justify_end()
-                                    .text_color(sticky_gutter_fg)
-                                    .child(SharedString::from(sl.line_number.to_string())),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .children(sl.spans.into_iter().map(|sp| {
-                                        div()
-                                            .text_color(rgba(sp.color.to_u32()))
-                                            .when(sp.italic, |d| d.italic())
-                                            .when(sp.bold, |d| d.font_weight(gpui::FontWeight::BOLD))
-                                            .child(SharedString::from(sp.text))
-                                    })),
-                            )
-                    }))
-            }))
-            // Code Editor Surface ("Consolas" 14px, 19px line height) + Minimap
+            // Code Editor Surface ("Consolas" 14px, 19px line height) + Minimap + Vertical Scrollbar.
+            // Sticky Scroll lives inside the left code column so it never shifts the Minimap or
+            // scrollbar vertically as enclosing scopes appear/disappear while scrolling.
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
                     .w_full()
                     .flex()
                     .flex_row()
@@ -5486,7 +5438,7 @@ impl SabiWorkbench {
                         MouseButton::Left,
                         cx.listener(|this, _, _, _| this.hscroll_drag = None),
                     )
-                    // Zero-cost bounds probe so mouse hit-testing and word wrap match real GPUI layout.
+                    // Zero-cost bounds probe so mouse hit-testing, word wrap, and minimap height match real GPUI layout.
                     .child({
                         let slot = std::rc::Rc::clone(&self.editor_bounds[group_idx.min(1)]);
                         canvas(
@@ -5496,14 +5448,96 @@ impl SabiWorkbench {
                         .absolute()
                         .size_full()
                     })
+                    // Code column: `min_w(0)` + `overflow_hidden()` guarantees long code lines never expand
+                    // this flex item and shove the Minimap / vertical scrollbar off the right edge.
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
                             .h_full()
                             .flex()
                             .flex_col()
-                            .py(px(2.0))
-                            .children(visible_lines.iter().map(|vline| {
+                            .overflow_hidden()
+                            // Sticky Scroll pinned scope headers (`editor.stickyScroll.enabled`)
+                            .children((!sticky_lines.is_empty()).then(|| {
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_shrink_0()
+                                    .bg(sticky_bg)
+                                    .border_b_1()
+                                    .border_color(sticky_border)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(m.font_size))
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .children(sticky_lines.into_iter().map(|sl| {
+                                        let target_line = sl.line_index;
+                                        div()
+                                            .h(px(lh))
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .hover(move |s| s.bg(sticky_hover).cursor_pointer())
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.focused_group = group_idx;
+                                                    this.input_focus = InputFocus::Editor;
+                                                    if let Some(tab) = this.active_tab_mut() {
+                                                        tab.reveal_line_column(target_line, 0);
+                                                        tab.scroll_to_line(target_line);
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(gutter))
+                                                    .flex_shrink_0()
+                                                    .pr(px(16.0))
+                                                    .flex()
+                                                    .justify_end()
+                                                    .text_color(sticky_gutter_fg)
+                                                    .child(SharedString::from(sl.line_number.to_string())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .children(sl.spans.into_iter().map(|sp| {
+                                                        div()
+                                                            .text_color(rgba(sp.color.to_u32()))
+                                                            .when(sp.italic, |d| d.italic())
+                                                            .when(sp.bold, |d| d.font_weight(gpui::FontWeight::BOLD))
+                                                            .child(SharedString::from(sp.text))
+                                                    })),
+                                            )
+                                    }))
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .min_h(px(0.0))
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .py(px(2.0))
+                                    .children(visible_lines.iter().map(|vline| {
                                 let line_idx = vline.line_index;
                                 let wrap_row = vline.wrap_row;
                                 // The line number, the glyph margin, folding and code lens go with a line's first row.
@@ -5530,6 +5564,8 @@ impl SabiWorkbench {
                                 let row = div()
                                     .h(px(lh))
                                     .w_full()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
                                     .bg(row_bg)
                                     .flex()
                                     .flex_row()
@@ -5560,6 +5596,7 @@ impl SabiWorkbench {
                                     .child(
                                         div()
                                             .w(px(gutter))
+                                            .flex_shrink_0()
                                             .relative()
                                             .pr(px(6.0))
                                             // Glyph margin: breakpoint dot / current stack frame arrow; click toggles a breakpoint.
@@ -5734,6 +5771,8 @@ impl SabiWorkbench {
                                         .map(|l| {
                                             div()
                                                 .h(px(lh))
+                                                .w_full()
+                                                .min_w(px(0.0))
                                                 .pl(px(gutter))
                                                 .flex()
                                                 .items_center()
@@ -5744,8 +5783,17 @@ impl SabiWorkbench {
                                         })
                                         .collect::<Vec<_>>()
                                 });
-                                div().w_full().flex().flex_col().children(lens_row).child(row).children(ghost.into_iter().flatten())
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .children(lens_row)
+                                    .child(row)
+                                    .children(ghost.into_iter().flatten())
                             })),
+                            ),
                     )
                     // Minimap (`minimap.ts`, blocks mode), controlled by `editor.minimap.enabled`.
                     .children(self.minimap_enabled().then(|| self.render_minimap(group_idx, cur_tab, cx)))
@@ -5899,7 +5947,7 @@ impl SabiWorkbench {
                                 .take(row_idx + 1)
                                 .filter(|l| l.wrap_row == 0 && lens_lines.contains_key(&l.line_index))
                                 .count();
-                            let top_of_code = vscode_layout::EDITOR_TAB_HEIGHT_PX + find_bar_height + 2.0;
+                            let top_of_code = vscode_layout::EDITOR_TAB_HEIGHT_PX + find_bar_height + sticky_h + 2.0;
                             let line_top = top_of_code + (row_idx + lens_above) as f32 * lh;
                             let top = (line_top + lh).min((cur_tab.visible_line_count.saturating_sub(5)) as f32 * lh);
                             let left = (gutter + hc as f32 * cw - scroll_left).clamp(gutter, (gutter + text_width - 460.0).max(gutter));
@@ -8163,6 +8211,7 @@ impl Render for SabiWorkbench {
             .child(
                 div()
                     .flex_1()
+                    .min_h(px(0.0))
                     .w_full()
                     .flex()
                     .flex_row()

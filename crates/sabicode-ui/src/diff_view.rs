@@ -304,13 +304,16 @@ impl SabiWorkbench {
                 self.status_message = format!("Staged hunk in {rel}");
                 if let Some(p) = path {
                     let updated_index = git_show_index_file(&self.workspace_root, &p).unwrap_or_default();
-                    if let Some(tab) = self.active_tab_mut()
-                        && let Some(d) = tab.diff.as_mut()
-                    {
-                        d.original_text = updated_index;
-                        d.invalidate();
-                        let new_len = d.model(&tab.buffer).hunks.len();
-                        d.active_hunk = if new_len > 0 { hunk_idx.min(new_len - 1) } else { 0 };
+                    for tab in self.tabs.iter_mut().chain(self.split_tabs.iter_mut()) {
+                        if let Some(d) = tab.diff.as_mut()
+                            && !d.modified_readonly
+                            && d.repo_relative_path.as_deref() == Some(rel.as_str())
+                        {
+                            d.original_text = updated_index.clone();
+                            d.invalidate();
+                            let new_len = d.model(&tab.buffer).hunks.len();
+                            d.active_hunk = if new_len > 0 { hunk_idx.min(new_len - 1) } else { 0 };
+                        }
                     }
                 }
                 self.refresh_git_state();

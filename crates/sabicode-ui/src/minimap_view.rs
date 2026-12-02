@@ -39,7 +39,7 @@ pub struct VScrollDrag {
 
 impl SabiWorkbench {
     /// A theme color with its alpha, or `fallback` (`0xRRGGBBAA`).
-    fn theme_rgba(&self, keys: &[&str], fallback: u32) -> Rgba {
+    pub(crate) fn theme_rgba(&self, keys: &[&str], fallback: u32) -> Rgba {
         keys.iter()
             .find_map(|k| self.theme.colors.get(*k))
             .map(|c| rgba(c.to_u32()))
@@ -213,6 +213,15 @@ impl SabiWorkbench {
         let err_col = self.theme_rgba(&["editorOverviewRuler.errorForeground", "editorError.foreground"], 0xF14C4CCC);
         let warn_col = self.theme_rgba(&["editorOverviewRuler.warningForeground", "editorWarning.foreground"], 0xCCA700CC);
         let find_col = self.theme_rgba(&["editorOverviewRuler.findMatchForeground", "editor.findMatchHighlightBackground"], 0xD18616CC);
+        let merge_cur_col = self.theme_rgba(&["editorOverviewRuler.currentContentForeground", "merge.currentHeaderBackground"], 0x40C8AECC);
+        let merge_inc_col = self.theme_rgba(&["editorOverviewRuler.incomingContentForeground", "merge.incomingHeaderBackground"], 0x40A6FFCC);
+
+        for c in tab.merge_conflicts().iter() {
+            let y1 = (c.start_line as f32 / total as f32) * track_h;
+            let y2 = (c.splitter_line as f32 / total as f32) * track_h;
+            ticks.push((y1, 3.0, merge_cur_col));
+            ticks.push((y2, 3.0, merge_inc_col));
+        }
 
         if let Some(path) = tab.file_path.as_deref() {
             for diag in self.lsp_engine.diagnostics.iter().filter(|d| d.file_path == path) {

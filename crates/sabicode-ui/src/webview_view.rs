@@ -79,6 +79,12 @@ fn options_of(p: &Value) -> WebviewOptions {
 }
 
 impl SabiWorkbench {
+    /// Allocates a unique workbench-owned webview handle (for custom editors and built-in media players).
+    pub(crate) fn alloc_workbench_webview_handle(&mut self) -> u64 {
+        self.wv.next_handle += 1;
+        WORKBENCH_HANDLES + self.wv.next_handle
+    }
+
     /// Webview notifications from the extension host. Returns true if handled.
     pub fn webview_notify(&mut self, method: &str, p: &Value) -> bool {
         let handle = p["handle"].as_u64().unwrap_or(0);
@@ -178,10 +184,10 @@ impl SabiWorkbench {
 
     /// The user closed a webview panel tab: tell the extension (`onDidDispose`).
     pub fn webview_closed(&mut self, handle: u64) {
-        self.wv.panels.remove(&handle);
-        self.wv.custom_tabs.remove(&handle);
+        let was_ext = self.wv.panels.remove(&handle).is_some()
+            | self.wv.custom_tabs.remove(&handle).is_some();
         self.wv.host.borrow_mut().dispose(handle);
-        if let Some(h) = &self.xh.host {
+        if was_ext && let Some(h) = &self.xh.host {
             h.notify("webviewDisposed", json!({ "handle": handle }));
         }
     }
@@ -265,6 +271,9 @@ impl SabiWorkbench {
         for e in events {
             match e {
                 WebviewEvent::Message { handle, message } => {
+                    if self.handle_media_webview_message(handle, &message, cx) {
+                        continue;
+                    }
                     if let Some(h) = &self.xh.host {
                         h.notify("webviewMessage", json!({ "handle": handle, "message": message }));
                     }

@@ -402,6 +402,9 @@ impl KeybindingService {
         ("enter", "acceptSelectedSuggestion", Some("suggestWidgetVisible")),
         // Source control
         ("ctrl+enter", "git.commit", Some("scmInputFocus")),
+        // Markdown preview (`extensions/markdown-language-features`)
+        ("ctrl+shift+v", "markdown.showPreview", Some("!terminalFocus")),
+        ("ctrl+k v", "markdown.showPreviewToSide", None),
         // Terminal
         ("ctrl+shift+c", "workbench.action.terminal.copySelection", Some("terminalFocus")),
         // Ctrl+C copies while there is a selection and interrupts otherwise (`terminalTextSelectedInFocused`).

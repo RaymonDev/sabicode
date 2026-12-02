@@ -189,6 +189,20 @@ impl SabiWorkbench {
             self.status_message = "Staged index diff is read-only.".into();
             return;
         }
+        if self.active_tab().is_some_and(|t| {
+            t.is_non_text_special()
+                || matches!(t.special, Some(sabicode_editor::SpecialTab::MarkdownPreview { .. }))
+        }) {
+            return;
+        }
+        if let Some(tab_id) = self
+            .active_tab()
+            .filter(|t| matches!(t.special, Some(sabicode_editor::SpecialTab::MergeEditor(_))))
+            .map(|t| t.id)
+        {
+            self.complete_merge_editor(tab_id, cx);
+            return;
+        }
         let Some((id, untitled, conflict, title)) = self.active_tab().map(|t| {
             let c = t.disk_conflict.or_else(|| t.check_disk_conflict());
             (t.id, t.file_path.is_none() && t.webview.is_none(), c, t.title.clone())
@@ -675,7 +689,17 @@ impl SabiWorkbench {
         let mut idx = 0usize;
         for (group, list) in [(0usize, &self.tabs), (1usize, &self.split_tabs)] {
             for tab in list {
-                if tab.webview.is_some() || tab.diff.as_ref().is_some_and(|d| d.modified_readonly) {
+                if tab.webview.is_some()
+                    || tab.diff.as_ref().is_some_and(|d| d.modified_readonly)
+                    || tab.is_non_text_special()
+                    || matches!(
+                        tab.special,
+                        Some(
+                            sabicode_editor::SpecialTab::MarkdownPreview { .. }
+                                | sabicode_editor::SpecialTab::MergeEditor(_)
+                        )
+                    )
+                {
                     continue;
                 }
                 let is_untitled_with_content = tab.file_path.is_none() && (!tab.buffer.text().is_empty() || tab.is_dirty());
@@ -708,7 +732,17 @@ impl SabiWorkbench {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for (group, list) in [(0usize, &self.tabs), (1usize, &self.split_tabs)] {
             for tab in list {
-                if tab.webview.is_some() || tab.diff.as_ref().is_some_and(|d| d.modified_readonly) {
+                if tab.webview.is_some()
+                    || tab.diff.as_ref().is_some_and(|d| d.modified_readonly)
+                    || tab.is_non_text_special()
+                    || matches!(
+                        tab.special,
+                        Some(
+                            sabicode_editor::SpecialTab::MarkdownPreview { .. }
+                                | sabicode_editor::SpecialTab::MergeEditor(_)
+                        )
+                    )
+                {
                     continue;
                 }
                 if tab.is_dirty() || tab.file_path.is_none() {
@@ -1055,11 +1089,11 @@ impl SabiWorkbench {
         out
     }
 
-    fn tab_by_id(&self, id: u64) -> Option<&EditorTab> {
+    pub(crate) fn tab_by_id(&self, id: u64) -> Option<&EditorTab> {
         self.tabs.iter().chain(self.split_tabs.iter()).find(|t| t.id == id)
     }
 
-    fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut EditorTab> {
+    pub(crate) fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut EditorTab> {
         self.tabs.iter_mut().chain(self.split_tabs.iter_mut()).find(|t| t.id == id)
     }
 

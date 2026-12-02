@@ -96,7 +96,7 @@ impl SabiWorkbench {
                 self.ime_commit_into_text_input(InputFocus::KeybindingsSearch, text, cx);
                 return;
             }
-            if self.active_tab().is_some_and(|t| t.webview.is_some() || t.diff.as_ref().is_some_and(|d| d.modified_readonly)) {
+            if self.active_tab().is_some_and(|t| t.webview.is_some() || t.special.is_some() || t.diff.as_ref().is_some_and(|d| d.modified_readonly)) {
                 return;
             }
             let marked = self.ime.marked_chars.take();
@@ -412,7 +412,7 @@ impl EntityInputHandler for SabiWorkbench {
                 .filter(|_| self.ime.focus == Some(InputFocus::Editor));
             let merge = prev_marked.is_some();
             let Some(tab) = self.active_tab_mut() else { return };
-            if tab.webview.is_some() || tab.diff.as_ref().is_some_and(|d| d.modified_readonly) {
+            if tab.webview.is_some() || tab.special.is_some() || tab.diff.as_ref().is_some_and(|d| d.modified_readonly) {
                 return;
             }
             let rope = tab.buffer.rope();

@@ -9,7 +9,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+mod media;
 mod trash;
+pub use media::{
+    AUDIO_EXTENSIONS, FileOpenKind, IMAGE_EXTENSIONS, ImageMeta, LARGE_FILE_BYTES, MediaMeta,
+    MediaTrack, VIDEO_EXTENSIONS, ffmpeg_available, format_byte_size, is_audio_path,
+    is_binary_bytes, is_image_path, is_media_path, is_video_path, probe_file, read_image_meta,
+    read_media_meta, transcode_for_playback,
+};
 pub use trash::move_to_trash;
 
 #[derive(Debug, Error)]

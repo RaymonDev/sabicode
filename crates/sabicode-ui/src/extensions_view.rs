@@ -181,10 +181,12 @@ impl SabiWorkbench {
         self.tasks_load_matchers();
 
         crate::perf::phase("ext_matchers");
-        // The configured color theme may come from an extension that just got (un)installed.
+        // The configured color theme & file icon theme may come from an extension that just got (un)installed.
         let msg = std::mem::take(&mut self.status_message);
         self.color_theme_setting.clear();
         self.apply_color_theme_setting();
+        self.icon_theme_setting.clear();
+        self.apply_icon_theme_setting();
         self.status_message = msg;
         // Manifests were parsed once for all readers above; don't keep them in memory.
         sabicode_core::manifest::clear();

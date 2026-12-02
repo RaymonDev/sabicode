@@ -23,7 +23,7 @@ use sabicode_terminal::ShellProfile;
 
 use crate::menubar::ContextMenuKind;
 use crate::palette::{tc, tca};
-use crate::{InputFocus, PanelTab, SabiWorkbench, codicon, codicons, seti_glyph};
+use crate::{InputFocus, PanelTab, SabiWorkbench, codicon, codicons};
 
 /// Row height of the tree (`ExplorerDelegate.ITEM_HEIGHT`).
 const ROW_PX: f32 = 22.0;
@@ -276,6 +276,9 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             let child_src = entry.path();
+            if entry.file_type()?.is_symlink() && child_src.is_dir() {
+                continue;
+            }
             let child_dst = dst.join(entry.file_name());
             copy_recursive(&child_src, &child_dst)?;
         }
@@ -750,6 +753,48 @@ impl SabiWorkbench {
         self.refresh_git_state();
     }
 
+    /// Copies files/folders dragged from the OS file manager (`ExternalPaths`) into `target_dir`.
+    pub(crate) fn drop_external_paths_into_explorer(&mut self, paths: &[PathBuf], target_dir: &Path) {
+        if paths.is_empty() || !target_dir.is_dir() {
+            return;
+        }
+        let mut copied = 0usize;
+        let mut first_copied: Option<PathBuf> = None;
+        for src in paths {
+            if !src.exists() {
+                continue;
+            }
+            if src.is_dir() && (target_dir == src || target_dir.starts_with(src)) {
+                continue;
+            }
+            let Some(name) = src.file_name().and_then(|n| n.to_str()) else { continue };
+            let dest = unique_copy_path(target_dir, name);
+            if copy_recursive(src, &dest).is_ok() {
+                if first_copied.is_none() {
+                    first_copied = Some(dest.clone());
+                }
+                self.lsp.did_change_watched_files(&[(dest, 1)]);
+                copied += 1;
+            }
+        }
+        if copied > 0 {
+            self.expanded_dirs.insert(target_dir.to_path_buf());
+            self.refresh_tree();
+            if let Some(p) = first_copied {
+                self.explorer.selected = Some(p);
+            }
+            let dir_label = target_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace");
+            self.status_message = if copied == 1 {
+                format!("Copied 1 item into {dir_label}.")
+            } else {
+                format!("Copied {copied} items into {dir_label}.")
+            };
+        }
+    }
+
     // ----------------------------------------------------------------------------------------------
     // Rendering
     // ----------------------------------------------------------------------------------------------
@@ -802,13 +847,23 @@ impl SabiWorkbench {
     }
 
     /// The tree. Right-click on empty space below the rows is a context menu for the workspace folder.
+    /// Dropping external files/folders from the OS file manager copies them into the workspace root.
     pub(crate) fn render_explorer_tree(&self, cx: &mut Context<Self>) -> gpui::Div {
         let count = self.explorer_rows().len();
+        let focus_border = self.c("focusBorder", 0x0078D4);
         div()
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
+            .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
+                s.bg(tca(0x0078D418)).border_1().border_color(focus_border)
+            })
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                let root = this.workspace_root.clone();
+                this.drop_external_paths_into_explorer(paths.paths(), &root);
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -869,13 +924,34 @@ impl SabiWorkbench {
                     let path_for_down = path.clone();
                     let path_for_move = path.clone();
                     let path_for_menu = path.clone();
+                    let drop_target_dir = if tree_row.is_dir {
+                        path.clone()
+                    } else {
+                        path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.workspace_root.clone())
+                    };
                     let is_dir = tree_row.is_dir;
                     let indent = 10.0 + tree_row.depth as f32 * 12.0;
-                    let icon = if is_dir {
-                        codicon(if tree_row.is_expanded { codicons::CHEVRON_DOWN } else { codicons::CHEVRON_RIGHT }, 16.0)
+                    let icon: AnyElement = if is_dir {
+                        let chevron = (!self.file_icon_theme.hides_explorer_arrows).then(|| {
+                            codicon(
+                                if tree_row.is_expanded { codicons::CHEVRON_DOWN } else { codicons::CHEVRON_RIGHT },
+                                16.0,
+                            )
+                        });
+                        if let Some(folder_img) = self.render_folder_icon(&tree_row.name, tree_row.is_expanded, false, 16.0) {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(chevron)
+                                .child(folder_img)
+                                .into_any_element()
+                        } else {
+                            chevron.unwrap_or_else(|| div().w(px(14.0))).into_any_element()
+                        }
                     } else {
-                        let seti = self.seti_icons.icon_for_file(&tree_row.name, None);
-                        seti_glyph(seti.glyph, seti.color, 18.0)
+                        self.render_file_icon(&tree_row.name, None, 18.0)
                     };
                     let file_git = if is_dir {
                         None
@@ -1045,6 +1121,13 @@ impl SabiWorkbench {
                                 cx.notify();
                             }),
                         )
+                        .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
+                            s.bg(tca(0x0078D433)).border_color(focus_border)
+                        })
+                        .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
+                            this.drop_external_paths_into_explorer(paths.paths(), &drop_target_dir);
+                            cx.notify();
+                        }))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -1073,12 +1156,11 @@ impl SabiWorkbench {
         } else {
             tc(0x3C3C3C)
         };
-        let icon = if folder {
-            codicon(codicons::CHEVRON_RIGHT, 16.0)
+        let icon: AnyElement = if folder {
+            codicon(codicons::CHEVRON_RIGHT, 16.0).into_any_element()
         } else {
             let name = file_name.unwrap_or_else(|| edit.text.clone());
-            let seti = self.seti_icons.icon_for_file(&name, None);
-            seti_glyph(seti.glyph, seti.color, 18.0)
+            self.render_file_icon(&name, None, 18.0)
         };
         div()
             .id("explorer-input")
@@ -1293,5 +1375,26 @@ mod tests {
         assert_eq!(cache.git_rebuilds, 1);
         assert_eq!(cache.diag_rebuilds, 2);
         assert_eq!(cache.diags_for_dir(&src_dir), (0, 0));
+    }
+
+    #[test]
+    fn copy_path_recursive_copies_nested_folders_cleanly() {
+        let root = std::env::temp_dir().join(format!("sabicode_ext_drop_{}", std::process::id()));
+        let src = root.join("src_pack");
+        let dst_parent = root.join("workspace");
+        std::fs::create_dir_all(src.join("assets/img")).unwrap();
+        std::fs::create_dir_all(&dst_parent).unwrap();
+        std::fs::write(src.join("readme.md"), "# Hello").unwrap();
+        std::fs::write(src.join("assets/img/a.txt"), "data").unwrap();
+
+        let dest = unique_copy_path(&dst_parent, "src_pack");
+        copy_recursive(&src, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("readme.md")).unwrap(), "# Hello");
+        assert_eq!(std::fs::read_to_string(dest.join("assets/img/a.txt")).unwrap(), "data");
+
+        // Second drop of same folder name generates collision-safe copy name.
+        let dest2 = unique_copy_path(&dst_parent, "src_pack");
+        assert_eq!(dest2.file_name().unwrap().to_str().unwrap(), "src_pack copy");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1163,7 +1163,7 @@ impl SabiWorkbench {
             .take(14)
             .filter_map(|(row, i)| {
                 let (l, label, preview) = self.lang.refs.get(i)?;
-                let icon = self.seti_icons.icon_for_file(&l.path.file_name()?.to_string_lossy(), None);
+                let icon_el = self.render_file_icon(&l.path.file_name()?.to_string_lossy(), None, 16.0);
                 Some(
                     div()
                         .h(px(22.0))
@@ -1188,7 +1188,7 @@ impl SabiWorkbench {
                                 cx.notify();
                             }),
                         )
-                        .child(seti_glyph(icon.glyph, icon.color, 16.0))
+                        .child(icon_el)
                         .child(div().flex_shrink_0().child(SharedString::from(label.clone())))
                         .child(div().min_w(px(0.0)).overflow_hidden().text_ellipsis().font_family(MONO_FONT).text_size(px(12.0)).text_color(tc(0x9D9D9D)).child(SharedString::from(preview.clone()))),
                 )

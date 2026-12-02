@@ -27,6 +27,8 @@ pub(crate) enum PickerKind {
     GitStash,
     GitFileHistory { rel_path: String },
     TerminalProfile,
+    ImageZoom { tab_id: u64 },
+    IconTheme,
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +269,17 @@ impl SabiWorkbench {
             PickerKind::TerminalProfile => {
                 self.accept_terminal_profile_pick(&chosen.id);
             }
+            PickerKind::ImageZoom { tab_id } => {
+                let z = if chosen.id == "fit" {
+                    0.0
+                } else {
+                    chosen.id.parse::<f32>().unwrap_or(1.0)
+                };
+                self.adjust_image_zoom(tab_id, None, Some(z));
+            }
+            PickerKind::IconTheme => {
+                self.set_file_icon_theme(&chosen.id);
+            }
         }
     }
 
@@ -474,7 +487,10 @@ impl SabiWorkbench {
         tab: &mut EditorTab,
         auto_save: bool,
     ) {
-        if tab.webview.is_some() || tab.diff.as_ref().is_some_and(|d| d.modified_readonly) {
+        if tab.webview.is_some()
+            || tab.diff.as_ref().is_some_and(|d| d.modified_readonly)
+            || tab.is_non_text_special()
+        {
             return;
         }
         if config.get_bool("files.trimTrailingWhitespace").unwrap_or(false) {

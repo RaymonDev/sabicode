@@ -93,6 +93,7 @@ const PREFERENCES: &[Spec] = &[
     cmd("&&Keyboard Shortcuts", "workbench.action.openGlobalKeybindings"),
     SEP,
     cmd("Color &&Theme", "workbench.action.selectTheme"),
+    cmd("File &&Icon Theme", "workbench.action.selectIconTheme"),
 ];
 
 const EDIT: &[Spec] = &[
@@ -278,7 +279,10 @@ const MANAGE: &[Spec] = &[
     Spec::Update,
 ];
 
-const MANAGE_THEMES: &[Spec] = &[cmd("Color Theme", "workbench.action.selectTheme")];
+const MANAGE_THEMES: &[Spec] = &[
+    cmd("Color Theme", "workbench.action.selectTheme"),
+    cmd("File Icon Theme", "workbench.action.selectIconTheme"),
+];
 
 /// "Reveal in File Explorer" on each platform (`revealFileInOS`).
 const REVEAL_IN_OS: &str = if cfg!(windows) {

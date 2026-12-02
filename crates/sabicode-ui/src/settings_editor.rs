@@ -117,7 +117,7 @@ fn enum_of(values: &[(&str, &str)]) -> Control {
     Control::Enum(values.iter().map(|(v, d)| (json!(v), d.to_string())).collect())
 }
 
-fn builtin_settings(themes: &[String]) -> Vec<SettingDef> {
+fn builtin_settings(themes: &[String], icon_themes: &[String]) -> Vec<SettingDef> {
     let def = |key: &str, control: Control, default: Value, description: &str| SettingDef {
         key: key.into(),
         control,
@@ -130,6 +130,12 @@ fn builtin_settings(themes: &[String]) -> Vec<SettingDef> {
     let integer = |min: f64| Control::Number { integer: true, min: Some(min), max: None };
     let mut themes: Vec<(Value, String)> = themes.iter().map(|t| (json!(t), String::new())).collect();
     themes.dedup();
+    let mut icon_choices: Vec<(Value, String)> = vec![(Value::Null, "Disable file icons".into())];
+    for it in icon_themes {
+        if !icon_choices.iter().any(|(v, _)| v.as_str() == Some(it.as_str())) {
+            icon_choices.push((json!(it), String::new()));
+        }
+    }
     vec![
         def("editor.fontSize", Control::Number { integer: false, min: Some(6.0), max: Some(100.0) }, json!(14), "Controls the font size in pixels."),
         def(
@@ -204,6 +210,9 @@ fn builtin_settings(themes: &[String]) -> Vec<SettingDef> {
         def("editor.codeLens", Control::Bool, json!(true), "Controls whether the editor shows CodeLens."),
         def("editor.minimap.enabled", Control::Bool, json!(true), "Controls whether the minimap is shown."),
         def("workbench.colorTheme", Control::Enum(themes), json!(sabicode_theme::DEFAULT_COLOR_THEME), "Specifies the color theme used in the workbench."),
+        def("workbench.iconTheme", Control::Enum(icon_choices), json!(sabicode_theme::DEFAULT_ICON_THEME), "Specifies the file icon theme used in the workbench or 'null' to not show any file icons."),
+        def("mediaPreview.video.autoPlay", Control::Bool, json!(false), "Controls whether videos automatically start playing when opened in the media preview."),
+        def("mediaPreview.video.loop", Control::Bool, json!(false), "Controls whether videos loop continuously in the media preview."),
         def("workbench.statusBar.visible", Control::Bool, json!(true), "Controls the visibility of the status bar at the bottom of the workbench."),
         def("workbench.editor.enablePreview", Control::Bool, json!(true), "Controls whether opened editors show as preview editors. Preview editors do not stay open, are reused until explicitly set to be kept open, and show file names in italics."),
         def("explorer.autoReveal", Control::Bool, json!(true), "Controls whether the Explorer should automatically reveal and select files when opening them."),
@@ -764,7 +773,8 @@ impl SabiWorkbench {
             return Rc::clone(model);
         }
         let themes: Vec<String> = self.available_color_themes().into_iter().map(|t| t.id).collect();
-        let mut defs = builtin_settings(&themes);
+        let icon_themes: Vec<String> = self.available_icon_themes().into_iter().map(|t| t.id).collect();
+        let mut defs = builtin_settings(&themes, &icon_themes);
         for e in self.ext.installed.iter().filter(|e| e.enabled) {
             let name = if e.display_name.is_empty() { e.name.clone() } else { e.display_name.clone() };
             defs.extend(extension_settings(&e.id, &name, &e.location, &e.manifest));
@@ -835,6 +845,7 @@ impl SabiWorkbench {
         }
         let _ = self.config.load_jsonc(target, &updated);
         self.apply_color_theme_setting();
+        self.apply_icon_theme_setting();
         self.exthost_config_changed();
         true
     }
@@ -1654,7 +1665,7 @@ mod tests {
 
     #[test]
     fn toc_claims_settings_children_first() {
-        let defs = builtin_settings(&["Dark Modern".into()]);
+        let defs = builtin_settings(&["Dark Modern".into()], &["vs-seti".into()]);
         let model = build_model(defs);
         let ids: Vec<&str> = model.toc.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, vec!["commonlyUsed", "editor", "workbench", "window", "features", "application"]);

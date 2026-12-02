@@ -344,7 +344,7 @@ impl EditorTab {
         theme: &VsCodeTheme,
         allow_tokenize: bool,
     ) -> Vec<crate::ForegroundRun> {
-        if !self.bracket_pair_colorization {
+        if !self.bracket_pair_colorization || self.large_file {
             return Vec::new();
         }
         let rope = self.buffer.rope();

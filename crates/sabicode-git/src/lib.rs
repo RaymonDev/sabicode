@@ -442,9 +442,19 @@ pub fn git_show_head_file(workspace_root: &Path, file_path: &Path) -> Option<Str
     git_show_ref_file(workspace_root, file_path, "HEAD")
 }
 
+/// Retrieves raw bytes of the `HEAD` version of `file_path` (used by Git Image Diff).
+pub fn git_show_head_bytes(workspace_root: &Path, file_path: &Path) -> Option<Vec<u8>> {
+    git_show_ref_bytes(workspace_root, file_path, "HEAD")
+}
+
 /// Retrieves the staged/index version of `file_path` (`git show :./<rel>`), used by the Diff Editor.
 pub fn git_show_index_file(workspace_root: &Path, file_path: &Path) -> Option<String> {
     git_show_ref_file(workspace_root, file_path, "")
+}
+
+/// Retrieves raw bytes of the staged/index version of `file_path` (used by Git Image Diff).
+pub fn git_show_index_bytes(workspace_root: &Path, file_path: &Path) -> Option<Vec<u8>> {
+    git_show_ref_bytes(workspace_root, file_path, "")
 }
 
 /// Retrieves a file's contents at an arbitrary commit SHA or ref (`git show <git_ref>:<repo_rel>`).
@@ -732,7 +742,7 @@ pub fn git_file_history(workspace_root: &Path, file_path: &Path, limit: usize) -
         .collect()
 }
 
-fn git_show_ref_file(workspace_root: &Path, file_path: &Path, git_ref: &str) -> Option<String> {
+fn git_show_ref_bytes(workspace_root: &Path, file_path: &Path, git_ref: &str) -> Option<Vec<u8>> {
     let rel = file_path
         .strip_prefix(workspace_root)
         .ok()?
@@ -746,10 +756,15 @@ fn git_show_ref_file(workspace_root: &Path, file_path: &Path, git_ref: &str) -> 
         .output()
         .ok()?;
     if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        Some(out.stdout)
     } else {
         None
     }
+}
+
+fn git_show_ref_file(workspace_root: &Path, file_path: &Path, git_ref: &str) -> Option<String> {
+    git_show_ref_bytes(workspace_root, file_path, git_ref)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// Stages a unified diff patch into the git index (`git apply --cached --unidiff-zero -`).

@@ -276,7 +276,7 @@ impl SabiWorkbench {
     fn with_text_editor(&mut self, f: impl FnOnce(&mut EditorTab)) {
         if let Some(tab) = self
             .active_tab_mut()
-            .filter(|t| t.webview.is_none() && !t.diff.as_ref().is_some_and(|d| d.modified_readonly))
+            .filter(|t| t.webview.is_none() && t.special.is_none() && !t.diff.as_ref().is_some_and(|d| d.modified_readonly))
         {
             f(tab);
         }

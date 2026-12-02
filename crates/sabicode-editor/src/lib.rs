@@ -19,16 +19,23 @@ mod commands;
 pub mod diff;
 mod editing;
 mod find;
+pub mod merge;
 mod minimap;
 pub mod snippet;
+pub mod special;
 mod wrap;
 
 pub use brackets::StickyLine;
 pub use diff::{DiffHunk, DiffModel, DiffRow, DiffRowKind, DiffViewState, InlineDiffRow, InlineRowKind};
 pub use editing::CaseTransform;
 pub use find::FindOptions;
+pub use merge::{
+    ConflictChoice, ConflictLineKind, MergeConflict, apply_merge_choices, conflict_line_kind,
+    parse_merge_conflicts, resolve_conflict_edit, split_conflict_sides,
+};
 pub use minimap::{MinimapLayout, MinimapLine, MinimapLines, minimap_layout};
 pub use snippet::{ParsedSnippet, SnippetGroup, parse_snippet};
+pub use special::{ImageDiffState, ImageViewState, MediaPlayerState, MergeEditorState, SpecialTab};
 pub use wrap::{LineBreaks, WrapConfig, WrappingIndent, compute_line_breaks};
 
 use std::cell::{Cell, RefCell};
@@ -507,6 +514,24 @@ struct StaleTail {
     token_types: Vec<Option<TokenTypeRuns>>,
 }
 
+/// Whether the text contains `<<<<<<<` (a conflict start marker), searched chunk by chunk without copying the
+/// text: a substring search per chunk, plus the run of `<` that can straddle two chunks.
+fn rope_contains_conflict_start(rope: &ropey::Rope) -> bool {
+    const MARKER: &str = "<<<<<<<";
+    let mut run = 0usize;
+    for chunk in rope.chunks() {
+        if chunk.contains(MARKER) {
+            return true;
+        }
+        let lead = chunk.bytes().take_while(|&b| b == b'<').count();
+        if run + lead >= MARKER.len() {
+            return true;
+        }
+        run = if lead == chunk.len() { run + lead } else { chunk.bytes().rev().take_while(|&b| b == b'<').count() };
+    }
+    false
+}
+
 /// Number of lines at the end of the document that `edits` (applied in order to a text of `old_total` lines)
 /// left untouched, or `None` when the edits do not add up to `new_total` lines.
 fn unchanged_suffix_lines(old_total: usize, new_total: usize, edits: &[sabicode_buffer::LineColEdit]) -> Option<usize> {
@@ -810,6 +835,14 @@ pub struct EditorTab {
     pub disk_conflict: Option<DiskConflict>,
     /// When `Some`, this tab renders as a 2-way Diff Editor (original read-only vs live shared modified buffer).
     pub diff: Option<DiffViewState>,
+    /// When `Some`, this tab renders a specialized view (Image, Media, Binary Guard, Markdown Preview, 3-Way Merge Editor).
+    pub special: Option<SpecialTab>,
+    /// True when the opened text file exceeded [`sabicode_fs::LARGE_FILE_BYTES`] (Large File Mode).
+    pub large_file: bool,
+    /// User dismissed the Large File Mode info banner for this tab.
+    pub large_file_banner_dismissed: bool,
+    /// Cached Git merge conflicts parsed from `self.buffer`, keyed by buffer version.
+    merge_conflicts_cache: RefCell<Option<(u64, Arc<Vec<MergeConflict>>)>>,
     /// Active IME pre-edit composition char range in `self.buffer` (underlined while composing).
     pub ime_marked_range: Option<Range<usize>>,
     /// Pinned tab (`workbench.action.pinEditor`): kept at the start of the tab strip and skipped by bulk closes.
@@ -928,6 +961,10 @@ impl EditorTab {
             disk_stamp: None,
             disk_conflict: None,
             diff: None,
+            special: None,
+            large_file: false,
+            large_file_banner_dismissed: false,
+            merge_conflicts_cache: RefCell::new(None),
             ime_marked_range: None,
             pinned: false,
             preview: false,
@@ -961,16 +998,36 @@ impl EditorTab {
         tab.scroll_top_row = self.scroll_top_row;
         tab.disk_stamp = self.disk_stamp;
         tab.disk_conflict = self.disk_conflict;
+        tab.large_file = self.large_file;
         tab
     }
 
     /// Creates a split-pane view of this tab (`Split Editor`), preserving any attached 2-way Diff
-    /// state (both read-only staged diffs and live editable working-tree diffs) while sharing the
-    /// underlying `TextBuffer` and keeping independent scroll/inline/cursor state.
+    /// state (both read-only staged diffs and live editable working-tree diffs) or specialized
+    /// non-webview view while sharing the underlying `TextBuffer`.
     pub fn share_split_view(&self) -> Self {
         let mut tab = self.share_view();
         tab.diff = self.diff.as_ref().map(DiffViewState::clone_view);
+        if matches!(
+            self.special,
+            Some(SpecialTab::Image(_) | SpecialTab::ImageDiff(_) | SpecialTab::Binary { .. } | SpecialTab::MarkdownPreview { .. } | SpecialTab::MergeEditor(_))
+        ) {
+            tab.special = self.special.clone();
+        }
         tab
+    }
+
+    /// True when this tab shows a non-text viewer (Image, ImageDiff, Video/Audio Media, or Binary Guard).
+    pub fn is_non_text_special(&self) -> bool {
+        matches!(
+            self.special,
+            Some(SpecialTab::Image(_) | SpecialTab::ImageDiff(_) | SpecialTab::Media(_) | SpecialTab::Binary { .. })
+        )
+    }
+
+    /// True when this tab is a standard editable text editor (not webview, diff, or specialized view).
+    pub fn is_plain_text_editor(&self) -> bool {
+        self.webview.is_none() && self.diff.is_none() && self.special.is_none()
     }
 
     /// Clamps cursors and scroll offsets to the current shared buffer bounds (e.g. after a split pane shrank it).
@@ -1054,6 +1111,197 @@ impl EditorTab {
         tab.attach_syntax(syntax_reg);
         tab.disk_stamp = read_disk_stamp(path);
         Ok(tab)
+    }
+
+    /// Probes `path` before reading so images, video/audio, binary files, and large (>20 MB) files
+    /// open in their dedicated viewer or Large File Mode without loading gigabytes of binary data
+    /// into the rope buffer.
+    pub fn open_file_smart(
+        path: impl AsRef<Path>,
+        syntax_reg: &SyntaxRegistry,
+        auto_play: bool,
+        loop_video: bool,
+    ) -> Result<Self, sabicode_fs::FsError> {
+        let path = path.as_ref();
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled")
+            .to_owned();
+        let kind = sabicode_fs::probe_file(path).map_err(|source| sabicode_fs::FsError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        match kind {
+            sabicode_fs::FileOpenKind::Image(meta) => {
+                let lang = syntax_reg.detect_language(path);
+                let mut tab = Self::with_buffer(title, Some(path.to_path_buf()), TextEncoding::Utf8, lang, TextBuffer::from_text(""));
+                tab.special = Some(SpecialTab::Image(ImageViewState::new(meta)));
+                tab.disk_stamp = read_disk_stamp(path);
+                Ok(tab)
+            }
+            sabicode_fs::FileOpenKind::Video(meta) | sabicode_fs::FileOpenKind::Audio(meta) => {
+                let lang = syntax_reg.detect_language(path);
+                let mut tab = Self::with_buffer(title, Some(path.to_path_buf()), TextEncoding::Utf8, lang, TextBuffer::from_text(""));
+                tab.special = Some(SpecialTab::Media(MediaPlayerState::new(
+                    path.to_path_buf(),
+                    meta,
+                    auto_play,
+                    loop_video,
+                )));
+                tab.disk_stamp = read_disk_stamp(path);
+                Ok(tab)
+            }
+            sabicode_fs::FileOpenKind::Binary { byte_len } => {
+                let lang = syntax_reg.detect_language(path);
+                let mut tab = Self::with_buffer(title, Some(path.to_path_buf()), TextEncoding::Utf8, lang, TextBuffer::from_text(""));
+                tab.special = Some(SpecialTab::Binary { byte_len });
+                tab.disk_stamp = read_disk_stamp(path);
+                Ok(tab)
+            }
+            sabicode_fs::FileOpenKind::Text { large, .. } => {
+                let decoded = read_text_file(path)?;
+                let language = syntax_reg.detect_language(path);
+                let mut tab = Self::with_buffer(
+                    title,
+                    Some(path.to_path_buf()),
+                    decoded.encoding,
+                    language,
+                    TextBuffer::from_text(&decoded.text),
+                );
+                if large {
+                    tab.large_file = true;
+                    tab.bracket_pair_colorization = false;
+                } else {
+                    tab.attach_syntax(syntax_reg);
+                }
+                tab.disk_stamp = read_disk_stamp(path);
+                Ok(tab)
+            }
+        }
+    }
+
+    /// Creates a side-by-side Git Image Diff tab comparing two image versions.
+    pub fn new_image_diff(title: String, file_path: Option<PathBuf>, state: ImageDiffState, language: LanguageInfo) -> Self {
+        let mut tab = Self::with_buffer(title, file_path, TextEncoding::Utf8, language, TextBuffer::from_text(""));
+        tab.special = Some(SpecialTab::ImageDiff(state));
+        tab
+    }
+
+    /// Creates a live Markdown Preview tab backed by the same shared [`TextBuffer`] as `source`.
+    pub fn new_markdown_preview(source: &Self) -> Self {
+        let mut tab = Self::with_buffer(
+            format!("Preview {}", source.title),
+            source.file_path.clone(),
+            source.encoding,
+            source.language.clone(),
+            source.buffer.share(),
+        );
+        tab.special = Some(SpecialTab::MarkdownPreview {
+            source_path: source.file_path.clone(),
+            sync_line: source.scroll_top_line,
+        });
+        tab
+    }
+
+    /// Creates a 3-Way Git Merge Editor tab backed by the same shared [`TextBuffer`] as `source`.
+    pub fn new_merge_editor(source: &Self) -> Self {
+        let count = source.merge_conflicts().len();
+        let mut tab = Self::with_buffer(
+            format!("{} (Merge)", source.title),
+            source.file_path.clone(),
+            source.encoding,
+            source.language.clone(),
+            source.buffer.share(),
+        );
+        tab.special = Some(SpecialTab::MergeEditor(MergeEditorState {
+            choices: vec![None; count],
+            active_conflict: 0,
+            scroll_line: 0,
+            result_scroll_line: 0,
+        }));
+        tab
+    }
+
+    /// Cached Git merge conflicts parsed from `self.buffer` (recomputed only when buffer version changes).
+    pub fn merge_conflicts(&self) -> Arc<Vec<MergeConflict>> {
+        if self.large_file || self.is_non_text_special() {
+            return Arc::new(Vec::new());
+        }
+        let version = self.buffer.version();
+        if let Some((v, ref list)) = *self.merge_conflicts_cache.borrow()
+            && v == version
+        {
+            return Arc::clone(list);
+        }
+        let list = if rope_contains_conflict_start(&self.buffer.rope()) {
+            parse_merge_conflicts(&self.buffer.text())
+        } else {
+            Vec::new()
+        };
+        let arc = Arc::new(list);
+        *self.merge_conflicts_cache.borrow_mut() = Some((version, Arc::clone(&arc)));
+        arc
+    }
+
+    /// Resolves conflict `conflict_idx` with an undoable edit. Returns `true` if applied.
+    pub fn resolve_merge_conflict(&mut self, conflict_idx: usize, choice: ConflictChoice) -> bool {
+        let conflicts = self.merge_conflicts();
+        let Some(conflict) = conflicts.get(conflict_idx) else {
+            return false;
+        };
+        let rope = self.buffer.rope();
+        let edit = resolve_conflict_edit(&rope, conflict, choice);
+        let caret = edit.range.start;
+        self.buffer.apply_edits(vec![edit]);
+        self.cursors = vec![Cursor::new(caret.min(self.buffer.len_chars()))];
+        self.clamp_cursors();
+        true
+    }
+
+    /// Resolves every merge conflict in the document in a single undoable transaction.
+    pub fn resolve_all_merge_conflicts(&mut self, choice: ConflictChoice) -> usize {
+        let conflicts = self.merge_conflicts();
+        if conflicts.is_empty() {
+            return 0;
+        }
+        let count = conflicts.len();
+        let choices = vec![Some(choice); count];
+        let resolved = apply_merge_choices(&self.buffer.text(), &conflicts, &choices);
+        let len = self.buffer.len_chars();
+        self.buffer.apply_edits(vec![TextEdit {
+            range: 0..len,
+            new_text: resolved,
+        }]);
+        self.clamp_cursors();
+        count
+    }
+
+    /// Jumps the primary cursor to the next (or previous) merge conflict in this document.
+    pub fn navigate_merge_conflict(&mut self, backwards: bool) -> bool {
+        let conflicts = self.merge_conflicts();
+        if conflicts.is_empty() {
+            return false;
+        }
+        let cur_line = self.buffer.char_to_position(self.primary_cursor().head).line;
+        let target = if backwards {
+            conflicts
+                .iter()
+                .rev()
+                .find(|c| c.start_line < cur_line)
+                .or_else(|| conflicts.last())
+        } else {
+            conflicts
+                .iter()
+                .find(|c| c.start_line > cur_line)
+                .or_else(|| conflicts.first())
+        };
+        if let Some(c) = target {
+            self.reveal_line_column(c.start_line, 0);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -2332,6 +2580,16 @@ impl EditorTab {
             }
         }
         let rope = self.buffer.rope();
+        if self.large_file {
+            *self.view_cache.borrow_mut() = Some(DocumentViewCache {
+                buffer_version: version,
+                folds_generation: self.folds_generation,
+                head_key,
+                folds: HashMap::new(),
+                diff_markers: HashMap::new(),
+            });
+            return;
+        }
         let mut folds: HashMap<usize, usize> = HashMap::new();
         let provided = self
             .provider_folds
@@ -2375,6 +2633,9 @@ impl EditorTab {
 
     /// Brings the TextMate cache up to date with the buffer and theme. Returns false without a grammar.
     fn sync_token_cache(&self, theme: &VsCodeTheme) -> bool {
+        if self.large_file {
+            return false;
+        }
         let Some((registry, scope)) = &self.syntax else {
             return false;
         };
@@ -2588,13 +2849,24 @@ impl EditorTab {
             let is_folded = self.folded_start_lines.contains(&line_idx) && fold_end.is_some();
 
             let raw_line = line_without_eol(&rope, line_idx);
-            let mut spans = match has_textmate.then(|| self.textmate_spans(line_idx, theme, deadline)) {
-                Some(Some(s)) => s,
-                Some(None) => {
-                    pending = true;
-                    highlight_line(&raw_line, &self.language.id, theme)
+            let mut spans = if self.large_file {
+                vec![HighlightSpan {
+                    byte_range: 0..raw_line.len(),
+                    text: raw_line.clone(),
+                    scope: "source".to_string(),
+                    color: theme.color_or("editor.foreground", sabicode_theme::Rgba::new(0xCC, 0xCC, 0xCC, 0xFF)),
+                    italic: false,
+                    bold: false,
+                }]
+            } else {
+                match has_textmate.then(|| self.textmate_spans(line_idx, theme, deadline)) {
+                    Some(Some(s)) => s,
+                    Some(None) => {
+                        pending = true;
+                        highlight_line(&raw_line, &self.language.id, theme)
+                    }
+                    None => highlight_line(&raw_line, &self.language.id, theme),
                 }
-                None => highlight_line(&raw_line, &self.language.id, theme),
             };
             if is_folded {
                 let start = raw_line.len();
@@ -2867,6 +3139,19 @@ mod tests {
     pub(super) fn rust_tab(text: &str) -> EditorTab {
         let reg = SyntaxRegistry::new();
         EditorTab::new_untitled("lib.rs", text, reg.detect_language("lib.rs"))
+    }
+
+    #[test]
+    fn conflict_start_marker_is_found_across_rope_chunks() {
+        // Every offset around the first chunk boundaries, so some markers straddle two chunks.
+        let tail = "x".repeat(4000);
+        for pad in 900..1100 {
+            let head = "x".repeat(pad);
+            assert!(rope_contains_conflict_start(&ropey::Rope::from_str(&format!("{head}<<<<<<< HEAD
+{tail}"))));
+            assert!(!rope_contains_conflict_start(&ropey::Rope::from_str(&format!("{head}<<<<<< x <<
+{tail}"))));
+        }
     }
 
     #[test]

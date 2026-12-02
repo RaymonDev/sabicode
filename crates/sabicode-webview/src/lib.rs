@@ -365,6 +365,31 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(b as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Maps a local file path to its `<origin>/<handle>/res/<path>` webview resource URI,
+/// matching [`resource_path`].
+pub fn as_webview_uri(handle: u64, path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let encoded = percent_encode_path(stripped.trim_start_matches('/'));
+    format!("{}/{handle}/res/{encoded}", origin())
+}
+
 /// File path of a resource URL path `/<handle>/res/<path>` (`/c:/x/y.js` or `/home/x/y.js`).
 pub fn resource_path(url_path: &str) -> Option<(u64, PathBuf)> {
     let rest = url_path.trim_start_matches('/');
@@ -394,21 +419,141 @@ fn mime_for(path: &Path) -> &'static str {
         Some("json" | "map") => "application/json",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("jpg" | "jpeg" | "jpe") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("bmp") => "image/bmp",
         Some("ico") => "image/x-icon",
+        Some("tif" | "tiff") => "image/tiff",
         Some("woff") => "font/woff",
         Some("woff2") => "font/woff2",
         Some("ttf") => "font/ttf",
         Some("otf") => "font/otf",
         Some("wasm") => "application/wasm",
-        Some("mp4") => "video/mp4",
+        Some("mp4" | "m4v") => "video/mp4",
         Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("ogv") => "video/ogg",
+        Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
+        Some("flv") => "video/x-flv",
+        Some("wmv") => "video/x-ms-wmv",
+        Some("m2ts") => "video/mp2t",
+        Some("3gp") => "video/3gpp",
+        Some("mpg" | "mpeg") => "video/mpeg",
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
+        Some("ogg" | "oga") => "audio/ogg",
+        Some("opus") => "audio/opus",
+        Some("flac") => "audio/flac",
+        Some("m4a") => "audio/mp4",
+        Some("aac") => "audio/aac",
+        Some("weba") => "audio/webm",
+        Some("wma") => "audio/x-ms-wma",
+        Some("aiff" | "aif") => "audio/aiff",
         _ => "application/octet-stream",
     }
+}
+
+/// Maximum bytes served in a single open-ended HTTP `Range` chunk (4 MB), keeping seeking instant
+/// without pulling multi-gigabyte videos into memory.
+const MAX_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
+
+/// Parses a single HTTP `Range: bytes=start-end` header against a file of `total` bytes.
+/// Returns `Some(Ok((start, end_inclusive)))`, `Some(Err(()))` when unsatisfiable (416),
+/// or `None` when the header is missing or malformed.
+pub fn parse_byte_range(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = header.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start_s, end_s) = spec.split_once('-')?;
+    if total == 0 {
+        return Some(Err(()));
+    }
+    if start_s.is_empty() {
+        // Suffix range: `bytes=-N` (last N bytes)
+        let suffix: u64 = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total.saturating_sub(suffix.min(MAX_RANGE_CHUNK));
+        return Some(Ok((start, total - 1)));
+    }
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= total {
+        return Some(Err(()));
+    }
+    let end = if end_s.trim().is_empty() {
+        (start + MAX_RANGE_CHUNK - 1).min(total - 1)
+    } else {
+        let parsed: u64 = end_s.trim().parse().ok()?;
+        if parsed < start {
+            return Some(Err(()));
+        }
+        parsed.min(total - 1).min(start + MAX_RANGE_CHUNK - 1)
+    };
+    Some(Ok((start, end)))
+}
+
+fn serve_file_response(file: &Path, range_header: Option<&str>) -> Response<Cow<'static, [u8]>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(file) else { return not_found() };
+    let Ok(meta) = f.metadata() else { return not_found() };
+    let total = meta.len();
+    let mime = mime_for(file);
+
+    if let Some(rh) = range_header
+        && let Some(parsed) = parse_byte_range(rh, total)
+    {
+        return match parsed {
+            Ok((start, end)) => {
+                let len = (end - start + 1) as usize;
+                let mut buf = vec![0u8; len];
+                if f.seek(SeekFrom::Start(start)).is_err() {
+                    return not_found();
+                }
+                let mut filled = 0usize;
+                while filled < len {
+                    match f.read(&mut buf[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(_) => return not_found(),
+                    }
+                }
+                buf.truncate(filled);
+                let actual_end = start + filled.saturating_sub(1) as u64;
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(CONTENT_TYPE, mime)
+                    .header("Accept-Ranges", "bytes")
+                    .header("Content-Range", format!("bytes {start}-{actual_end}/{total}"))
+                    .header("Content-Length", buf.len().to_string())
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Cache-Control", "no-cache")
+                    .body(Cow::Owned(buf))
+                    .unwrap_or_else(|_| Response::new(Cow::Owned(Vec::new())))
+            }
+            Err(()) => Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header("Content-Range", format!("bytes */{total}"))
+                .header("Access-Control-Allow-Origin", "*")
+                .body(Cow::Owned(Vec::new()))
+                .unwrap_or_else(|_| Response::new(Cow::Owned(Vec::new()))),
+        };
+    }
+
+    let mut bytes = Vec::with_capacity((total as usize).min(MAX_RANGE_CHUNK as usize));
+    if f.read_to_end(&mut bytes).is_err() {
+        return not_found();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, mime)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Length", bytes.len().to_string())
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Cache-Control", "no-cache")
+        .body(Cow::Owned(bytes))
+        .unwrap_or_else(|_| Response::new(Cow::Owned(Vec::new())))
 }
 
 fn serve(shared: &Rc<RefCell<Shared>>, own: u64, req: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
@@ -425,10 +570,8 @@ fn serve(shared: &Rc<RefCell<Shared>>, own: u64, req: &Request<Vec<u8>>) -> Resp
     if !is_allowed(&file, &roots) {
         return respond(StatusCode::FORBIDDEN, "text/plain", b"Access denied (not under localResourceRoots)".to_vec());
     }
-    match std::fs::read(&file) {
-        Ok(bytes) => respond(StatusCode::OK, mime_for(&file), bytes),
-        Err(_) => not_found(),
-    }
+    let range = req.headers().get("range").and_then(|v| v.to_str().ok());
+    serve_file_response(&file, range)
 }
 
 fn on_ipc(shared: &Rc<RefCell<Shared>>, handle: u64, body: &str) {
@@ -590,5 +733,43 @@ mod tests {
         assert!(p.contains("'/7/'"));
         assert!(p.contains("acquireVsCodeApi"));
         assert!(!preload(7, &json!({ "vars": {}, "kind": "vscode-dark" }), &Value::Null, false, "--x").contains("acquireVsCodeApi"));
+    }
+
+    #[test]
+    fn test_http_range_streaming_206_and_416() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some(Ok((0, 9))));
+        assert_eq!(parse_byte_range("bytes=10-", 100), Some(Ok((10, 99))));
+        assert_eq!(parse_byte_range("bytes=-15", 100), Some(Ok((85, 99))));
+        assert_eq!(parse_byte_range("bytes=100-110", 100), Some(Err(())));
+
+        let dir = std::env::temp_dir().join(format!("sabicode-wv-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("clip.mp4");
+        std::fs::write(&f, b"0123456789abcdefghij").unwrap();
+
+        let resp = serve_file_response(&f, Some("bytes=5-9"));
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.body().as_ref(), b"56789");
+        assert_eq!(resp.headers().get("Content-Range").unwrap(), "bytes 5-9/20");
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "video/mp4");
+
+        let bad = serve_file_response(&f, Some("bytes=50-60"));
+        assert_eq!(bad.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_as_webview_uri_roundtrip() {
+        let p = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\demo\my video #1.mp4")
+        } else {
+            PathBuf::from("/tmp/demo/my video #1.mp4")
+        };
+        let uri = as_webview_uri(42, &p);
+        let path_part = uri.strip_prefix(origin()).expect("starts with origin");
+        let (handle, decoded) = resource_path(path_part).expect("roundtrip resource_path");
+        assert_eq!(handle, 42);
+        assert_eq!(decoded, p);
     }
 }

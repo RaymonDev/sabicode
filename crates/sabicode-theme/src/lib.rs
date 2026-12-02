@@ -12,7 +12,12 @@ use thiserror::Error;
 
 /// Exact VS Code Desktop Workbench pixel dimensions (`src/vs/workbench/browser/layout.ts`)
 pub mod codicon_names;
+pub mod icon_theme;
 pub use codicon_names::codicon_by_name;
+pub use icon_theme::{
+    DEFAULT_ICON_THEME, FileIconTheme, IconThemeContribution, IconThemeFont, ResolvedFileIcon,
+    find_icon_theme_in, list_icon_themes_in,
+};
 
 pub mod vscode_layout {
     pub const TITLE_BAR_HEIGHT_PX: f32 = 35.0;
@@ -92,6 +97,9 @@ pub mod codicons {
     pub const FILTER: &str = "\u{eaf1}";
     pub const FOLDER_OPENED: &str = "\u{eaf7}";
     pub const GIT_COMMIT: &str = "\u{eafc}";
+    pub const GIT_MERGE: &str = "\u{eafe}";
+    pub const OPEN_PREVIEW: &str = "\u{eb28}";
+    pub const PREVIEW: &str = "\u{eb2f}";
     pub const KEYBOARD: &str = "\u{ea65}";
     pub const PIN: &str = "\u{eb2b}";
     pub const PINNED: &str = "\u{eba0}";

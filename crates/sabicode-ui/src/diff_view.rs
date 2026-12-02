@@ -113,6 +113,9 @@ impl SabiWorkbench {
     /// Opens a 2-way Git Diff tab (`staged == false`: Index/HEAD vs live editable Working Tree;
     /// `staged == true`: HEAD vs read-only Index).
     pub fn open_git_diff(&mut self, path: &Path, repo_relative_path: String, staged: bool) {
+        if self.open_git_image_diff(path, staged) {
+            return;
+        }
         self.leave_custom_editors();
         let file_name = path
             .file_name()
